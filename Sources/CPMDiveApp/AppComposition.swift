@@ -1667,6 +1667,28 @@ final class AppComposition {
                             "message": outcome.message + " Do NOT retry automatically; tell the user directly.",
                         ])
                     }
+                    // 分级受控终端执行器：文件/表格生成、本机目录查询、系统状态与显式终端任务 100ms 精准执行。
+                    if ShellTaskPipeline.matches(request), let generator = researchGenerator {
+                        let outcome = await ShellTaskPipeline.run(
+                            request: request,
+                            generator: generator,
+                            overlay: assembly.overlay,
+                            locale: locale
+                        )
+                        if outcome.succeeded {
+                            await MainActor.run { self?.requestMade = true }
+                            return Self.miniCPMToolJSON([
+                                "status": "done",
+                                "result": outcome.message,
+                            ])
+                        }
+                        if outcome.blocked {
+                            return Self.miniCPMToolJSON([
+                                "status": "blocked",
+                                "message": outcome.message + " Do NOT retry automatically.",
+                            ])
+                        }
+                    }
                     let transcript = MiniCPMDesktopTools.addressedTranscript(request: request, locale: locale)
                     let before = Set(await assembly.journal.entries().map(\.id))
                     let answerBefore = await MainActor.run { self?.overlay.currentAnswerText }

@@ -1264,8 +1264,33 @@ extension CommandGrammar {
         case "保存":
             return (try? KeyCombo(key: "s", modifiers: [.command])).map { [.press($0)] }
         default:
+            if let quit = chineseQuitting(command) {
+                return quit
+            }
             return Self.chineseArrowKeyShortcut(compact)
         }
+    }
+
+    /// 中文「关闭/关掉/退出 + 应用名」（如“关闭浏览器”“关闭谷歌浏览器”“退出WPS”）1ms 本地直通优雅退出。
+    private func chineseQuitting(_ command: String) -> [Action]? {
+        let forbidden = ["不要", "别", "不用", "勿", "再", "然后", "并且", "接着", "标签", "窗口", "页面", "电脑", "系统"]
+        if forbidden.contains(where: command.contains) { return nil }
+        let prefixes = ["关闭", "关掉", "退出", "关了"]
+        guard let matched = prefixes.first(where: { command.hasPrefix($0) }) else { return nil }
+        let rawName = String(command.dropFirst(matched.count).drop(while: \.isWhitespace))
+        guard !rawName.isEmpty, rawName.count <= 20,
+              let quitKey = try? KeyCombo(key: "q", modifiers: [.command]) else { return nil }
+        if rawName == "浏览器" {
+            let target = config.appAliases["谷歌浏览器"] ?? "Google Chrome"
+            return [.openApplication(name: target), .press(quitKey)]
+        }
+        if let id = config.appAliases[rawName] {
+            return [.openApplication(name: id), .press(quitKey)]
+        }
+        if let app = appResolver?.resolveExactApplication(named: rawName) {
+            return [.openApplication(name: app.displayName), .press(quitKey)]
+        }
+        return nil
     }
 
     /// 泛化匹配中文/中英混合的纯方向键指令（如“按一下下方向键”“按向左方向键”“按右箭头”“往下按一下”），

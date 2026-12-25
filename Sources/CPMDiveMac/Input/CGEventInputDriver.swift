@@ -348,6 +348,15 @@ public final class CGEventInputDriver: InputDriver, @unchecked Sendable {
             }
 
         case let .press(combo):
+            // ⌘Q 退出前台外部应用时优先走 NSRunningApplication.terminate()，
+            // 彻底绕过 Google Chrome 默认“按住 ⌘Q 以退出”防误触提示，同时保留未保存文档的正常系统确认弹窗。
+            if combo.key == "q", combo.modifiers == [.command],
+               let front = NSWorkspace.shared.frontmostApplication,
+               front.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+               front.bundleIdentifier != "com.apple.finder",
+               front.terminate() {
+                return
+            }
             guard let keyCode = CGInputMapping.keyCode(forKey: combo.key) else {
                 throw CPMDiveError.invalidInput("Unsupported key name: \(combo.key)")
             }

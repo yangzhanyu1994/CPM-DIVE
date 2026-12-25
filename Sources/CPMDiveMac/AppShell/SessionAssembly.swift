@@ -497,17 +497,28 @@ public struct SessionAssembly: Sendable {
         let completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)?
         if let generator = (router as? TextGeneratorProviding)?.textGenerator {
             webResearchHandler = { @Sendable request, locale, navigate in
-                guard WebResearchToNotesPipeline.matches(request) else { return nil }
-                let outcome = await WebResearchToNotesPipeline.run(
-                    request: request,
-                    generator: generator,
-                    locale: locale,
-                    onStatus: { @Sendable status in
-                        await researchOverlay.show(state: .acting, detail: status)
-                    },
-                    navigateToTargetPage: navigate
-                )
-                return outcome.succeeded ? outcome.message : nil
+                if WebResearchToNotesPipeline.matches(request) {
+                    let outcome = await WebResearchToNotesPipeline.run(
+                        request: request,
+                        generator: generator,
+                        locale: locale,
+                        onStatus: { @Sendable status in
+                            await researchOverlay.show(state: .acting, detail: status)
+                        },
+                        navigateToTargetPage: navigate
+                    )
+                    return outcome.succeeded ? outcome.message : nil
+                }
+                if ShellTaskPipeline.matches(request) {
+                    let outcome = await ShellTaskPipeline.run(
+                        request: request,
+                        generator: generator,
+                        overlay: researchOverlay,
+                        locale: locale
+                    )
+                    return (outcome.succeeded || outcome.blocked) ? outcome.message : nil
+                }
+                return nil
             }
             completionVerifier = { @Sendable request, history, snapshot, screenImage in
                 await GoalCompletionVerifier.verifyWithModel(
