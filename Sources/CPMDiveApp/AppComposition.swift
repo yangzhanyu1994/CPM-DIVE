@@ -1637,7 +1637,7 @@ final class AppComposition {
                                     let navTranscript = MiniCPMDesktopTools.addressedTranscript(request: navGoal, locale: locale)
                                     let navTask = Task { await current.runTurn(transcript: navTranscript) }
                                     let navGuard = Task {
-                                        try? await Task.sleep(for: .seconds(12))
+                                        try? await Task.sleep(for: .seconds(25))
                                         guard !Task.isCancelled else { return }
                                         await current.interrupt(source: .ui)
                                     }

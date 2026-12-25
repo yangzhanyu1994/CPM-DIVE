@@ -180,25 +180,33 @@ public enum WebResearchToNotesPipeline: Sendable {
         }
         defer { inFlight.withLock { $0 = false } }
 
-        // 1. 检查当前活跃浏览器是否已在目标网页；如不在且有导航器，先一步打开目标页。
+        // 1. 检查当前活跃浏览器是否已在目标网页；如不在且有导航器，先一步打开目标页并等待页面充分渲染。
         var initialBrowser = AXPageContentReader.readActiveBrowserPage(maxCharacters: 4_000)
         if needsBrowserNavigationFirst(request: request, currentPage: initialBrowser),
            let navigateToTargetPage {
             await onStatus?(zh ? "正在打开目标网页…" : "Opening target page…")
             let navGoal = navigationSubRequest(from: request)
             await navigateToTargetPage(navGoal)
-            try? await Task.sleep(for: .milliseconds(900))
+            try? await Task.sleep(for: .milliseconds(2_200))
             initialBrowser = AXPageContentReader.readActiveBrowserPage(maxCharacters: 4_000)
         }
 
-        // 2. 双源全量采集（前台浏览器自动翻屏 4 屏 + 公开 URL HTML 正文合并；后台浏览器直接穿透读取）。
+        // 2. 双源全量采集（前台浏览器自动翻屏 5 屏 + 公开 URL HTML 正文合并；后台浏览器直接穿透读取）。
         await onStatus?(zh ? "正在完整采集网页内容…" : "Collecting full webpage content…")
         let frontIsBrowser = await MainActor.run {
             AXPageContentReader.isBrowserBundleID(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
         }
-        let axSnapshot: PageContentSnapshot?
+        var axSnapshot: PageContentSnapshot?
         if frontIsBrowser {
-            axSnapshot = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 4)
+            axSnapshot = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 5)
+            // 若页面刚点击跳转尚未渲染完全，再等 1.5 秒补采一次。
+            if (axSnapshot?.text.count ?? 0) < 2_500 {
+                try? await Task.sleep(for: .milliseconds(1_500))
+                if let retrySnap = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 5),
+                   retrySnap.text.count > (axSnapshot?.text.count ?? 0) {
+                    axSnapshot = retrySnap
+                }
+            }
         } else {
             axSnapshot = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000)
         }
@@ -333,7 +341,7 @@ public enum WebResearchToNotesPipeline: Sendable {
         return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// 激活 Apple 备忘录，新建一条笔记并将整理好的完整长文一次性粘贴进去。
+    /// 激活 Apple 备忘录，新建一条笔记、显式聚焦正文编辑区、粘贴完整长文，并回读确认正文确实写入成功。
     public static func writeToAppleNotes(_ text: String) async -> Bool {
         guard !text.isEmpty, AXIsProcessTrusted() else { return false }
         let notesBundleID = "com.apple.Notes"
@@ -353,40 +361,144 @@ public enum WebResearchToNotesPipeline: Sendable {
         }
         guard launched else { return false }
 
-        // 等待备忘录切到最前台（最多 2 秒）。
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-        var notesFront = false
+        // 等待备忘录切到最前台（最多 2.5 秒）。
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(2_500))
+        var notesPID: pid_t?
         while ContinuousClock.now < deadline {
-            let frontID = await MainActor.run { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }
-            if frontID == notesBundleID {
-                notesFront = true
+            let front = await MainActor.run { NSWorkspace.shared.frontmostApplication }
+            if front?.bundleIdentifier == notesBundleID {
+                notesPID = front?.processIdentifier
                 break
             }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        guard notesFront else { return false }
+        guard let pid = notesPID else { return false }
         try? await Task.sleep(for: .milliseconds(250))
 
-        // 发送 ⌘N 新建笔记（带 agent 事件标记，避免触发用户按键打断检测）。
-        let sentNewNote = await MainActor.run { () -> Bool in
-            guard let source = CGEventSource(stateID: .combinedSessionState),
-                  let nDown = CGEvent(keyboardEventSource: source, virtualKey: 0x2D, keyDown: true),
-                  let nUp = CGEvent(keyboardEventSource: source, virtualKey: 0x2D, keyDown: false) else {
-                return false
-            }
-            nDown.flags = .maskCommand
-            nUp.flags = .maskCommand
-            nDown.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
-            nUp.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
-            nDown.post(tap: .cghidEventTap)
-            nUp.post(tap: .cghidEventTap)
-            return true
+        // 优先通过菜单栏直接触发「新建备忘录」（即使焦点在侧边栏也能稳稳新建），失败再兜底 ⌘N。
+        let menuCommand = AXMenuCommand()
+        let notesAppRef = AppRef(bundleID: notesBundleID, name: "Notes", pid: pid)
+        let menuOutcome = await menuCommand.pressMenuItem(
+            titledAnyOf: ["新建备忘录", "New Note"],
+            in: notesAppRef,
+            timeout: .milliseconds(400)
+        )
+        if case .notPressed = menuOutcome {
+            _ = await MainActor.run { postCommandKey(virtualKey: 0x2D) } // ⌘N
         }
-        guard sentNewNote else { return false }
-        try? await Task.sleep(for: .milliseconds(450))
+        try? await Task.sleep(for: .milliseconds(550))
 
-        return await MainActor.run {
-            AXTextInserter.insertAtCurrentFocus(text, allowTerminal: false)
+        // 最多尝试 2 次：显式聚焦正文 AXTextArea → 写剪贴板 → ⌘V 粘贴 → 回读正文长度实测验收。
+        let expectedMinDelta = min(max(20, text.count / 3), 200)
+        for attempt in 1...2 {
+            let beforeLen = await MainActor.run { focusNotesBodyAndMeasureLength(pid: pid, clickIfNeeded: attempt > 1) } ?? 0
+            try? await Task.sleep(for: .milliseconds(120))
+            await MainActor.run {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+            }
+            try? await Task.sleep(for: .milliseconds(80))
+            let pasted = await MainActor.run { postCommandKey(virtualKey: 0x09) } // ⌘V
+            guard pasted else { continue }
+            try? await Task.sleep(for: .milliseconds(350))
+            let afterLen = await MainActor.run { measureNotesBodyLength(pid: pid) } ?? 0
+            ShortcutTrace.log("web-pipeline notes verify attempt=\(attempt) before=\(beforeLen) after=\(afterLen) target=\(text.count)")
+            if afterLen >= beforeLen + expectedMinDelta || afterLen >= min(text.count, 80) {
+                return true
+            }
         }
+        return false
+    }
+
+    @MainActor
+    private static func postCommandKey(virtualKey: CGKeyCode) -> Bool {
+        guard let source = CGEventSource(stateID: .combinedSessionState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false) else {
+            return false
+        }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
+        up.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
+    }
+
+    @MainActor
+    private static func focusNotesBodyAndMeasureLength(pid: pid_t, clickIfNeeded: Bool) -> Int? {
+        guard let textArea = findNotesBodyTextArea(pid: pid) else { return nil }
+        AXUIElementSetAttributeValue(textArea, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        if clickIfNeeded, let center = elementCenter(textArea),
+           let source = CGEventSource(stateID: .combinedSessionState),
+           let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: center, mouseButton: .left),
+           let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: center, mouseButton: .left) {
+            down.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
+            up.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+        var valueRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef) == .success,
+              let value = valueRef as? String else { return 0 }
+        return value.count
+    }
+
+    @MainActor
+    private static func measureNotesBodyLength(pid: pid_t) -> Int? {
+        guard let textArea = findNotesBodyTextArea(pid: pid) else { return nil }
+        var valueRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef) == .success,
+              let value = valueRef as? String else { return 0 }
+        return value.count
+    }
+
+    @MainActor
+    private static func findNotesBodyTextArea(pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.12)
+        var winRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else { return nil }
+        let window = unsafeDowncast(winRef, to: AXUIElement.self)
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var visited = 0
+        while !queue.isEmpty, visited < 240 {
+            let (node, depth) = queue.removeFirst()
+            visited += 1
+            var roleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleRef) == .success,
+               (roleRef as? String) == "AXTextArea" {
+                return node
+            }
+            guard depth < 12 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let arr = childrenRef as? [AnyObject] {
+                for item in arr.prefix(30) where CFGetTypeID(item) == AXUIElementGetTypeID() {
+                    queue.append((unsafeDowncast(item, to: AXUIElement.self), depth + 1))
+                }
+            }
+        }
+        return nil
+    }
+
+    @MainActor
+    private static func elementCenter(_ element: AXUIElement) -> CGPoint? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posRef, let sizeRef,
+              CFGetTypeID(posRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID() else { return nil }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(unsafeDowncast(posRef, to: AXValue.self), .cgPoint, &origin),
+              AXValueGetValue(unsafeDowncast(sizeRef, to: AXValue.self), .cgSize, &size),
+              size.width > 10, size.height > 10 else { return nil }
+        return CGPoint(x: origin.x + min(size.width * 0.5, 120), y: origin.y + min(size.height * 0.3, 80))
     }
 }
