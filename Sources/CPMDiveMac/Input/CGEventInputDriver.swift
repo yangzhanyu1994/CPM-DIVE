@@ -315,20 +315,24 @@ public final class CGEventInputDriver: InputDriver, @unchecked Sendable {
             ) {
                 post(move)
             }
-            let wheelY = CGInputMapping.clampedScrollDelta(dy)
-            let wheelX = CGInputMapping.clampedScrollDelta(dx)
-            guard let scrollEvent = CGEvent(
-                scrollWheelEvent2Source: source,
-                units: .pixel,
-                wheelCount: 2,
-                wheel1: wheelY,
-                wheel2: wheelX,
-                wheel3: 0
-            ) else {
-                throw CPMDiveError.providerUnavailable("Unable to construct scrollWheel CGEvent")
+            let steps = CGInputMapping.scrollStepDeltas(dx: dx, dy: dy)
+            for (index, step) in steps.enumerated() {
+                guard let scrollEvent = CGEvent(
+                    scrollWheelEvent2Source: source,
+                    units: .pixel,
+                    wheelCount: 2,
+                    wheel1: step.dy,
+                    wheel2: step.dx,
+                    wheel3: 0
+                ) else {
+                    throw CPMDiveError.providerUnavailable("Unable to construct scrollWheel CGEvent")
+                }
+                scrollEvent.location = point
+                post(scrollEvent)
+                if index + 1 < steps.count {
+                    usleep(16_000)
+                }
             }
-            scrollEvent.location = point
-            post(scrollEvent)
 
         case let .press(combo) where Self.mediaKeyType(of: combo) != nil:
             guard combo.modifiers.isEmpty, let type = Self.mediaKeyType(of: combo) else {

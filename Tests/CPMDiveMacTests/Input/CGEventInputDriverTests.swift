@@ -49,6 +49,18 @@ struct CGEventInputDriverTests {
         #expect(CGInputMapping.clampedScrollDelta(Double.infinity) == 0)
         #expect(CGInputMapping.clampedScrollDelta(1e20) == Int32.max)
         #expect(CGInputMapping.clampedScrollDelta(-1e20) == Int32.min)
+
+        // 过小滚动步长（如模型误传行数 -5）自动放大到有效翻屏幅度并拆段，总和守恒。
+        let boosted = CGInputMapping.scrollStepDeltas(dx: 0, dy: -5)
+        #expect(boosted.count == 4)
+        #expect(boosted.reduce(0) { $0 + $1.dy } == -420)
+
+        let large = CGInputMapping.scrollStepDeltas(dx: 0, dy: -800)
+        #expect(large.count == 4)
+        #expect(large.reduce(0) { $0 + $1.dy } == -800)
+
+        let zero = CGInputMapping.scrollStepDeltas(dx: 0, dy: 0)
+        #expect(zero.count == 1 && zero[0].dx == 0 && zero[0].dy == 0)
     }
 
     @Test func unicodeChunkerPreservesAccentsEmojiAndLongText() {

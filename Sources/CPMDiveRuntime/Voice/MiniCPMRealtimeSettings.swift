@@ -102,8 +102,8 @@ public enum MiniCPMDesktopTools: Sendable {
             ),
             MiniCPMToolDeclaration(
                 name: readSelectedText,
-                description: "Read exact text from this Mac: pass scope=\"selection\" for selected text, scope=\"page\" for the full visible browser/app page content and URL, or an https:// URL to fetch a public webpage directly.",
-                parametersJSON: #"{"type":"object","properties":{"scope":{"type":"string","description":"Use \"selection\", \"page\", or an https:// URL."}},"required":["scope"]}"#
+                description: "Read exact text from this Mac: pass scope=\"selection\" for selected text, scope=\"page\" for full page text (auto-reads browser & HTML), scope=\"browser\" for active/background browser page, scope=\"scroll_read\" to auto-scroll and capture a long dynamic page, or an https:// URL.",
+                parametersJSON: #"{"type":"object","properties":{"scope":{"type":"string","description":"Use \"selection\", \"page\", \"browser\", \"scroll_read\", or an https:// URL."}},"required":["scope"]}"#
             ),
             MiniCPMToolDeclaration(
                 name: insertTextAtCursor,
@@ -363,6 +363,8 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
                 || normalizedScope == "screen"
                 || normalizedScope == "webpage"
                 || normalizedScope == "browser"
+                || normalizedScope == "scroll_read"
+                || normalizedScope == "full_page"
                 || normalizedScope.hasPrefix("https://")
                 || normalizedScope.hasPrefix("http://")
             if wantsPageOrURL, let pageHandler = atomic.readPageContent {

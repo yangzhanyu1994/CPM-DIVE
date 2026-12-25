@@ -18,14 +18,75 @@ public struct PageContentSnapshot: Equatable, Sendable {
     }
 }
 
-/// 读取当前前台浏览器/应用页面的完整可见文本，并提供带 SSRF 防护的只读 HTTPS 网页文本抓取兜底。
+/// 读取当前前台或后台浏览器页面的完整可见正文，并提供自动翻屏拼接与带 SSRF 防护的只读 HTTPS 网页正文抓取。
 public enum AXPageContentReader: Sendable {
+    /// 支持后台直读的常见 macOS 浏览器 Bundle ID（按常用优先级排序）。
+    private static let browserBundleIDs: Set<String> = [
+        "com.google.Chrome",
+        "com.apple.Safari",
+        "com.microsoft.edgemac",
+        "company.thebrowser.Browser",
+        "com.brave.Browser",
+        "org.mozilla.firefox",
+        "com.operasoftware.Opera",
+        "com.vivaldi.Vivaldi",
+    ]
+
+    /// 判断 Bundle ID 是否为已知浏览器。
+    public static func isBrowserBundleID(_ bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return browserBundleIDs.contains(bundleID)
+    }
+
     /// 读取前台外部应用（优先 `AXWebArea`，否则焦点窗口）的标题、URL 与去重正文文本。
     /// 自动跳过自身进程、密码管理器与安全密码输入框，受严格时间与字符上限约束，绝不写内容进日志。
     public static func readFrontPage(
-        maxCharacters: Int = 6_000,
-        timeoutSeconds: Double = 0.65
+        maxCharacters: Int = 14_000,
+        timeoutSeconds: Double = 1.1
     ) -> PageContentSnapshot? {
+        guard AXIsProcessTrusted() else { return nil }
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            return nil
+        }
+        return readPage(from: front, maxCharacters: maxCharacters, timeoutSeconds: timeoutSeconds)
+    }
+
+    /// 读取当前前台或后台运行中的浏览器网页正文（用于已切换至备忘录/文档后仍需直接回读浏览器网页的场景）。
+    public static func readActiveBrowserPage(
+        maxCharacters: Int = 14_000,
+        timeoutSeconds: Double = 1.1
+    ) -> PageContentSnapshot? {
+        guard AXIsProcessTrusted() else { return nil }
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ownPID,
+           isBrowserBundleID(front.bundleIdentifier),
+           let snap = readPage(from: front, maxCharacters: maxCharacters, timeoutSeconds: timeoutSeconds) {
+            return snap
+        }
+        let runningBrowsers = NSWorkspace.shared.runningApplications.filter { app in
+            app.processIdentifier != ownPID
+                && !app.isTerminated
+                && !app.isHidden
+                && isBrowserBundleID(app.bundleIdentifier)
+        }
+        for browser in runningBrowsers {
+            if let snap = readPage(from: browser, maxCharacters: maxCharacters, timeoutSeconds: timeoutSeconds),
+               snap.url != nil || snap.text.count >= 40 {
+                return snap
+            }
+        }
+        return nil
+    }
+
+    /// 针对动态/懒加载长网页，在前台正文区域自动平滑向下翻屏多屏并去重拼接正文文本。
+    /// 仅在前台非密码管理器/非自身应用时执行，使用带 agent 标记的滚轮事件，避免误触打断。
+    public static func readFrontPageWithScrolling(
+        maxCharacters: Int = 14_000,
+        maxScrollSteps: Int = 4,
+        stepWaitMilliseconds: Int = 380
+    ) async -> PageContentSnapshot? {
         guard AXIsProcessTrusted() else { return nil }
         guard let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
@@ -35,39 +96,80 @@ public enum AXPageContentReader: Sendable {
         let appName = front.localizedName ?? bundleID ?? ""
         if KnownApplications.isPasswordManager(bundleID, name: appName) { return nil }
 
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int((timeoutSeconds * 1000).rounded())))
-        let appElement = AXUIElementCreateApplication(front.processIdentifier)
-        AXUIElementSetMessagingTimeout(appElement, 0.12)
-
-        guard let focusedWindow = elementAttribute(appElement, kAXFocusedWindowAttribute as String)
-                ?? elementsAttribute(appElement, kAXWindowsAttribute as String).first else {
+        guard let initial = readPage(from: front, maxCharacters: maxCharacters, timeoutSeconds: 1.0) else {
             return nil
         }
+        var mergedLines: [String] = []
+        var seen: Set<String> = []
+        var totalChars = 0
 
-        let windowTitle = stringAttribute(focusedWindow, kAXTitleAttribute as String) ?? ""
-        let webArea = findWebArea(in: focusedWindow, deadline: deadline)
-        let root = webArea ?? focusedWindow
-        let pageTitle = (webArea.flatMap { stringAttribute($0, kAXTitleAttribute as String) })
-            .flatMap { $0.isEmpty ? nil : $0 } ?? windowTitle
-        let pageURL = webArea.flatMap { urlAttribute($0) }
-            ?? stringAttribute(focusedWindow, kAXDocumentAttribute as String).flatMap { $0.hasPrefix("http") ? $0 : nil }
+        func appendLines(from text: String) -> Int {
+            var addedChars = 0
+            for raw in text.components(separatedBy: .newlines) {
+                let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !line.isEmpty, seen.insert(line).inserted else { continue }
+                if totalChars + line.count + 1 > maxCharacters {
+                    let remain = max(0, maxCharacters - totalChars)
+                    if remain > 12 {
+                        mergedLines.append(String(line.prefix(remain)))
+                        totalChars += remain
+                        addedChars += remain
+                    }
+                    break
+                }
+                mergedLines.append(line)
+                totalChars += line.count + 1
+                addedChars += line.count + 1
+            }
+            return addedChars
+        }
 
-        let collected = collectVisibleText(from: root, maxCharacters: maxCharacters, deadline: deadline)
-        let redactedText = Redactor.redact(collected)
-        let redactedTitle = Redactor.redact(pageTitle)
-        guard !redactedText.isEmpty || pageURL != nil else { return nil }
+        _ = appendLines(from: initial.text)
+
+        guard maxScrollSteps > 0, totalChars < maxCharacters,
+              let scrollPoint = contentScrollPoint(for: front) else {
+            return PageContentSnapshot(
+                app: initial.app,
+                title: initial.title,
+                url: initial.url,
+                text: mergedLines.joined(separator: "\n")
+            )
+        }
+
+        var stalledSteps = 0
+        for _ in 0..<maxScrollSteps {
+            if Task.isCancelled || totalChars >= maxCharacters { break }
+            // 确保目标应用仍在最前，避免用户切走窗口后误滚别的软件。
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == front.processIdentifier else {
+                break
+            }
+            postSmoothDownScroll(at: scrollPoint, totalDeltaY: -720)
+            try? await Task.sleep(for: .milliseconds(stepWaitMilliseconds))
+            if Task.isCancelled { break }
+            guard let next = readPage(from: front, maxCharacters: maxCharacters, timeoutSeconds: 0.9) else {
+                break
+            }
+            let added = appendLines(from: next.text)
+            if added < 40 {
+                stalledSteps += 1
+                if stalledSteps >= 2 { break }
+            } else {
+                stalledSteps = 0
+            }
+        }
+
         return PageContentSnapshot(
-            app: appName,
-            title: redactedTitle,
-            url: pageURL,
-            text: redactedText
+            app: initial.app,
+            title: initial.title,
+            url: initial.url,
+            text: mergedLines.joined(separator: "\n")
         )
     }
 
-    /// 只读抓取公开 HTTPS 网页并清洗为纯文本（无 Cookie/凭据、严格拦截内网与环回地址）。
+    /// 只读抓取公开 HTTPS 网页并清洗为紧凑正文（无 Cookie/凭据、严格拦截内网与环回地址）。
     public static func fetchPublicWebPage(
         urlString: String,
-        maxCharacters: Int = 5_000
+        maxCharacters: Int = 14_000
     ) async -> PageContentSnapshot? {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed), isSafePublicHTTPSURL(url) else { return nil }
@@ -93,7 +195,7 @@ public enum AXPageContentReader: Sendable {
                 return nil
             }
             if let finalURL = http.url, !isSafePublicHTTPSURL(finalURL) { return nil }
-            let limitedData = data.prefix(512_000)
+            let limitedData = data.prefix(1_024_000)
             let html = String(data: limitedData, encoding: .utf8)
                 ?? String(data: limitedData, encoding: .isoLatin1)
                 ?? ""
@@ -135,25 +237,240 @@ public enum AXPageContentReader: Sendable {
         return true
     }
 
-    /// 将原始 HTML 清洗为紧凑可读正文与标题（移除脚本、样式、SVG 与多余空白）。
-    public static func extractPlainText(fromHTML html: String, maxCharacters: Int = 5_000) -> (title: String, text: String) {
+    /// 将原始 HTML 清洗为紧凑可读正文与标题：优先提取 `<article>` / `<main>` 主正文块，剥离导航、页眉、页脚与脚本。
+    public static func extractPlainText(fromHTML html: String, maxCharacters: Int = 14_000) -> (title: String, text: String) {
         let title = firstRegexCapture(in: html, pattern: #"(?is)<title[^>]*>(.*?)</title>"#)
             .map(decodeHTMLEntities)
             .map { $0.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines) }
             ?? ""
 
-        var cleaned = html
-        for stripPattern in [
+        // 先尝试提取 <article> 或 <main> 主正文，避免导航和推荐栏挤占字符预算。
+        let primarySource: String = {
+            for containerPattern in [
+                #"(?is)<article\b[^>]*>(.*?)</article>"#,
+                #"(?is)<main\b[^>]*>(.*?)</main>"#,
+            ] {
+                if let candidate = firstRegexCapture(in: html, pattern: containerPattern) {
+                    let text = cleanHTMLFragment(candidate, stripChromeTags: false, maxCharacters: maxCharacters)
+                    if text.count >= 200 {
+                        return candidate
+                    }
+                }
+            }
+            return html
+        }()
+
+        let bodyText = cleanHTMLFragment(
+            primarySource,
+            stripChromeTags: primarySource.count == html.count,
+            maxCharacters: maxCharacters
+        )
+        return (title, bodyText)
+    }
+
+    /// 判断 HTTP 抓取结果是否明显优于 AX 文本（更长且未落入登录墙/人机校验拦截页）。
+    public static func shouldPreferFetchedHTML(axText: String, fetchedText: String) -> Bool {
+        guard !fetchedText.isEmpty else { return false }
+        let lower = fetchedText.lowercased()
+        let loginWallHints = [
+            "请先登录", "扫码登录", "登录/注册", "sign in to continue", "log in to continue",
+            "verify you are human", "just a moment", "enable javascript", "access denied",
+        ]
+        if fetchedText.count < 800, loginWallHints.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        if axText.count < 250 {
+            return fetchedText.count > axText.count
+        }
+        return fetchedText.count >= axText.count + 240
+    }
+
+    // MARK: - Private AX traversal & HTML cleaning
+
+    private static func readPage(
+        from app: NSRunningApplication,
+        maxCharacters: Int,
+        timeoutSeconds: Double
+    ) -> PageContentSnapshot? {
+        let bundleID = app.bundleIdentifier
+        let appName = app.localizedName ?? bundleID ?? ""
+        if KnownApplications.isPasswordManager(bundleID, name: appName) { return nil }
+
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int((timeoutSeconds * 1000).rounded())))
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, 0.14)
+
+        guard let focusedWindow = elementAttribute(appElement, kAXFocusedWindowAttribute as String)
+                ?? elementsAttribute(appElement, kAXWindowsAttribute as String).first else {
+            return nil
+        }
+
+        let windowTitle = stringAttribute(focusedWindow, kAXTitleAttribute as String) ?? ""
+        let webArea = findWebArea(in: focusedWindow, deadline: deadline)
+        let root = webArea ?? focusedWindow
+        let pageTitle = (webArea.flatMap { stringAttribute($0, kAXTitleAttribute as String) })
+            .flatMap { $0.isEmpty ? nil : $0 } ?? windowTitle
+        let pageURL = webArea.flatMap { urlAttribute($0) }
+            ?? stringAttribute(focusedWindow, kAXDocumentAttribute as String).flatMap { $0.hasPrefix("http") ? $0 : nil }
+
+        let collected = collectVisibleText(from: root, maxCharacters: maxCharacters, deadline: deadline)
+        let redactedText = Redactor.redact(collected)
+        let redactedTitle = Redactor.redact(pageTitle)
+        guard !redactedText.isEmpty || pageURL != nil else { return nil }
+        return PageContentSnapshot(
+            app: appName,
+            title: redactedTitle,
+            url: pageURL,
+            text: redactedText
+        )
+    }
+
+    private static func contentScrollPoint(for app: NSRunningApplication) -> CGPoint? {
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, 0.12)
+        guard let window = elementAttribute(appElement, kAXFocusedWindowAttribute as String)
+                ?? elementsAttribute(appElement, kAXWindowsAttribute as String).first else {
+            return nil
+        }
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(250))
+        let target = findWebArea(in: window, deadline: deadline) ?? window
+        guard let frame = frameAttribute(target), frame.width > 80, frame.height > 80 else {
+            return nil
+        }
+        // 取正文区水平居中、垂直偏中下位置，避开顶部固定导航栏与左右侧边栏。
+        return CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.56)
+    }
+
+    private static func postSmoothDownScroll(at point: CGPoint, totalDeltaY: Int32) {
+        guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
+        if let move = CGEvent(
+            mouseEventSource: source,
+            mouseType: .mouseMoved,
+            mouseCursorPosition: point,
+            mouseButton: .left
+        ) {
+            move.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
+            move.post(tap: .cghidEventTap)
+        }
+        let chunks = CGInputMapping.scrollStepDeltas(dx: 0, dy: Double(totalDeltaY))
+        for step in chunks {
+            if let event = CGEvent(
+                scrollWheelEvent2Source: source,
+                units: .pixel,
+                wheelCount: 2,
+                wheel1: step.dy,
+                wheel2: step.dx,
+                wheel3: 0
+            ) {
+                event.location = point
+                event.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
+                event.post(tap: .cghidEventTap)
+            }
+            usleep(18_000)
+        }
+    }
+
+    private static func findWebArea(in window: AXUIElement, deadline: ContinuousClock.Instant) -> AXUIElement? {
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var visited = 0
+        while !queue.isEmpty, visited < 120, ContinuousClock.now < deadline {
+            let (node, depth) = queue.removeFirst()
+            visited += 1
+            if stringAttribute(node, kAXRoleAttribute as String) == "AXWebArea" {
+                return node
+            }
+            guard depth < 8 else { continue }
+            for child in elementsAttribute(node, kAXChildrenAttribute as String).prefix(24) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return nil
+    }
+
+    /// 深度优先（DFS）正文提取：跳过菜单栏/工具栏/标签栏/导航栏噪声，按阅读顺序直达深层段落文本。
+    private static func collectVisibleText(
+        from root: AXUIElement,
+        maxCharacters: Int,
+        deadline: ContinuousClock.Instant
+    ) -> String {
+        var stack: [(AXUIElement, Int)] = [(root, 0)]
+        var lines: [String] = []
+        var seen: Set<String> = []
+        var visited = 0
+        var totalChars = 0
+
+        let skipRoles: Set<String> = [
+            "AXMenuBar", "AXMenu", "AXToolbar", "AXTabGroup", "AXScrollBar", "AXPopUpButton", "AXSecureTextField",
+        ]
+        let skipSubroles: Set<String> = [
+            kAXSecureTextFieldSubrole as String, "AXLandmarkNavigation", "AXLandmarkBanner", "AXLandmarkContentInfo",
+        ]
+        let textRoles: Set<String> = [
+            "AXStaticText", "AXHeading", "AXLink", "AXTextArea", "AXCell", "AXRow", "AXButton",
+        ]
+
+        while let (node, depth) = stack.popLast(), visited < 6_000, totalChars < maxCharacters, ContinuousClock.now < deadline {
+            visited += 1
+            let subrole = stringAttribute(node, kAXSubroleAttribute as String)
+            if let subrole, skipSubroles.contains(subrole) { continue }
+            let role = stringAttribute(node, kAXRoleAttribute as String) ?? ""
+            if skipRoles.contains(role) { continue }
+
+            if textRoles.contains(role) {
+                // 正文优先读 Value（AXStaticText / AXTextArea 正文通常在 AXValue），再读 Title 与 Description。
+                let candidates = [
+                    stringAttribute(node, kAXValueAttribute as String),
+                    stringAttribute(node, kAXTitleAttribute as String),
+                    stringAttribute(node, kAXDescriptionAttribute as String),
+                ]
+                for candidate in candidates {
+                    guard let raw = candidate else { continue }
+                    let cleaned = raw.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard cleaned.count >= 2, seen.insert(cleaned).inserted else { continue }
+                    if totalChars + cleaned.count + 1 > maxCharacters {
+                        let remain = max(0, maxCharacters - totalChars)
+                        if remain > 12 { lines.append(String(cleaned.prefix(remain))) }
+                        return lines.joined(separator: "\n")
+                    }
+                    lines.append(cleaned)
+                    totalChars += cleaned.count + 1
+                    break
+                }
+            }
+
+            guard depth < 28 else { continue }
+            let children = elementsAttribute(node, kAXChildrenAttribute as String).prefix(120)
+            // 倒序入栈以保持从上到下、从左到右的自然阅读顺序。
+            for child in children.reversed() {
+                stack.append((child, depth + 1))
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func cleanHTMLFragment(_ fragment: String, stripChromeTags: Bool, maxCharacters: Int) -> String {
+        var cleaned = fragment
+        var stripPatterns = [
             #"(?is)<script\b[^>]*>.*?</script>"#,
             #"(?is)<style\b[^>]*>.*?</style>"#,
             #"(?is)<noscript\b[^>]*>.*?</noscript>"#,
             #"(?is)<svg\b[^>]*>.*?</svg>"#,
             #"(?is)<!--.*?-->"#,
-        ] {
-            cleaned = cleaned.replacingOccurrences(of: stripPattern, with: " ", options: .regularExpression)
+        ]
+        if stripChromeTags {
+            stripPatterns.append(contentsOf: [
+                #"(?is)<nav\b[^>]*>.*?</nav>"#,
+                #"(?is)<header\b[^>]*>.*?</header>"#,
+                #"(?is)<footer\b[^>]*>.*?</footer>"#,
+                #"(?is)<aside\b[^>]*>.*?</aside>"#,
+            ])
+        }
+        for pattern in stripPatterns {
+            cleaned = cleaned.replacingOccurrences(of: pattern, with: " ", options: .regularExpression)
         }
         cleaned = cleaned.replacingOccurrences(
-            of: #"(?i)</?(p|div|li|tr|h[1-6]|br|section|article|header|footer|nav|dd|dt)\b[^>]*>"#,
+            of: #"(?i)</?(p|div|li|tr|h[1-6]|br|section|article|header|footer|nav|dd|dt|blockquote|pre)\b[^>]*>"#,
             with: "\n",
             options: .regularExpression
         )
@@ -174,78 +491,6 @@ public enum AXPageContentReader: Sendable {
             }
             lines.append(line)
             totalChars += line.count + 1
-        }
-        return (title, lines.joined(separator: "\n"))
-    }
-
-    // MARK: - Private AX traversal
-
-    private static func findWebArea(in window: AXUIElement, deadline: ContinuousClock.Instant) -> AXUIElement? {
-        var queue: [(AXUIElement, Int)] = [(window, 0)]
-        var visited = 0
-        while !queue.isEmpty, visited < 80, ContinuousClock.now < deadline {
-            let (node, depth) = queue.removeFirst()
-            visited += 1
-            if stringAttribute(node, kAXRoleAttribute as String) == "AXWebArea" {
-                return node
-            }
-            guard depth < 6 else { continue }
-            for child in elementsAttribute(node, kAXChildrenAttribute as String).prefix(20) {
-                queue.append((child, depth + 1))
-            }
-        }
-        return nil
-    }
-
-    private static func collectVisibleText(
-        from root: AXUIElement,
-        maxCharacters: Int,
-        deadline: ContinuousClock.Instant
-    ) -> String {
-        var queue: [(AXUIElement, Int)] = [(root, 0)]
-        var lines: [String] = []
-        var seen: Set<String> = []
-        var visited = 0
-        var totalChars = 0
-
-        let textRoles: Set<String> = [
-            "AXStaticText", "AXLink", "AXHeading", "AXButton", "AXCell", "AXRow", "AXTextArea", "AXMenuItem", "AXTab",
-        ]
-
-        while !queue.isEmpty, visited < 2_000, totalChars < maxCharacters, ContinuousClock.now < deadline {
-            let (node, depth) = queue.removeFirst()
-            visited += 1
-            let subrole = stringAttribute(node, kAXSubroleAttribute as String)
-            if subrole == (kAXSecureTextFieldSubrole as String) { continue }
-            let role = stringAttribute(node, kAXRoleAttribute as String) ?? ""
-            if role == "AXSecureTextField" { continue }
-
-            if textRoles.contains(role) {
-                let candidates = [
-                    stringAttribute(node, kAXTitleAttribute as String),
-                    stringAttribute(node, kAXValueAttribute as String),
-                    stringAttribute(node, kAXDescriptionAttribute as String),
-                ]
-                for candidate in candidates {
-                    guard let raw = candidate else { continue }
-                    let cleaned = raw.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard cleaned.count >= 2, seen.insert(cleaned).inserted else { continue }
-                    if totalChars + cleaned.count + 1 > maxCharacters {
-                        let remain = max(0, maxCharacters - totalChars)
-                        if remain > 12 { lines.append(String(cleaned.prefix(remain))) }
-                        return lines.joined(separator: "\n")
-                    }
-                    lines.append(cleaned)
-                    totalChars += cleaned.count + 1
-                    break
-                }
-            }
-
-            guard depth < 16 else { continue }
-            for child in elementsAttribute(node, kAXChildrenAttribute as String).prefix(80) {
-                queue.append((child, depth + 1))
-            }
         }
         return lines.joined(separator: "\n")
     }
@@ -279,6 +524,26 @@ public enum AXPageContentReader: Sendable {
         return value as? String
     }
 
+    private static func frameAttribute(_ element: AXUIElement) -> CGRect? {
+        AXUIElementSetMessagingTimeout(element, 0.05)
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posRef, let sizeRef,
+              CFGetTypeID(posRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
+            return nil
+        }
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(unsafeDowncast(posRef, to: AXValue.self), .cgPoint, &point),
+              AXValueGetValue(unsafeDowncast(sizeRef, to: AXValue.self), .cgSize, &size) else {
+            return nil
+        }
+        return CGRect(origin: point, size: size)
+    }
+
     private static func urlAttribute(_ element: AXUIElement) -> String? {
         AXUIElementSetMessagingTimeout(element, 0.05)
         var value: CFTypeRef?
@@ -299,12 +564,37 @@ public enum AXPageContentReader: Sendable {
     }
 
     private static func decodeHTMLEntities(_ text: String) -> String {
-        text.replacingOccurrences(of: "&nbsp;", with: " ")
+        var result = text
+            .replacingOccurrences(of: "&nbsp;", with: " ")
             .replacingOccurrences(of: "&amp;", with: "&")
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&quot;", with: "\"")
             .replacingOccurrences(of: "&#39;", with: "'")
             .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&ldquo;", with: "“")
+            .replacingOccurrences(of: "&rdquo;", with: "”")
+            .replacingOccurrences(of: "&mdash;", with: "—")
+            .replacingOccurrences(of: "&ndash;", with: "–")
+            .replacingOccurrences(of: "&hellip;", with: "…")
+        // 解码常见十进制/十六进制数字字符实体（如 &#8217; / &#x2014;）。
+        if let regex = try? NSRegularExpression(pattern: #"&#(?:(\d+)|x([0-9a-fA-F]+));"#) {
+            let ns = result as NSString
+            let matches = regex.matches(in: result, range: NSRange(location: 0, length: ns.length))
+            for match in matches.reversed() {
+                let codePoint: UInt32?
+                if match.range(at: 1).location != NSNotFound {
+                    codePoint = UInt32(ns.substring(with: match.range(at: 1)), radix: 10)
+                } else if match.range(at: 2).location != NSNotFound {
+                    codePoint = UInt32(ns.substring(with: match.range(at: 2)), radix: 16)
+                } else {
+                    codePoint = nil
+                }
+                if let cp = codePoint, let scalar = UnicodeScalar(cp), let swiftRange = Range(match.range, in: result) {
+                    result.replaceSubrange(swiftRange, with: String(scalar))
+                }
+            }
+        }
+        return result
     }
 }

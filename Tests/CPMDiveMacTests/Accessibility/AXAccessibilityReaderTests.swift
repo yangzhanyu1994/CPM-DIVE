@@ -367,4 +367,27 @@ func pinningAgainKeepsTheHandleAfterANewSnapshot() async throws {
     #expect(parsed.text.contains("网关 M3"))
     #expect(!parsed.text.contains("var secret"))
     #expect(!parsed.text.contains("color:red"))
+
+    // 有 <article> 主正文时应优先提取正文并忽略 <nav>/<aside>/<footer> 噪声。
+    let longArticle = String(repeating: "这是整篇技术文章的核心章节内容，包含详细参数与实践结论。", count: 12)
+    let articleHTML = """
+    <html><head><title>深度评测 &mdash; CPM DIVE</title></head>
+    <body>
+    <nav>首页 登录 注册 广告推荐</nav>
+    <article><h1>正文标题</h1><p>\(longArticle)</p></article>
+    <footer>版权信息 友情链接</footer>
+    </body></html>
+    """
+    let extracted = AXPageContentReader.extractPlainText(fromHTML: articleHTML)
+    #expect(extracted.title == "深度评测 — CPM DIVE")
+    #expect(extracted.text.contains("正文标题"))
+    #expect(extracted.text.contains("核心章节内容"))
+    #expect(!extracted.text.contains("广告推荐"))
+    #expect(!extracted.text.contains("友情链接"))
+
+    // 公开完整长文应优先采用；短登录拦截页绝不覆盖已有 AX 正文。
+    #expect(AXPageContentReader.shouldPreferFetchedHTML(axText: "导航 标题", fetchedText: longArticle))
+    #expect(!AXPageContentReader.shouldPreferFetchedHTML(axText: longArticle, fetchedText: "请先登录查看全部内容"))
+    #expect(AXPageContentReader.isBrowserBundleID("com.google.Chrome"))
+    #expect(!AXPageContentReader.isBrowserBundleID("com.apple.Notes"))
 }

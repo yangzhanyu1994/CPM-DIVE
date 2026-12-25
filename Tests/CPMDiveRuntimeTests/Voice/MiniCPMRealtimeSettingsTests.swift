@@ -195,6 +195,10 @@ import CPMDiveTestSupport
         #expect(page.contains("Aqara 智能门锁 D200i"))
         let url = await executor.execute(MiniCPMToolCall(id: "r3", name: "read_selected_text", argumentsJSON: #"{"scope":"https://www.aqara.cn"}"#))
         #expect(url.contains("https://www.aqara.cn"))
+        let browser = await executor.execute(MiniCPMToolCall(id: "r4", name: "read_selected_text", argumentsJSON: #"{"scope":"browser"}"#))
+        #expect(browser.contains("\"scope\":\"browser\""))
+        let scrollRead = await executor.execute(MiniCPMToolCall(id: "r5", name: "read_selected_text", argumentsJSON: #"{"scope":"scroll_read"}"#))
+        #expect(scrollRead.contains("\"scope\":\"scroll_read\""))
 
         // 复杂多步整理任务开启深度思考；简单单步命令保持关闭思考。
         #expect(PlannerPromptBuilder.isComplexMultiStepRequest("打开谷歌浏览器打开Aqara官网去产品列表看一下都有什么产品整理好放到我的备忘录里"))

@@ -188,7 +188,9 @@ public final class AXTextInserter: TextInserter, Sendable {
                 subrole: string(focused, kAXSubroleAttribute)
             )
             if case .secureField = refusal { return false }
-            if refusal == nil {
+            // 多行长文本写入备忘录等富文本编辑器时，AXSelectedText 容易丢换行或截断，改走下方剪贴板 ⌘V 一次性完整粘贴。
+            let preferPasteboardForRichMultiline = (bundleID == "com.apple.Notes") && (text.contains("\n") || text.count > 300)
+            if refusal == nil, !preferPasteboardForRichMultiline {
                 var settable: DarwinBoolean = false
                 if AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute as CFString, &settable) == .success,
                    settable.boolValue,

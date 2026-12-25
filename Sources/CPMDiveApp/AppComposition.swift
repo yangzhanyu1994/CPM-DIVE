@@ -1438,17 +1438,71 @@ final class AppComposition {
                     },
                     readPageContent: { scope in
                         let trimmed = scope.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmed.lowercased().hasPrefix("https://") || trimmed.lowercased().hasPrefix("http://") {
-                            guard let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: trimmed, maxCharacters: 5_000) else {
+                        let lower = trimmed.lowercased()
+                        if lower.hasPrefix("https://") || lower.hasPrefix("http://") {
+                            guard let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: trimmed, maxCharacters: 14_000) else {
                                 return MiniCPMDesktopTools.encodeJSON(["status": "failed", "message": "could not fetch public https webpage; open it in Chrome and call read_selected_text(scope=\"page\")"])
                             }
                             ShortcutTrace.log("minicpm web fetch chars=\(fetched.text.count) hasURL=\(fetched.url != nil)")
                             return MiniCPMDesktopTools.encodeJSON([
                                 "status": "done",
                                 "app": fetched.app,
+                                "source": "direct_url",
                                 "title": fetched.title,
                                 "url": fetched.url ?? trimmed,
                                 "text": fetched.text,
+                            ])
+                        }
+                        if lower == "browser" {
+                            guard var snapshot = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000) else {
+                                return MiniCPMDesktopTools.encodeJSON(["status": "empty", "message": "no active browser page found"])
+                            }
+                            var source = "browser"
+                            if let currentURL = snapshot.url,
+                               let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: currentURL, maxCharacters: 14_000),
+                               AXPageContentReader.shouldPreferFetchedHTML(axText: snapshot.text, fetchedText: fetched.text) {
+                                snapshot = PageContentSnapshot(
+                                    app: snapshot.app,
+                                    title: (snapshot.title.isEmpty ? fetched.title : snapshot.title),
+                                    url: currentURL,
+                                    text: fetched.text
+                                )
+                                source = "browser+html"
+                            }
+                            ShortcutTrace.log("minicpm browser read chars=\(snapshot.text.count) hasURL=\(snapshot.url != nil) src=\(source)")
+                            return MiniCPMDesktopTools.encodeJSON([
+                                "status": "done",
+                                "app": snapshot.app,
+                                "source": source,
+                                "title": snapshot.title,
+                                "url": snapshot.url ?? "",
+                                "text": snapshot.text,
+                            ])
+                        }
+                        if lower == "scroll_read" || lower == "full_page" {
+                            guard var snapshot = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 4) else {
+                                return MiniCPMDesktopTools.encodeJSON(["status": "empty", "message": "no scrollable front page found"])
+                            }
+                            var source = "scroll_read"
+                            if let currentURL = snapshot.url,
+                               let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: currentURL, maxCharacters: 14_000),
+                               AXPageContentReader.shouldPreferFetchedHTML(axText: snapshot.text, fetchedText: fetched.text) {
+                                snapshot = PageContentSnapshot(
+                                    app: snapshot.app,
+                                    title: (snapshot.title.isEmpty ? fetched.title : snapshot.title),
+                                    url: currentURL,
+                                    text: fetched.text
+                                )
+                                source = "scroll_read+html"
+                            }
+                            ShortcutTrace.log("minicpm scroll_read chars=\(snapshot.text.count) hasURL=\(snapshot.url != nil) src=\(source)")
+                            return MiniCPMDesktopTools.encodeJSON([
+                                "status": "done",
+                                "app": snapshot.app,
+                                "source": source,
+                                "title": snapshot.title,
+                                "url": snapshot.url ?? "",
+                                "text": snapshot.text,
                             ])
                         }
                         guard let front = await Self.frontExternalApp() else {
@@ -1457,26 +1511,36 @@ final class AppComposition {
                         if KnownApplications.isPasswordManager(front.bundleID, name: front.name) {
                             return MiniCPMDesktopTools.encodeJSON(["status": "blocked", "app": front.name, "message": "cannot read from a password manager"])
                         }
-                        var snapshot = AXPageContentReader.readFrontPage(maxCharacters: 5_000)
-                        // 若浏览器页面正文通过 AX 仅读到少量字且存在公开 https URL，自动用只读 HTTP 补全正文。
+                        var snapshot = AXPageContentReader.readFrontPage(maxCharacters: 14_000)
+                        var source = "front_app"
+                        // 若前台不是浏览器（例如已切到备忘录新建空白笔记）且正文较短无 URL，自动回读后台活跃浏览器网页。
+                        if !AXPageContentReader.isBrowserBundleID(front.bundleID),
+                           snapshot?.url == nil,
+                           (snapshot?.text.count ?? 0) < 600,
+                           let browserSnap = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000) {
+                            snapshot = browserSnap
+                            source = "background_browser"
+                        }
+                        // 只要拿到了公开 https URL，自动抓取干净 HTML 正文并与 AX 择优，避免长网页被截断。
                         if let currentURL = snapshot?.url,
-                           (snapshot?.text.count ?? 0) < 250,
-                           let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: currentURL, maxCharacters: 5_000),
-                           fetched.text.count > (snapshot?.text.count ?? 0) {
+                           let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: currentURL, maxCharacters: 14_000),
+                           AXPageContentReader.shouldPreferFetchedHTML(axText: snapshot?.text ?? "", fetchedText: fetched.text) {
                             snapshot = PageContentSnapshot(
-                                app: front.name,
+                                app: snapshot?.app ?? front.name,
                                 title: (snapshot?.title.isEmpty == false ? snapshot!.title : fetched.title),
                                 url: currentURL,
                                 text: fetched.text
                             )
+                            source += "+html"
                         }
                         guard let snapshot, !snapshot.text.isEmpty || snapshot.url != nil else {
                             return MiniCPMDesktopTools.encodeJSON(["status": "empty", "app": front.name, "message": "no readable page text found"])
                         }
-                        ShortcutTrace.log("minicpm page read chars=\(snapshot.text.count) hasURL=\(snapshot.url != nil)")
+                        ShortcutTrace.log("minicpm page read chars=\(snapshot.text.count) hasURL=\(snapshot.url != nil) src=\(source)")
                         return MiniCPMDesktopTools.encodeJSON([
                             "status": "done",
                             "app": snapshot.app,
+                            "source": source,
                             "title": snapshot.title,
                             "url": snapshot.url ?? "",
                             "text": snapshot.text,

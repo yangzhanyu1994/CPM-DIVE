@@ -324,7 +324,7 @@ public struct PlannerPromptBuilder: Sendable {
         guard configuration.promptTokenBudget >= Self.taskHintsMinimumPromptBudget else { return "" }
         return """
 
-        - You can do any multi-step task here; the safety gate checks risky steps. Write every step this screen allows, one per line (each runs on arrival); stop without done when the next needs the screen an action leaves (you get it); else end with done. <history> lists steps done: never repeat them. Web search: open-url a search page below with TERMS filled in; in a browser, press cmd+l to type an address. Content or a service this screen lacks: go there, unasked. Only if no app, site or search can do it, end with cannot "REASON" (short, specific).\(searchPages)
+        - You can do any multi-step task here; the safety gate checks risky steps. Write every step this screen allows, one per line (each runs on arrival); stop without done when the next needs the screen an action leaves (you get it); else end with done. <history> lists steps done: never repeat them. App switching: ALWAYS use open "APP OR BUNDLE ID" (e.g. open "com.google.Chrome", open "com.apple.Notes"); NEVER press cmd+space, Spotlight, Launchpad, or click a covered background window to switch apps. Web scrolling: target the main content area or focused with large vertical deltas (scroll focused 0,-600 for down, 0,600 for up) or press page-down / page-up. Web search: open-url a search page below with TERMS filled in; in a browser, press cmd+l to type an address. Content or a service this screen lacks: go there, unasked. Only if no app, site or search can do it, end with cannot "REASON" (short, specific).\(searchPages)
         """
     }
 
@@ -913,11 +913,9 @@ public struct PlannerPromptBuilder: Sendable {
     /// 将 macOS `AXCustomAction` 的多行格式（`"Name:删除\nTarget:0x...\nSelector:..."`）精简为干净可读动作名（`"删除"`），
     /// 便于规划器直接发出 `element-action @eN "删除"`，再由执行层精确映射回完整原始动作名。
     static func cleanActionName(_ raw: String) -> String {
+        guard raw.hasPrefix("Name:") else { return raw }
         let firstLine = raw.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? raw
-        if firstLine.hasPrefix("Name:") {
-            return String(firstLine.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(firstLine.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Apple 备忘录与 Finder 桌面删除指引：引导规划器使用可靠且合法的原生删除动作，避免盲拖到 Dock 废纸篓或误点工具栏。

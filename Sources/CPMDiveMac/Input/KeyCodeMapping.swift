@@ -156,6 +156,38 @@ public enum CGInputMapping: Sendable {
         if rounded <= Double(Int32.min) { return Int32.min }
         return Int32(rounded)
     }
+
+    /// 将滚动位移规范化并拆分为多段平滑微步：
+    /// 若规划器传入过小的像素位移（例如误把“5 行”写成 -5 像素），自动放大到可感知的翻页幅度（至少 420px），
+    /// 并拆成最多 4 段连续滚轮事件，避免浏览器单次跳变丢事件或无法触发懒加载。
+    public static func scrollStepDeltas(dx: Double, dy: Double) -> [(dx: Int32, dy: Int32)] {
+        let normalizedY = normalizeScrollMagnitude(dy, minimumMagnitude: 420)
+        let normalizedX = normalizeScrollMagnitude(dx, minimumMagnitude: 240)
+        guard normalizedX != 0 || normalizedY != 0 else { return [(0, 0)] }
+        let dominant = max(abs(normalizedX), abs(normalizedY))
+        let steps = dominant >= 320 ? 4 : (dominant >= 160 ? 2 : 1)
+        var result: [(dx: Int32, dy: Int32)] = []
+        var remX = normalizedX
+        var remY = normalizedY
+        for i in 0..<steps {
+            let left = steps - i
+            let stepX = left == 1 ? remX : (remX / Int32(left))
+            let stepY = left == 1 ? remY : (remY / Int32(left))
+            remX -= stepX
+            remY -= stepY
+            result.append((stepX, stepY))
+        }
+        return result
+    }
+
+    private static func normalizeScrollMagnitude(_ value: Double, minimumMagnitude: Double) -> Int32 {
+        guard value.isFinite, value != 0 else { return 0 }
+        let absVal = abs(value)
+        // 小于 120 像素通常来自模型误传“行数”或过保守步长，放大到最小有效翻屏像素。
+        let effective = absVal < 120 ? minimumMagnitude : min(absVal, 2_400)
+        let signed = value < 0 ? -effective : effective
+        return clampedScrollDelta(signed)
+    }
 }
 
 /// Splits strings into UTF-16 chunks without breaking surrogate pairs or grapheme clusters.
