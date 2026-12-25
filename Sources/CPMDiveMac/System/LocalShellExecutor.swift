@@ -136,13 +136,17 @@ public enum ShellTaskPipeline: Sendable {
         ]
         if localFileOps.contains(where: { lower.contains($0) }) { return true }
 
-        // 4. 本机系统状态/硬件查询。
-        let systemQueries = [
-            "查一下电量", "还有多少电", "电池电量", "磁盘空间", "硬盘空间", "硬盘还剩多少", "存储空间",
-            "内存占用", "cpu占用", "当前ip", "本机ip", "ip地址", "连着什么wifi", "哪个wifi",
-            "运行了哪些程序", "开了哪些软件", "check battery", "disk space", "my ip",
+        // 4. 本机系统状态/硬件/进程查询（组合语义匹配，避免绕去开“活动监视器”）。
+        let systemTargets = [
+            "电量", "电池", "磁盘", "硬盘", "存储空间", "内存", "cpu", "ip地址", "本机ip", "当前ip",
+            "wifi", "wi-fi", "后台程序", "后台进程", "运行了哪些程序", "开了哪些软件", "系统版本", "电脑配置",
+            "battery", "disk space", "memory usage", "cpu usage", "my ip",
         ]
-        if systemQueries.contains(where: { lower.contains($0) }) { return true }
+        let queryVerbs = ["查", "看", "检测", "多少", "什么", "哪些", "占用", "剩余", "状态", "情况", "check", "show", "what", "how much"]
+        if systemTargets.contains(where: { lower.contains($0) }),
+           queryVerbs.contains(where: { lower.contains($0) }) || lower.count <= 10 {
+            return true
+        }
 
         return false
     }

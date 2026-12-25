@@ -1384,6 +1384,11 @@ final class AppComposition {
                 }
                 let events = EventBus()
                 let router = await makeRouter()
+                if minicpmUserStopped || Task.isCancelled {
+                    ShortcutTrace.log("minicpm start aborted after makeRouter (user stopped)")
+                    await stopMiniCPM(userInitiated: true)
+                    return
+                }
                 var effectiveSettings = settings
                 // Global silent mode always overrides MiniCPM spoken audio so the assistant stays quiet.
                 if model.silent {
@@ -1829,6 +1834,11 @@ final class AppComposition {
                     }
                 }
                 try await realtime.start()
+                if minicpmUserStopped || Task.isCancelled {
+                    ShortcutTrace.log("minicpm start aborted after connect (user stopped)")
+                    await stopMiniCPM(userInitiated: true)
+                    return
+                }
                 ShortcutTrace.log("minicpm started mode=\(settings.mode.rawValue) reconnect=\(isReconnect)")
             } catch {
                 if minicpmUserStopped || Task.isCancelled {

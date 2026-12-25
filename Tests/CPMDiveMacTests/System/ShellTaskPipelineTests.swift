@@ -7,6 +7,8 @@ struct ShellTaskPipelineTests {
         #expect(ShellTaskPipeline.matches("帮我新建一个Excel表格放桌面"))
         #expect(ShellTaskPipeline.matches("桌面上有什么文件"))
         #expect(ShellTaskPipeline.matches("查一下电量"))
+        #expect(ShellTaskPipeline.matches("看下电脑内存占用情况"))
+        #expect(ShellTaskPipeline.matches("查看后台进程和CPU占用"))
         #expect(ShellTaskPipeline.matches("硬盘还剩多少空间"))
         #expect(ShellTaskPipeline.matches("用终端帮我建个文件夹"))
         #expect(ShellTaskPipeline.matches("运行快捷指令早安模式"))
