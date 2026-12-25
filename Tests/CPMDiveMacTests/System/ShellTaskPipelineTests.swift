@@ -38,4 +38,33 @@ struct ShellTaskPipelineTests {
         #expect(result.stdout.contains("ENV=empty"))
         #expect(!result.stdout.contains("sk-test1234567890123456789012345"))
     }
+
+    @Test func localShellExecutorDrainsHeavyDualStreamsWithoutDeadlockAndStopsOnCancel() async {
+        // 回归 04a：同时向 stdout 与 stderr 各输出 >128KB 数据，不得触发 64KB 管道死锁。
+        let heavy = await LocalShellExecutor.run(
+            command: "python3 -c 'import sys; sys.stderr.write(\"E\"*140000); sys.stderr.flush(); sys.stdout.write(\"O\"*140000); sys.stdout.flush()'",
+            timeoutSeconds: 8
+        )
+        #expect(!heavy.timedOut)
+        #expect(!heavy.cancelled)
+        #expect(heavy.exitCode == 0)
+        #expect(heavy.stdout.contains("OOOO"))
+        #expect(heavy.stderr.contains("EEEE"))
+
+        // 回归 04b：持续输出的测试进程在任务取消后立即终止并返回 cancelled，无阻塞等待超时。
+        let started = ContinuousClock.now
+        let task = Task {
+            await LocalShellExecutor.run(
+                command: "python3 -c 'import time, sys\nfor i in range(100):\n print(i, flush=True)\n time.sleep(0.1)'",
+                timeoutSeconds: 15
+            )
+        }
+        try? await Task.sleep(for: .milliseconds(250))
+        task.cancel()
+        let result = await task.value
+        let elapsed = ContinuousClock.now - started
+        #expect(result.cancelled)
+        #expect(!result.timedOut)
+        #expect(elapsed < .seconds(4))
+    }
 }

@@ -452,28 +452,85 @@ public enum WebResearchToNotesPipeline: Sendable {
         }
         try? await Task.sleep(for: .milliseconds(600))
 
-        // 最多尝试 2 次：显式聚焦正文 AXTextArea → 写剪贴板 → ⌘V 粘贴 → 回读正文长度实测验收。
-        let expectedMinDelta = min(max(20, text.count / 3), 200)
-        for attempt in 1...2 {
-            if Task.isCancelled { return false }
-            let beforeLen = await MainActor.run { focusNotesBodyAndMeasureLength(pid: pid, clickIfNeeded: true) } ?? 0
-            try? await Task.sleep(for: .milliseconds(120))
+        // 严格净增量验收：单次受控粘贴，绑定前台 Notes 进程与正文编辑区，不盲目重贴、不误覆用户新复制的剪贴板。
+        if Task.isCancelled { return false }
+        let focusCheck = await MainActor.run { () -> (isFront: Bool, beforeLength: Int?) in
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                return (false, nil)
+            }
+            let len = focusNotesBodyAndMeasureLength(pid: pid, clickIfNeeded: true)
+            return (true, len)
+        }
+        guard focusCheck.isFront, let beforeLen = focusCheck.beforeLength else {
+            ShortcutTrace.log("web-pipeline notes abort: frontmost changed or body focus missing")
+            return false
+        }
+        try? await Task.sleep(for: .milliseconds(120))
+        if Task.isCancelled { return false }
+
+        // 粘贴前备份用户原剪贴板纯文本并记录 changeCount；同时二次确认前台进程仍是 Notes 防止切窗误粘贴。
+        let pastePrep = await MainActor.run { () -> (ok: Bool, priorText: String?, ourChangeCount: Int) in
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                return (false, nil, 0)
+            }
+            let pb = NSPasteboard.general
+            let priorText = pb.string(forType: .string)
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            return (true, priorText, pb.changeCount)
+        }
+        guard pastePrep.ok else {
+            ShortcutTrace.log("web-pipeline notes abort before paste: frontmost changed")
+            return false
+        }
+        try? await Task.sleep(for: .milliseconds(80))
+        if Task.isCancelled { return false }
+
+        let pasted = await MainActor.run { () -> Bool in
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+            return postCommandKey(virtualKey: 0x09) // ⌘V
+        }
+        guard pasted else { return false }
+        try? await Task.sleep(for: .milliseconds(420))
+        let afterLen = await MainActor.run { measureNotesBodyLength(pid: pid) } ?? beforeLen
+        let verified = verifyNotesWriteDelta(beforeLength: beforeLen, afterLength: afterLen, expectedTextLength: text.count)
+        ShortcutTrace.log("web-pipeline notes verify before=\(beforeLen) after=\(afterLen) target=\(text.count) verified=\(verified)")
+
+        // 写入确认成功且用户期间没有新复制内容时，还原用户原本剪贴板；若写入未核实，保留内容供手动粘贴（前提仍是用户未新复制）。
+        if verified, let prior = pastePrep.priorText {
             await MainActor.run {
                 let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(text, forType: .string)
-            }
-            try? await Task.sleep(for: .milliseconds(80))
-            let pasted = await MainActor.run { postCommandKey(virtualKey: 0x09) } // ⌘V
-            guard pasted else { continue }
-            try? await Task.sleep(for: .milliseconds(380))
-            let afterLen = await MainActor.run { measureNotesBodyLength(pid: pid) } ?? 0
-            ShortcutTrace.log("web-pipeline notes verify attempt=\(attempt) before=\(beforeLen) after=\(afterLen) target=\(text.count)")
-            if afterLen >= beforeLen + expectedMinDelta || afterLen >= min(text.count, 80) {
-                return true
+                if shouldRestoreClipboard(currentChangeCount: pb.changeCount, expectedPasteChangeCount: pastePrep.ourChangeCount) {
+                    pb.clearContents()
+                    pb.setString(prior, forType: .string)
+                }
             }
         }
-        return false
+        return verified
+    }
+
+    /// 严格校验备忘录正文长度净增量：彻底杜绝“原笔记已有 100 字、粘贴失败却按旧长度误判成功”。
+    public static func verifyNotesWriteDelta(
+        beforeLength: Int,
+        afterLength: Int,
+        expectedTextLength: Int
+    ) -> Bool {
+        guard expectedTextLength > 0, afterLength > beforeLength else { return false }
+        let expectedMinDelta: Int
+        if expectedTextLength < 20 {
+            expectedMinDelta = expectedTextLength
+        } else {
+            expectedMinDelta = min(max(20, expectedTextLength / 3), 200)
+        }
+        return (afterLength - beforeLength) >= expectedMinDelta
+    }
+
+    /// 仅当剪贴板自本应用写入后未被用户修改过时，才允许还原原剪贴板内容，绝不覆盖用户新复制的文本。
+    public static func shouldRestoreClipboard(
+        currentChangeCount: Int,
+        expectedPasteChangeCount: Int
+    ) -> Bool {
+        currentChangeCount == expectedPasteChangeCount
     }
 
     /// 采集前把运行中的目标浏览器切到前台，既让用户所见即所得，又方便触发前台滚动采集动态内容。

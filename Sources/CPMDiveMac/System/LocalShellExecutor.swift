@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import os
 import CPMDiveCore
@@ -12,6 +13,15 @@ public struct ShellExecutionResult: Equatable, Sendable {
     public var stdout: String
     public var stderr: String
     public var timedOut: Bool
+    public var cancelled: Bool
+
+    public init(exitCode: Int32, stdout: String, stderr: String, timedOut: Bool, cancelled: Bool = false) {
+        self.exitCode = exitCode
+        self.stdout = stdout
+        self.stderr = stderr
+        self.timedOut = timedOut
+        self.cancelled = cancelled
+    }
 
     public var combinedOutput: String {
         let parts = [stdout, stderr].filter { !$0.isEmpty }
@@ -19,72 +29,167 @@ public struct ShellExecutionResult: Equatable, Sendable {
     }
 }
 
-/// 在严格剥离敏感环境变量、限时 15 秒并脱敏输出的前提下，通过 `/bin/zsh -c` 执行受控本机命令。
+/// 在严格剥离敏感环境变量、限时 15 秒、并发读取双路输出防死锁、取消即终止子进程并脱敏输出的前提下，通过 `/bin/zsh -c` 执行受控本机命令。
 public enum LocalShellExecutor: Sendable {
+    private final class ProcessCancellationBox: @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock<(process: Process?, cancelled: Bool)>(initialState: (nil, false))
+
+        func attach(_ process: Process) -> Bool {
+            lock.withLock { state in
+                state.process = process
+                return state.cancelled
+            }
+        }
+
+        func cancel() {
+            let proc = lock.withLock { state -> Process? in
+                state.cancelled = true
+                return state.process
+            }
+            if let proc {
+                Self.terminateProcess(proc)
+            }
+        }
+
+        var isCancelled: Bool { lock.withLock { $0.cancelled } }
+
+        static func terminateProcess(_ process: Process) {
+            guard process.isRunning else { return }
+            let pid = process.processIdentifier
+            process.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + .milliseconds(300)) {
+                if process.isRunning, pid > 0 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
+        }
+    }
+
     public static func run(
         command: String,
         timeoutSeconds: Double = 15,
         maxOutputCharacters: Int = 4_000
     ) async -> ShellExecutionResult {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-                process.arguments = ["-c", command]
-                process.currentDirectoryURL = URL.homeDirectory
+        if Task.isCancelled {
+            return ShellExecutionResult(exitCode: -1, stdout: "", stderr: "", timedOut: false, cancelled: true)
+        }
+        let box = ProcessCancellationBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+                    process.arguments = ["-c", command]
+                    process.currentDirectoryURL = URL.homeDirectory
 
-                // 仅保留安全的最小运行环境变量，剥离一切 API Key / Token 环境变量。
-                let home = URL.homeDirectory.path
-                process.environment = [
-                    "HOME": home,
-                    "USER": NSUserName(),
-                    "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-                    "LANG": "zh_CN.UTF-8",
-                    "LC_ALL": "zh_CN.UTF-8",
-                ]
+                    // 仅保留安全的最小运行环境变量，剥离一切 API Key / Token 环境变量。
+                    let home = URL.homeDirectory.path
+                    process.environment = [
+                        "HOME": home,
+                        "USER": NSUserName(),
+                        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                        "LANG": "zh_CN.UTF-8",
+                        "LC_ALL": "zh_CN.UTF-8",
+                    ]
 
-                let outPipe = Pipe()
-                let errPipe = Pipe()
-                process.standardOutput = outPipe
-                process.standardError = errPipe
+                    let outPipe = Pipe()
+                    let errPipe = Pipe()
+                    process.standardOutput = outPipe
+                    process.standardError = errPipe
 
-                do {
-                    try process.run()
-                } catch {
+                    if box.attach(process) {
+                        continuation.resume(returning: ShellExecutionResult(
+                            exitCode: -1, stdout: "", stderr: "", timedOut: false, cancelled: true
+                        ))
+                        return
+                    }
+
+                    do {
+                        try process.run()
+                    } catch {
+                        continuation.resume(returning: ShellExecutionResult(
+                            exitCode: -1, stdout: "", stderr: "Failed to launch shell process", timedOut: false, cancelled: false
+                        ))
+                        return
+                    }
+
+                    if box.isCancelled {
+                        ProcessCancellationBox.terminateProcess(process)
+                    }
+
+                    let timedOutLock = OSAllocatedUnfairLock(initialState: false)
+                    let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                    timer.schedule(deadline: .now() + timeoutSeconds)
+                    timer.setEventHandler {
+                        timedOutLock.withLock { $0 = true }
+                        ProcessCancellationBox.terminateProcess(process)
+                    }
+                    timer.resume()
+
+                    // 并发流式读取 stdout 与 stderr 并限制缓存大小，彻底消除 64KB 管道死锁与大输出爆内存风险。
+                    let readGroup = DispatchGroup()
+                    let outStorage = OSAllocatedUnfairLock(initialState: Data())
+                    let errStorage = OSAllocatedUnfairLock(initialState: Data())
+
+                    readGroup.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let data = readPipeCapped(outPipe.fileHandleForReading, maxBytes: 65_536)
+                        outStorage.withLock { $0 = data }
+                        readGroup.leave()
+                    }
+
+                    readGroup.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let data = readPipeCapped(errPipe.fileHandleForReading, maxBytes: 32_768)
+                        errStorage.withLock { $0 = data }
+                        readGroup.leave()
+                    }
+
+                    process.waitUntilExit()
+                    readGroup.wait()
+                    timer.cancel()
+
+                    let timedOut = timedOutLock.withLock { $0 }
+                    let cancelled = box.isCancelled
+                    let outData = outStorage.withLock { $0 }
+                    let errData = errStorage.withLock { $0 }
+                    let rawOut = String(decoding: outData, as: UTF8.self)
+                    let rawErr = String(decoding: errData, as: UTF8.self)
+                    let safeOut = truncate(Redactor.redact(rawOut).trimmingCharacters(in: .whitespacesAndNewlines), limit: maxOutputCharacters)
+                    let safeErr = truncate(Redactor.redact(rawErr).trimmingCharacters(in: .whitespacesAndNewlines), limit: maxOutputCharacters / 2)
+
                     continuation.resume(returning: ShellExecutionResult(
-                        exitCode: -1, stdout: "", stderr: "Failed to launch shell process", timedOut: false
+                        exitCode: process.terminationStatus,
+                        stdout: safeOut,
+                        stderr: safeErr,
+                        timedOut: timedOut,
+                        cancelled: cancelled
                     ))
-                    return
                 }
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
 
-                let timedOutLock = OSAllocatedUnfairLock(initialState: false)
-                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-                timer.schedule(deadline: .now() + timeoutSeconds)
-                timer.setEventHandler {
-                    timedOutLock.withLock { $0 = true }
-                    if process.isRunning { process.terminate() }
-                }
-                timer.resume()
-
-                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                timer.cancel()
-
-                let timedOut = timedOutLock.withLock { $0 }
-                let rawOut = String(data: outData.prefix(65_536), encoding: .utf8) ?? ""
-                let rawErr = String(data: errData.prefix(32_768), encoding: .utf8) ?? ""
-                let safeOut = truncate(Redactor.redact(rawOut).trimmingCharacters(in: .whitespacesAndNewlines), limit: maxOutputCharacters)
-                let safeErr = truncate(Redactor.redact(rawErr).trimmingCharacters(in: .whitespacesAndNewlines), limit: maxOutputCharacters / 2)
-
-                continuation.resume(returning: ShellExecutionResult(
-                    exitCode: process.terminationStatus,
-                    stdout: safeOut,
-                    stderr: safeErr,
-                    timedOut: timedOut
-                ))
+    /// 持续排空管道直至 EOF，但仅保留前 `maxBytes` 字节，防止子进程写满管道缓冲阻塞或耗尽内存。
+    private static func readPipeCapped(_ handle: FileHandle, maxBytes: Int) -> Data {
+        var buffer = Data()
+        buffer.reserveCapacity(min(maxBytes, 8_192))
+        while true {
+            let chunk: Data
+            do {
+                guard let next = try handle.read(upToCount: 4_096), !next.isEmpty else { break }
+                chunk = next
+            } catch {
+                break
+            }
+            if buffer.count < maxBytes {
+                let remaining = maxBytes - buffer.count
+                buffer.append(chunk.prefix(remaining))
             }
         }
+        return buffer
     }
 
     private static func truncate(_ text: String, limit: Int) -> String {
@@ -183,11 +288,14 @@ public enum ShellTaskPipeline: Sendable {
                 risk: .high,
                 origin: .planner
             )
+            let shownCommand = planned.command.count <= 1_200
+                ? planned.command
+                : String(planned.command.prefix(1_200)) + "…（过长已截断）"
             let confirmation = ConfirmationRequest(
                 id: UUID(),
                 summary: zh
-                    ? "即将执行终端命令（\(planned.summary)）：\(reason)\n命令：\(String(planned.command.prefix(160)))"
-                    : "Confirm shell command (\(planned.summary)): \(reason)\n\(String(planned.command.prefix(160)))",
+                    ? "即将执行终端命令（\(planned.summary)）：\(reason)\n完整命令：\(shownCommand)"
+                    : "Confirm shell command (\(planned.summary)): \(reason)\nCommand: \(shownCommand)",
                 risk: .high,
                 step: step,
                 expiresAt: Date().addingTimeInterval(20)
@@ -207,6 +315,12 @@ public enum ShellTaskPipeline: Sendable {
         await overlay.show(state: .acting, detail: zh ? "CPM DIVE · 终端执行中：\(planned.summary)" : "Running: \(planned.summary)")
         let result = await LocalShellExecutor.run(command: planned.command, timeoutSeconds: 15)
         ShortcutTrace.log("shell-pipeline exit=\(result.exitCode) timedOut=\(result.timedOut) outChars=\(result.stdout.count) errChars=\(result.stderr.count)")
+
+        if result.cancelled {
+            let msg = zh ? "终端命令已取消并停止。" : "Shell command cancelled and stopped."
+            await overlay.showAnswer(msg, isComplete: true)
+            return Outcome(succeeded: false, blocked: true, command: planned.command, message: msg)
+        }
 
         if result.timedOut {
             let msg = zh ? "终端命令执行超过 15 秒已自动中止。" : "Shell command timed out after 15s."

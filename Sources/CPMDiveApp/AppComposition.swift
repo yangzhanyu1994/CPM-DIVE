@@ -60,6 +60,9 @@ final class AppComposition {
     private var minicpmStepLogTask: Task<Void, Never>?
     private var minicpmReconnectTask: Task<Void, Never>?
     private var minicpmPipelineTask: Task<WebResearchToNotesPipeline.Outcome, Never>?
+    private var minicpmShellTask: Task<ShellTaskPipeline.Outcome, Never>?
+    /// 记录因实时保活让出而尚未结束的桌面任务进度（按规范化指令复用同一任务 ID，避免续跑时重复新建/写入）。
+    private var minicpmInFlightTask: (id: String, normalizedRequest: String, completedSteps: [String])?
     private var minicpmLive = false
     private var minicpmWakeClaimed = false
     private var minicpmUserStopped = false
@@ -1579,7 +1582,7 @@ final class AppComposition {
                             return MiniCPMDesktopTools.encodeJSON(["status": "blocked", "app": front.name, "message": "refused to write into a password manager or terminal"])
                         }
                         let inserted = await MainActor.run {
-                            AXTextInserter.insertAtCurrentFocus(text, allowTerminal: false)
+                            AXTextInserter.insertAtCurrentFocus(text, allowTerminal: false, expectedPID: front.pid)
                         }
                         if inserted {
                             await MainActor.run { self?.requestMade = true }
@@ -1674,12 +1677,17 @@ final class AppComposition {
                     }
                     // 分级受控终端执行器：文件/表格生成、本机目录查询、系统状态与显式终端任务 100ms 精准执行。
                     if ShellTaskPipeline.matches(request), let generator = researchGenerator {
-                        let outcome = await ShellTaskPipeline.run(
-                            request: request,
-                            generator: generator,
-                            overlay: assembly.overlay,
-                            locale: locale
-                        )
+                        let shellTask = Task {
+                            await ShellTaskPipeline.run(
+                                request: request,
+                                generator: generator,
+                                overlay: assembly.overlay,
+                                locale: locale
+                            )
+                        }
+                        await MainActor.run { self?.minicpmShellTask = shellTask }
+                        let outcome = await shellTask.value
+                        await MainActor.run { self?.minicpmShellTask = nil }
                         if outcome.succeeded {
                             await MainActor.run { self?.requestMade = true }
                             return Self.miniCPMToolJSON([
@@ -1694,12 +1702,28 @@ final class AppComposition {
                             ])
                         }
                     }
-                    let transcript = MiniCPMDesktopTools.addressedTranscript(request: request, locale: locale)
+                    let normalizedReq = request.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let priorTask = await MainActor.run { () -> (id: String, completedSteps: [String])? in
+                        guard let existing = self?.minicpmInFlightTask,
+                              existing.normalizedRequest == normalizedReq || normalizedReq.contains(existing.normalizedRequest) || existing.normalizedRequest.contains(normalizedReq) else {
+                            return nil
+                        }
+                        return (existing.id, existing.completedSteps)
+                    }
+                    let taskID = priorTask?.id ?? String(UUID().uuidString.prefix(8))
+                    let effectiveRequest: String
+                    if let prior = priorTask, !prior.completedSteps.isEmpty {
+                        let doneText = prior.completedSteps.suffix(8).joined(separator: "、")
+                        effectiveRequest = "\(request)（续跑任务 \(taskID)，已完成：\(doneText)。请直接检查当前界面并仅继续未完成步骤，严禁重复新建或重复写入）"
+                    } else {
+                        effectiveRequest = request
+                    }
+                    let transcript = MiniCPMDesktopTools.addressedTranscript(request: effectiveRequest, locale: locale)
                     let before = Set(await assembly.journal.entries().map(\.id))
                     let answerBefore = await MainActor.run { self?.overlay.currentAnswerText }
-                    // 防止单次长耗时多步任务拖垮面壁实时会话（服务端等待过久会触发 model_protocol_error）；
-                    // 若正在等待用户点击删除/付款确认框则不打断。触发保活让出时标记 yieldedByWatchdog，
-                    // 以便回传 status="in_progress" 让 MiniCPM 立即接力续跑，而非误判完成停下汇报。
+                    let isContinuous = PlannerPromptBuilder.isContinuousUntilGoalRequest(request)
+                    // 持续/游戏任务按 12s 切分续跑保活；普通一次性创建/写入任务放宽到 35s，避免腰斩后重做。
+                    let watchdogSeconds = isContinuous ? 12 : 35
                     final class WatchdogYieldBox: @unchecked Sendable {
                         private let lock = NSLock()
                         private var triggered = false
@@ -1710,12 +1734,12 @@ final class AppComposition {
                     let currentOverlayForGuard = await MainActor.run { self?.overlay }
                     let turnTask = Task { await current.runTurn(transcript: transcript) }
                     let watchdog = Task {
-                        try? await Task.sleep(for: .seconds(12))
+                        try? await Task.sleep(for: .seconds(watchdogSeconds))
                         guard !Task.isCancelled else { return }
                         let asking = await MainActor.run { currentOverlayForGuard?.isAsking == true }
                         guard !asking else { return }
                         watchdogYielded.mark()
-                        ShortcutTrace.log("minicpm tool turn reached 12s budget; yielding progress to keep realtime alive")
+                        ShortcutTrace.log("minicpm tool turn reached \(watchdogSeconds)s budget; yielding progress task=\(taskID)")
                         await current.interrupt(source: .ui)
                     }
                     await turnTask.value
@@ -1723,74 +1747,50 @@ final class AppComposition {
                     let finalState = await current.state
                     let added = await assembly.journal.entries().filter { !before.contains($0.id) }
                     let succeeded = added.filter { $0.outcome == .success }
-                    ShortcutTrace.log("minicpm tool journal=\(added.count) succeeded=\(succeeded.count) yielded=\(watchdogYielded.value) state=\(finalState.rawValue)")
-                    // 用户主动动鼠标/按 Esc 接管时立即返回强刹停信号，防止 MiniCPM 以为“未按上”而继续连发。
-                    if !watchdogYielded.value, finalState == .interrupted {
-                        return Self.miniCPMToolJSON([
-                            "status": "cancelled",
-                            "user_interrupted": "true",
-                            "message": "User took over the mouse or keyboard. STOP immediately and do NOT call perform_desktop_request again until the user asks.",
-                        ])
-                    }
-                    // 若完成验收门发现外部阻塞（如登录窗/验证码）或未完整达成，诚实返回 blocked 禁止谎报完成。
-                    if let blockReason = await current.lastTurnVerificationBlockReason, !blockReason.isEmpty {
-                        return Self.miniCPMToolJSON([
-                            "status": "blocked",
-                            "message": blockReason,
-                        ])
-                    }
-                    if watchdogYielded.value, !succeeded.isEmpty {
-                        await MainActor.run { self?.requestMade = true }
-                        let summary = succeeded.map(\.redactedSummary).joined(separator: "; ")
-                        return Self.miniCPMToolJSON([
-                            "status": "in_progress",
-                            "continuing": "true",
-                            "steps_completed": "\(succeeded.count)",
-                            "result": summary,
-                            "message": "Completed a batch of steps; the continuous task is NOT finished yet. Immediately call perform_desktop_request again to keep going until the goal or Game Over without stopping to report.",
-                        ])
-                    }
-                    if !succeeded.isEmpty {
-                        await MainActor.run { self?.requestMade = true }
-                        let summary = succeeded.map(\.redactedSummary).joined(separator: "; ")
-                        let screenChanged = await current.lastObservedScreenChanged
-                        var payload: [String: String] = [
-                            "status": "done",
-                            "screen_changed": screenChanged == false ? "false" : "true",
-                            "result": summary,
-                        ]
-                        if screenChanged == false {
-                            payload["hint"] = "Screen did NOT change after this action — this direction may be blocked or the board lacks focus. Try a DIFFERENT direction instead of repeating the same key."
-                        } else if !Self.isSingleKeyOnlySummary(summary),
-                                  let front = await Self.frontExternalApp(),
-                                  AXPageContentReader.isBrowserBundleID(front.bundleID),
-                                  let pageSnap = AXPageContentReader.readFrontPage(maxCharacters: 3_500, timeoutSeconds: 0.35),
-                                  !pageSnap.text.isEmpty {
-                            // 在浏览器完成打开/点击/滚动后顺手附带当前页清晰正文，防止实时模型漏调读页工具而凭糊图猜测。
-                            payload["page_title"] = pageSnap.title
-                            if let url = pageSnap.url { payload["page_url"] = url }
-                            payload["page_excerpt"] = pageSnap.text
-                        }
-                        return Self.miniCPMToolJSON(payload)
-                    }
+                    let blockReason = await current.lastTurnVerificationBlockReason
+                    let unverifiedReason = await current.lastTurnVerificationUnverifiedReason
+                    let screenChanged = await current.lastObservedScreenChanged
                     let answerAfter = await MainActor.run { self?.overlay.currentAnswerText }
-                    if let answerAfter, !answerAfter.isEmpty, answerAfter != answerBefore {
+                    let answerShown = (answerAfter != nil && !(answerAfter?.isEmpty ?? true) && answerAfter != answerBefore)
+                    ShortcutTrace.log("minicpm tool task=\(taskID) journal=\(added.count) succeeded=\(succeeded.count) yielded=\(watchdogYielded.value) state=\(finalState.rawValue)")
+
+                    let evaluation = MiniCPMToolOutcomeEvaluator.evaluate(
+                        taskID: taskID,
+                        added: added,
+                        finalState: finalState,
+                        watchdogYielded: watchdogYielded.value,
+                        verificationBlockReason: blockReason,
+                        verificationUnverifiedReason: unverifiedReason,
+                        screenChanged: screenChanged,
+                        answerShown: answerShown,
+                        isContinuousTask: isContinuous
+                    )
+                    if evaluation.countsAsRequestMade {
                         await MainActor.run { self?.requestMade = true }
-                        return Self.miniCPMToolJSON(["status": "answered", "message": "answer shown on screen"])
                     }
-                    if let last = added.last {
-                        switch last.outcome {
-                        case .cancelled:
-                            return Self.miniCPMToolJSON(["status": "cancelled", "message": "cancelled or declined by user"])
-                        case .skipped:
-                            return Self.miniCPMToolJSON(["status": "blocked", "message": "blocked or skipped by safety rule"])
-                        case .failed:
-                            return Self.miniCPMToolJSON(["status": "failed", "message": "desktop action did not complete"])
-                        case .success:
-                            break
+                    if evaluation.status == "in_progress" {
+                        let mergedSteps = (priorTask?.completedSteps ?? []) + succeeded.map(\.redactedSummary)
+                        await MainActor.run {
+                            self?.minicpmInFlightTask = (id: taskID, normalizedRequest: normalizedReq, completedSteps: Array(mergedSteps.suffix(12)))
                         }
+                    } else {
+                        await MainActor.run { self?.minicpmInFlightTask = nil }
                     }
-                    return Self.miniCPMToolJSON(["status": "no_action", "message": "no desktop action ran"])
+                    var payload = evaluation.payload
+                    if evaluation.status == "done",
+                       screenChanged != false,
+                       let summary = payload["result"],
+                       !Self.isSingleKeyOnlySummary(summary),
+                       let front = await Self.frontExternalApp(),
+                       AXPageContentReader.isBrowserBundleID(front.bundleID),
+                       let pageSnap = AXPageContentReader.readFrontPage(maxCharacters: 3_500, timeoutSeconds: 0.35),
+                       !pageSnap.text.isEmpty {
+                        // 在浏览器完成打开/点击/滚动后顺手附带当前页清晰正文，防止实时模型漏调读页工具而凭糊图猜测。
+                        payload["page_title"] = pageSnap.title
+                        if let url = pageSnap.url { payload["page_url"] = url }
+                        payload["page_excerpt"] = pageSnap.text
+                    }
+                    return Self.miniCPMToolJSON(payload)
                 })
                 let currentOverlay = overlay
                 let realtimeOverlay = MiniCPMConfirmationSafeOverlay(
@@ -1805,7 +1805,13 @@ final class AppComposition {
                         audioOutput: assembly.speakers,
                         screen: effectiveSettings.mode == .omni ? assembly.screen : nil,
                         tools: tools,
-                        overlay: realtimeOverlay
+                        overlay: realtimeOverlay,
+                        frontAppID: {
+                            await MainActor.run {
+                                let front = NSWorkspace.shared.frontmostApplication
+                                return front?.bundleIdentifier ?? front?.localizedName
+                            }
+                        }
                     ),
                     locale: locale,
                     onLog: { ShortcutTrace.log($0) }
@@ -1942,6 +1948,9 @@ final class AppComposition {
             minicpmReconnectTask = nil
             minicpmPipelineTask?.cancel()
             minicpmPipelineTask = nil
+            minicpmShellTask?.cancel()
+            minicpmShellTask = nil
+            minicpmInFlightTask = nil
         }
         minicpmMonitorTask?.cancel()
         minicpmMonitorTask = nil

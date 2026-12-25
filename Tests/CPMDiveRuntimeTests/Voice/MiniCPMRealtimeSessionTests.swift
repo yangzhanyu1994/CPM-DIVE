@@ -383,6 +383,154 @@ private actor RecordingTools: MiniCPMToolExecuting {
         #expect(events.contains(.serverClosed(reason: "max_duration")))
         #expect(events.contains(.closed))
     }
+
+    @Test func userTakeoverCancelsQueuedWriteAndMenuActionsUntilExplicitResume() async throws {
+        // 回归 02：排队写入和菜单操作，执行前接管鼠标，旧队列绝不继续执行；仅在明确恢复后才恢复控制。
+        actor HoldingTools: MiniCPMToolExecuting {
+            private(set) var executedIDs: [String] = []
+            private var releaseFirst: CheckedContinuation<Void, Never>?
+            private var firstEntered = false
+            func execute(_ call: MiniCPMToolCall) async -> String {
+                executedIDs.append(call.id)
+                if call.id == "tc_1" {
+                    firstEntered = true
+                    await withCheckedContinuation { releaseFirst = $0 }
+                }
+                return #"{"status":"done"}"#
+            }
+            func isFirstEntered() -> Bool { firstEntered }
+            func resumeFirst() { releaseFirst?.resume(); releaseFirst = nil }
+        }
+
+        let socket = SessionSocket()
+        socket.enqueue(#"{"type":"session.created","session_id":"sess_takeover"}"#)
+        let input = FakeAudioInput(staysOpen: true)
+        let tools = HoldingTools()
+        var settings = MiniCPMRealtimeSettings()
+        settings.mode = .audio
+        settings.generateAudio = false
+        let session = MiniCPMRealtimeSession(
+            settings: settings,
+            apiKey: Secret("fixture-key"),
+            dependencies: .init(audioInput: input, audioOutput: FakeAudioOutput(), tools: tools),
+            locale: "zh-CN",
+            paceUnits: false,
+            open: { _ in socket }
+        )
+        try await session.start()
+
+        // 先入队第 1 个阻塞中的动作，再紧跟排队光标写入与菜单操作。
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_1","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"打开备忘录\"}"}}"#)
+        try await waitUntil { await tools.isFirstEntered() }
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_write","call":{"name":"insert_text_at_cursor","arguments":"{\"text\":\"不应该写入\"}"}}"#)
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_menu","call":{"name":"press_front_app_menu","arguments":"{\"title\":\"新建\"}"}}"#)
+        for _ in 0..<20 { await Task.yield() }
+
+        // 触发人工接管并释放第 1 个任务：排队的写入和菜单都不得执行。
+        await session.recordUserTakeover()
+        await tools.resumeFirst()
+        #expect(await session.isDesktopPausedByTakeover == true)
+
+        // 接管期间新到的写入/菜单也必须立刻被拦截返回 user_interrupted。
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_after","call":{"name":"insert_text_at_cursor","arguments":"{\"text\":\"接管后仍不该写\"}"}}"#)
+        try await waitUntil {
+            socket.sent().contains { $0.contains("tc_after") && $0.contains("user_interrupted") }
+        }
+        let executedBeforeResume = await tools.executedIDs
+        #expect(executedBeforeResume == ["tc_1"])
+
+        // 显式恢复控制后，新的指令才允许执行。
+        await session.resumeDesktopControl()
+        #expect(await session.isDesktopPausedByTakeover == false)
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_new","call":{"name":"press_front_app_menu","arguments":"{\"title\":\"保存\"}"}}"#)
+        try await waitUntil { await tools.executedIDs.contains("tc_new") }
+        await session.stop()
+    }
+
+    @Test func staleOrSwitchedWindowScreenFailureBlocksVisualActionsUntilFreshFrame() async throws {
+        // 回归 06：切窗后连续截图失败，旧缓存画面立即失效，依赖视觉的动作被阻断；恢复抓帧后继续执行。
+        final class SwitchableScreen: ScreenSource, @unchecked Sendable {
+            private let lock = NSLock()
+            var shouldFail = false
+            var appID = "com.google.Chrome"
+            func displays() async throws -> [DisplayInfo] { [] }
+            func capture(_ configuration: CaptureConfiguration) async throws -> ScreenFrame {
+                let fail = lock.withLock { shouldFail }
+                if fail { throw CPMDiveError.invalidInput("capture failed") }
+                return jpegFrame()
+            }
+            func frames(_ config: CaptureConfiguration) -> AsyncThrowingStream<ScreenFrame, Error> {
+                AsyncThrowingStream { $0.finish() }
+            }
+            func setActivity(_ level: CaptureActivity) async {}
+            func setState(fail: Bool, appID: String) {
+                lock.withLock {
+                    self.shouldFail = fail
+                    self.appID = appID
+                }
+            }
+            func currentApp() -> String { lock.withLock { appID } }
+        }
+
+        let socket = SessionSocket()
+        socket.enqueue(#"{"type":"session.created","session_id":"sess_stale"}"#)
+        let input = FakeAudioInput(staysOpen: true)
+        let screen = SwitchableScreen()
+        let tools = RecordingTools()
+        var settings = MiniCPMRealtimeSettings()
+        settings.mode = .omni
+        settings.generateAudio = false
+        let session = MiniCPMRealtimeSession(
+            settings: settings,
+            apiKey: Secret("fixture-key"),
+            dependencies: .init(
+                audioInput: input,
+                audioOutput: FakeAudioOutput(),
+                screen: screen,
+                tools: tools,
+                frontAppID: { screen.currentApp() },
+                frameMaxAge: .seconds(5)
+            ),
+            locale: "zh-CN",
+            paceUnits: false,
+            open: { _ in socket }
+        )
+        try await session.start()
+        try await waitUntil { !input.recordedConfigurations().isEmpty }
+        // 第 1 帧正常抓到 Chrome 画面。
+        try await waitUntil {
+            input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
+            return socket.sent().contains { $0.contains("input.append") }
+        }
+        #expect(await session.isVisualFrameStale == false)
+
+        // 切换到备忘录后截图失败 -> 旧 Chrome 缓存立刻失效，跳过发送旧图、保持会话在线，并阻断依赖视觉的桌面动作。
+        screen.setState(fail: true, appID: "com.apple.Notes")
+        try await waitUntil {
+            input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
+            return await session.isVisualFrameStale == true
+        }
+        let appendsWhileStale = socket.sent().filter { $0.contains("input.append") }.count
+        input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
+        for _ in 0..<20 { await Task.yield() }
+        #expect(socket.sent().filter { $0.contains("input.append") }.count == appendsWhileStale)
+
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_stale","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"点发送\"}"}}"#)
+        try await waitUntil {
+            socket.sent().contains { $0.contains("tc_stale") && $0.contains("visual_stale") }
+        }
+        #expect(await tools.calls.isEmpty)
+
+        // 恢复抓帧后清除 visualStale 并恢复发送新帧，后续操作正常放行。
+        screen.setState(fail: false, appID: "com.apple.Notes")
+        try await waitUntil {
+            input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
+            return await session.isVisualFrameStale == false
+        }
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_fresh","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"点保存\"}"}}"#)
+        try await waitUntil { await tools.calls.count == 1 }
+        await session.stop()
+    }
 }
 
 private func pcmChunk(samples: Int, amplitude: Float) -> AudioChunk {

@@ -36,6 +36,11 @@ struct ShellCommandPolicyTests {
             "defaults write com.apple.dock autohide -bool true",
             "killall Chrome",
             "git push origin main",
+            // 回归 04：不在安全白名单中的写/执行/重定向/网络 python 命令默认走确认，绝不静默放行。
+            "echo 'x' > ~/Desktop/overwrite.txt",
+            "python3 -c 'import urllib.request; urllib.request.urlopen(\"https://example.com\")'",
+            "osascript -e 'tell application \"Finder\" to delete every file of desktop'",
+            "tar -czf ~/Desktop/all.tar.gz ~/Documents",
         ]
         for cmd in needsConfirm {
             if case .confirm = ShellCommandPolicy.evaluate(cmd) {

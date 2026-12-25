@@ -58,6 +58,172 @@ public enum ShellCommandPolicy: Sendable {
             }
         }
 
-        return .allow
+        // 3. 显式安全白名单：仅常用只读查询、安全建目录、本地表格生成或快捷指令可 0 确认直通；
+        // 其余未列入白名单的任意写/执行命令均默认走确认框完整展示后放行，绝不默认裸奔放行。
+        if isExplicitlyAllowedSafeCommand(trimmed) {
+            return .allow
+        }
+        return .confirm(reason: "此终端命令不在默认只读/本地安全工具白名单中，请核对完整命令后确认执行。")
+    }
+
+    /// 校验命令（含 `&&` / `;` / `|` 分段）是否全部落在安全的只读查询或受控本地工具白名单内。
+    private static func isExplicitlyAllowedSafeCommand(_ command: String) -> Bool {
+        // 含子命令替换或反引号动态求值时，一律交给用户确认。
+        if command.contains("`") || command.contains("$(") {
+            return false
+        }
+        // 含写文件重定向（如 `>`、`>>`）时，仅允许重定向到用户主目录/桌面/文稿/下载/临时目录且非隐藏配置，否则确认。
+        let segments = splitShellSegments(command)
+        guard !segments.isEmpty else { return false }
+
+        let readOnlyTools: Set<String> = [
+            "ls", "pwd", "whoami", "id", "uname", "date", "cal", "uptime", "hostname",
+            "sw_vers", "sysctl", "pmset", "vm_stat", "df", "du", "stat", "file", "wc",
+            "head", "tail", "sort", "uniq", "cut", "tr", "grep", "egrep", "fgrep", "rg",
+            "awk", "find", "mdfind", "mdls", "ps", "top", "ifconfig", "ipconfig",
+            "networksetup", "scutil", "system_profiler", "diskutil", "echo", "printf",
+            "cat", "which", "basename", "dirname", "realpath", "true", "false",
+        ]
+
+        for segment in segments {
+            let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let lower = trimmed.lowercased()
+            guard let executable = leadingExecutable(of: trimmed) else { return false }
+
+            if readOnlyTools.contains(executable) {
+                // 禁止用只读工具重定向覆盖系统或隐藏配置目录。
+                if containsUnsafeRedirection(lower) { return false }
+                // diskutil 仅放行只读 info/list。
+                if executable == "diskutil",
+                   !lower.hasPrefix("diskutil list"),
+                   !lower.hasPrefix("diskutil info") {
+                    return false
+                }
+                continue
+            }
+
+            if executable == "mkdir" {
+                if containsUnsafeRedirection(lower) || targetsProtectedSystemPath(lower) { return false }
+                continue
+            }
+
+            if executable == "open" {
+                if lower.contains("-a terminal") || lower.contains("-a iterm") { return false }
+                continue
+            }
+
+            if executable == "shortcuts" {
+                if lower.hasPrefix("shortcuts run ") || lower.hasPrefix("shortcuts list") {
+                    continue
+                }
+                return false
+            }
+
+            if executable == "python3" {
+                // 允许纯本地无网络、无系统破坏、无外部子进程的轻量 python3 脚本（如生成桌面 Excel/CSV）。
+                let riskyPython = [
+                    "urllib", "requests", "http.client", "socket", "subprocess",
+                    "os.system", "os.remove", "os.unlink", "shutil.rmtree", "eval(", "exec(",
+                ]
+                if riskyPython.contains(where: { lower.contains($0) }) || targetsProtectedSystemPath(lower) {
+                    return false
+                }
+                continue
+            }
+
+            // 其余命令一律要求确认。
+            return false
+        }
+        return true
+    }
+
+    private static func splitShellSegments(_ command: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        let chars = Array(command)
+        var i = 0
+        while i < chars.count {
+            let c = chars[i]
+            if escaped {
+                current.append(c)
+                escaped = false
+                i += 1
+                continue
+            }
+            if c == "\\", !inSingle {
+                escaped = true
+                current.append(c)
+                i += 1
+                continue
+            }
+            if c == "'", !inDouble {
+                inSingle.toggle()
+                current.append(c)
+                i += 1
+                continue
+            }
+            if c == "\"", !inSingle {
+                inDouble.toggle()
+                current.append(c)
+                i += 1
+                continue
+            }
+            if !inSingle, !inDouble {
+                if c == ";" || c == "\n" {
+                    result.append(current)
+                    current = ""
+                    i += 1
+                    continue
+                }
+                if c == "&", i + 1 < chars.count, chars[i + 1] == "&" {
+                    result.append(current)
+                    current = ""
+                    i += 2
+                    continue
+                }
+                if c == "|" {
+                    result.append(current)
+                    current = ""
+                    i += (i + 1 < chars.count && chars[i + 1] == "|") ? 2 : 1
+                    continue
+                }
+            }
+            current.append(c)
+            i += 1
+        }
+        if !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            result.append(current)
+        }
+        return result
+    }
+
+    private static func leadingExecutable(of segment: String) -> String? {
+        let tokens = segment.split(whereSeparator: \.isWhitespace).map(String.init)
+        for token in tokens {
+            // 跳过段首的临时变量赋值（例如 LC_ALL=C ls）。
+            if token.contains("="), !token.hasPrefix("="), !token.hasPrefix("-") {
+                continue
+            }
+            let base = (token as NSString).lastPathComponent.lowercased()
+            return base.isEmpty ? nil : base
+        }
+        return nil
+    }
+
+    private static func containsUnsafeRedirection(_ lowerSegment: String) -> Bool {
+        // 允许 2>/dev/null 这类错误静默重定向，其余文件重定向统一确认。
+        let cleaned = lowerSegment
+            .replacingOccurrences(of: "2>/dev/null", with: "")
+            .replacingOccurrences(of: "2>&1", with: "")
+        return cleaned.contains(">")
+    }
+
+    private static func targetsProtectedSystemPath(_ lowerSegment: String) -> Bool {
+        let protected = ["/system/", "/library/", "/etc/", "/usr/", "/bin/", "/sbin/", "/private/etc/"]
+        return protected.contains(where: { lowerSegment.contains($0) })
     }
 }

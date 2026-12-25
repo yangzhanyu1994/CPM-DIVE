@@ -306,6 +306,8 @@ public actor SessionCoordinator {
     public private(set) var lastObservedScreenChanged: Bool?
     /// 本轮被 Completion Verifier 判定阻塞或未完成的真实原因；非 nil 时禁止对外谎报已完成。
     public private(set) var lastTurnVerificationBlockReason: String?
+    /// 本轮若因验收请求异常/空白/未知格式而无法核实，记录未核实说明（避免误报完成或自动重复写入）。
+    public private(set) var lastTurnVerificationUnverifiedReason: String?
     /// 当前多步任务的可视化子目标状态机（单步普通任务为 nil，零额外开销）。
     private var turnChecklist: GoalChecklist?
     /// 防止端到端网页调研管道在触发导航子目标时递归重入。
@@ -2373,6 +2375,7 @@ public actor SessionCoordinator {
         endPhrase()
         lastObservedScreenChanged = nil
         lastTurnVerificationBlockReason = nil
+        lastTurnVerificationUnverifiedReason = nil
         turnChecklist = (continuedQuestion == nil && !pausesPlayer && !inWebResearchNavigation)
             ? GoalChecklist.build(for: transcript.text) : nil
         if let checklist = turnChecklist {
@@ -4387,6 +4390,16 @@ public actor SessionCoordinator {
                     await presentFailure(reason, generation: generation)
                     guard canContinueGeneration(generation) else { return }
                     await emitTiming(stage: .turnFinished, detail: "blocked")
+                    await transition(to: .idle, detail: nil, expectedGeneration: generation)
+                    return
+                case let .unverified(reason):
+                    diagnose("verifier unverified; keeping completed steps without repeating writes")
+                    turnChecklist?.markCurrentBlocked()
+                    lastTurnVerificationUnverifiedReason = reason
+                    launchDetachedTeardownIfActive(generation: generation)
+                    await presentFailure("未核实：\(reason)", generation: generation)
+                    guard canContinueGeneration(generation) else { return }
+                    await emitTiming(stage: .turnFinished, detail: "unverified")
                     await transition(to: .idle, detail: nil, expectedGeneration: generation)
                     return
                 }

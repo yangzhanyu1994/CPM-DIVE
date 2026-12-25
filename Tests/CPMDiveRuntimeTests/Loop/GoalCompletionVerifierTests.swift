@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import CPMDiveCore
+import CPMDiveProviders
 @testable import CPMDiveRuntime
 
 struct GoalCompletionVerifierTests {
@@ -131,5 +132,86 @@ struct GoalCompletionVerifierTests {
         #expect(GoalCompletionVerifier.parseModelVerdict("VERIFIED") == .verified)
         #expect(GoalCompletionVerifier.parseModelVerdict("INCOMPLETE: 还未把产品清单粘贴进备忘录") == .incomplete(missing: "还未把产品清单粘贴进备忘录"))
         #expect(GoalCompletionVerifier.parseModelVerdict("BLOCKED: 卡在微信扫码登录弹窗") == .blocked(reason: "卡在微信扫码登录弹窗"))
+        // 回归 01b：空白或未知格式绝不能默认落入 .verified。
+        if case .unverified = GoalCompletionVerifier.parseModelVerdict("") {} else {
+            Issue.record("Expected .unverified for blank verdict")
+        }
+        if case .unverified = GoalCompletionVerifier.parseModelVerdict("   \n  ") {} else {
+            Issue.record("Expected .unverified for whitespace verdict")
+        }
+        if case .unverified = GoalCompletionVerifier.parseModelVerdict("看起来差不多完成了") {} else {
+            Issue.record("Expected .unverified for unknown format verdict")
+        }
+    }
+
+    @Test func modelVerifierReturnsUnverifiedOnTransportFailureAndPartialFailureNeverReportsDone() async {
+        // 回归 01b：验收模型抛网络/超时异常时返回 .unverified，不降级为 .verified。
+        struct FailingGenerator: GeneratorProvider {
+            let id = ProviderID(rawValue: "test-fail")
+            let kind = ProviderKind.generator
+            let displayName = "Test Fail"
+            let capabilities: Set<Capability> = []
+            func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                AsyncThrowingStream { continuation in
+                    continuation.finish(throwing: URLError(.timedOut))
+                }
+            }
+        }
+        let verdict = await GoalCompletionVerifier.verifyWithModel(
+            request: "把网页内容整理到备忘录",
+            history: [entry("open \"Notes\"")],
+            snapshot: nil,
+            screenImage: nil,
+            generator: FailingGenerator()
+        )
+        if case .unverified = verdict {} else {
+            Issue.record("Expected .unverified on generator error, got \(verdict)")
+        }
+
+        // 回归 01a：模拟打开成功、写入失败，实时工具统一判定绝不能返回 done，且保留已完成步骤。
+        let mixedHistory = [
+            entry("open \"Notes\"", outcome: .success),
+            entry("type [3000 chars]", outcome: .failed(reason: "paste failed")),
+        ]
+        let det = GoalCompletionVerifier.verifyDeterministic(
+            request: "打开备忘录写入笔记",
+            checklist: nil,
+            history: mixedHistory,
+            snapshot: nil,
+            lastScreenChanged: true
+        )
+        if case .incomplete = det {} else {
+            Issue.record("Expected .incomplete when trailing step failed, got \(det)")
+        }
+        let eval = MiniCPMToolOutcomeEvaluator.evaluate(
+            taskID: "t01a",
+            added: mixedHistory,
+            finalState: .idle,
+            watchdogYielded: false,
+            verificationBlockReason: nil,
+            verificationUnverifiedReason: nil,
+            screenChanged: true,
+            answerShown: false,
+            isContinuousTask: false
+        )
+        #expect(eval.status == "failed")
+        #expect(eval.payload["task_id"] == "t01a")
+        #expect(eval.payload["completed_steps"]?.isEmpty == false)
+
+        // 回归 05：12s/35s 保活让出时携带 task_id、已完成步骤和防重做提示。
+        let progress = MiniCPMToolOutcomeEvaluator.evaluate(
+            taskID: "t05",
+            added: [entry("open \"Notes\"", outcome: .success), entry("press cmd+n", outcome: .success)],
+            finalState: .interrupted,
+            watchdogYielded: true,
+            verificationBlockReason: nil,
+            verificationUnverifiedReason: nil,
+            screenChanged: true,
+            answerShown: false,
+            isContinuousTask: false
+        )
+        #expect(progress.status == "in_progress")
+        #expect(progress.payload["task_id"] == "t05")
+        #expect(progress.payload["message"]?.contains("Do NOT recreate") == true)
     }
 }

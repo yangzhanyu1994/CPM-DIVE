@@ -229,6 +229,8 @@ public enum CompletionVerdict: Equatable, Sendable {
     case incomplete(missing: String)
     /// 遇到外部阻塞（如登录窗、验证码、权限弹窗）：诚实汇报卡点，严禁谎报已完成。
     case blocked(reason: String)
+    /// 验收证据缺失（验收请求异常、超时、空回复或未知格式）：保留已完成步骤，不误报完成也不自动重复写入。
+    case unverified(reason: String)
 }
 
 /// 独立完成验收门（Completion Verifier）：
@@ -247,6 +249,20 @@ public enum GoalCompletionVerifier: Sendable {
     ) -> CompletionVerdict {
         let lower = request.lowercased()
         let succeeded = history.filter { $0.outcome == .success }
+
+        // 0. 末尾步骤明确失败、被取消或被拦截时，绝不允许因前面有成功步骤而放行完成。
+        if let last = history.last, last.outcome != .success {
+            switch last.outcome {
+            case .failed:
+                return .incomplete(missing: "最后一步「\(last.redactedSummary)」执行失败，任务尚未完整完成。")
+            case .cancelled:
+                return .blocked(reason: "操作已被用户取消，保留已完成步骤。")
+            case .skipped:
+                return .blocked(reason: "最后一步「\(last.redactedSummary)」被安全规则拦截，任务未完成。")
+            case .success:
+                break
+            }
+        }
 
         // 1. 先检查是否卡在登录窗 / 扫码登录 / 验证码等外部人工障碍上（例如 WPS 登录窗）。
         if let blocker = detectExternalBlocker(in: snapshot, request: request) {
@@ -388,19 +404,26 @@ public enum GoalCompletionVerifier: Sendable {
                 if case let .textDelta(delta) = event { raw += delta }
             }
         } catch {
-            // 验收网络异常时不阻断已通过本地硬检查的任务，降级放行。
-            return .verified
+            // 验收请求超时或网络异常时绝不能降级为已完成，诚实标记未核实以避免重复写入。
+            return .unverified(reason: "验收请求异常或超时，未能确认任务是否完整完成，已保留已完成步骤。")
         }
         return parseModelVerdict(raw)
     }
 
     /// 解析模型终审输出为严格的 `CompletionVerdict`。
+    /// 仅当首行明确为 `VERIFIED` 时放行；空白或未知格式均返回 `.unverified`，禁止静默通过。
     public static func parseModelVerdict(_ raw: String) -> CompletionVerdict {
         let firstLine = raw
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty }) ?? ""
+        guard !firstLine.isEmpty else {
+            return .unverified(reason: "验收模型未返回有效内容，未能核实任务是否完整完成。")
+        }
         let upper = firstLine.uppercased()
+        if upper == "VERIFIED" || upper.hasPrefix("VERIFIED:") || upper.hasPrefix("VERIFIED ") {
+            return .verified
+        }
         if upper.hasPrefix("INCOMPLETE:") {
             let reason = String(firstLine.dropFirst("INCOMPLETE:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
             return .incomplete(missing: reason.isEmpty ? "仍有步骤尚未完成，请继续补齐。" : reason)
@@ -409,10 +432,156 @@ public enum GoalCompletionVerifier: Sendable {
             let reason = String(firstLine.dropFirst("BLOCKED:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
             return .blocked(reason: reason.isEmpty ? "遇到外部界面阻断，需要你手动处理后继续。" : reason)
         }
-        return .verified
+        return .unverified(reason: "验收输出格式无法识别，未能核实是否完整完成，请检查当前界面（未自动重复写入）。")
     }
 
     private static func containsAny(_ text: String, _ keywords: [String]) -> Bool {
         keywords.contains { text.contains($0) }
+    }
+}
+
+/// 统一实时桌面工具回合的最终结果判定，确保界面、语音和工具返回对同一任务 ID 使用同一结论，
+/// 杜绝“前面步骤成功、末尾写入失败却先报 done”以及“12 秒让出后无进度信息导致重复新建/写入”。
+public enum MiniCPMToolOutcomeEvaluator: Sendable {
+    public struct Evaluation: Equatable, Sendable {
+        public var status: String
+        public var payload: [String: String]
+        public var countsAsRequestMade: Bool
+    }
+
+    public static func evaluate(
+        taskID: String,
+        added: [JournalEntry],
+        finalState: AgentState,
+        watchdogYielded: Bool,
+        verificationBlockReason: String?,
+        verificationUnverifiedReason: String?,
+        screenChanged: Bool?,
+        answerShown: Bool,
+        isContinuousTask: Bool
+    ) -> Evaluation {
+        let succeeded = added.filter { $0.outcome == .success }
+        let completedSummary = succeeded.map(\.redactedSummary).joined(separator: "; ")
+
+        // 1. 用户主动接管鼠标/键盘/Esc：最高优先级立即刹停。
+        if !watchdogYielded, finalState == .interrupted {
+            return Evaluation(
+                status: "cancelled",
+                payload: [
+                    "task_id": taskID,
+                    "status": "cancelled",
+                    "user_interrupted": "true",
+                    "completed_steps": completedSummary,
+                    "message": "User took over the mouse or keyboard. STOP immediately and do NOT call any desktop action until the user gives a new explicit command.",
+                ],
+                countsAsRequestMade: false
+            )
+        }
+
+        // 2. 验收门未核实（网络异常/空白/未知格式）：诚实汇报未核实，严禁报完成或自动重复写入。
+        if let unverified = verificationUnverifiedReason, !unverified.isEmpty {
+            return Evaluation(
+                status: "unverified",
+                payload: [
+                    "task_id": taskID,
+                    "status": "unverified",
+                    "completed_steps": completedSummary,
+                    "message": unverified + " Do NOT repeat writing automatically; ask the user or inspect current content first.",
+                ],
+                countsAsRequestMade: !succeeded.isEmpty
+            )
+        }
+
+        // 3. 验收门发现阻塞或补救耗尽仍未完成：诚实返回 blocked。
+        if let blockReason = verificationBlockReason, !blockReason.isEmpty {
+            return Evaluation(
+                status: "blocked",
+                payload: [
+                    "task_id": taskID,
+                    "status": "blocked",
+                    "completed_steps": completedSummary,
+                    "message": blockReason,
+                ],
+                countsAsRequestMade: !succeeded.isEmpty
+            )
+        }
+
+        // 4. 关键修补（01a）：若末尾步骤明确失败/取消/被安全拦截，即便前面步骤成功也绝不报 done！
+        if !watchdogYielded, let last = added.last, last.outcome != .success {
+            let status: String
+            let reason: String
+            switch last.outcome {
+            case .failed:
+                status = "failed"
+                reason = "Step '\(last.redactedSummary)' failed. Earlier completed steps were kept; do NOT claim the task is done."
+            case .cancelled:
+                status = "cancelled"
+                reason = "Step '\(last.redactedSummary)' was cancelled or declined by the user."
+            case .skipped:
+                status = "blocked"
+                reason = "Step '\(last.redactedSummary)' was blocked by a safety rule."
+            case .success:
+                status = "done"
+                reason = ""
+            }
+            var payload: [String: String] = [
+                "task_id": taskID,
+                "status": status,
+                "failed_step": last.redactedSummary,
+                "message": reason,
+            ]
+            if !completedSummary.isEmpty {
+                payload["completed_steps"] = completedSummary
+            }
+            return Evaluation(status: status, payload: payload, countsAsRequestMade: !succeeded.isEmpty)
+        }
+
+        // 5. 预算让出保活（05）：附带 task_id 与已完成步骤，严禁续跑时重复新建或重复写入。
+        if watchdogYielded, !succeeded.isEmpty {
+            let hint = isContinuousTask
+                ? "Completed a batch of steps; the continuous task is NOT finished yet. Continue with task_id=\(taskID) from the current screen until Game Over."
+                : "Task paused for realtime keepalive with task_id=\(taskID). Already completed: [\(completedSummary)]. Do NOT recreate documents or paste again; inspect current screen and continue ONLY remaining steps."
+            return Evaluation(
+                status: "in_progress",
+                payload: [
+                    "task_id": taskID,
+                    "status": "in_progress",
+                    "continuing": "true",
+                    "steps_completed": "\(succeeded.count)",
+                    "completed_steps": completedSummary,
+                    "result": completedSummary,
+                    "message": hint,
+                ],
+                countsAsRequestMade: true
+            )
+        }
+
+        // 6. 全部步骤均成功（或末尾成功）。
+        if !succeeded.isEmpty {
+            var payload: [String: String] = [
+                "task_id": taskID,
+                "status": "done",
+                "screen_changed": screenChanged == false ? "false" : "true",
+                "result": completedSummary,
+            ]
+            if screenChanged == false {
+                payload["hint"] = "Screen did NOT change after this action — this direction may be blocked or the board lacks focus. Try a DIFFERENT direction instead of repeating the same key."
+            }
+            return Evaluation(status: "done", payload: payload, countsAsRequestMade: true)
+        }
+
+        if answerShown {
+            return Evaluation(
+                status: "answered",
+                payload: ["task_id": taskID, "status": "answered", "message": "answer shown on screen"],
+                countsAsRequestMade: true
+            )
+        }
+
+        return Evaluation(
+            status: "no_action",
+            payload: ["task_id": taskID, "status": "no_action", "message": "no desktop action ran"],
+            countsAsRequestMade: false
+        )
     }
 }

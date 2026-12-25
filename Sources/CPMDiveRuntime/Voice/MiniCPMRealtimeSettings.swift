@@ -122,6 +122,14 @@ public enum MiniCPMDesktopTools: Sendable {
         name == performDesktopRequest || name == runDesktopAction
     }
 
+    /// 覆盖所有会操控/写入桌面的工具（包含光标直接写入与菜单点击），用于人工接管时统一刹停与清空队列。
+    public static func isActionTool(_ name: String) -> Bool {
+        name == performDesktopRequest
+            || name == runDesktopAction
+            || name == insertTextAtCursor
+            || name == pressFrontAppMenu
+    }
+
     public static func requestText(from argumentsJSON: String) -> String? {
         guard let object = decodedArguments(from: argumentsJSON) else { return nil }
         return requestText(in: object)

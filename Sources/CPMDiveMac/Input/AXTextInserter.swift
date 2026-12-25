@@ -166,16 +166,20 @@ public final class AXTextInserter: TextInserter, Sendable {
     /// When `allowTerminal` is false, terminal emulators are also refused to avoid unintended command execution.
     /// Prefers direct `AXSelectedText` insertion; falls back to pasteboard + ⌘V for Electron/web views.
     @MainActor
-    public static func insertAtCurrentFocus(_ text: String, allowTerminal: Bool = true) -> Bool {
+    public static func insertAtCurrentFocus(_ text: String, allowTerminal: Bool = true, expectedPID: pid_t? = nil) -> Bool {
         guard !text.isEmpty, AXIsProcessTrusted() else { return false }
         guard let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
             return false
         }
+        let targetPID = front.processIdentifier
+        if let expectedPID, targetPID != expectedPID {
+            return false
+        }
         let bundleID = front.bundleIdentifier
         if bundleID.map(KnownApplications.isPasswordManager) == true { return false }
         if !allowTerminal, KnownApplications.isTerminal(bundleID) { return false }
-        let appElement = AXUIElementCreateApplication(front.processIdentifier)
+        let appElement = AXUIElementCreateApplication(targetPID)
         AXUIElementSetMessagingTimeout(appElement, 0.15)
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
@@ -200,12 +204,23 @@ public final class AXTextInserter: TextInserter, Sendable {
             }
         }
         // Fallback for web/Electron editors where AXSelectedText is not directly settable.
+        // 写入剪贴板与发送 ⌘V 前再次绑定前台进程，防止切窗瞬间把文本粘进错误应用；并在未被打断时保护原剪贴板。
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else {
+            return false
+        }
         let pasteboard = NSPasteboard.general
+        let previousText = pasteboard.string(forType: .string)
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
-        guard let source = CGEventSource(stateID: .combinedSessionState),
+        let ourChangeCount = pasteboard.changeCount
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
+              let source = CGEventSource(stateID: .combinedSessionState),
               let vDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
               let vUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false) else {
+            if let previousText, pasteboard.changeCount == ourChangeCount {
+                pasteboard.clearContents()
+                pasteboard.setString(previousText, forType: .string)
+            }
             return false
         }
         vDown.flags = .maskCommand
@@ -214,6 +229,16 @@ public final class AXTextInserter: TextInserter, Sendable {
         vUp.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
         vDown.post(tap: .cghidEventTap)
         vUp.post(tap: .cghidEventTap)
+        // 延迟 250ms 后，仅当用户期间没有新复制内容（changeCount 未变）才恢复原剪贴板。
+        if let previousText {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) {
+                let pb = NSPasteboard.general
+                if pb.changeCount == ourChangeCount {
+                    pb.clearContents()
+                    pb.setString(previousText, forType: .string)
+                }
+            }
+        }
         return true
     }
 }

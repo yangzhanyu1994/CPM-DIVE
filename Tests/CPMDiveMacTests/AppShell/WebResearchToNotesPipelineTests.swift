@@ -63,4 +63,17 @@ struct WebResearchToNotesPipelineTests {
         #expect(merged.contains("人体存在传感器 FP2"))
         #expect(merged.components(separatedBy: "Aqara D200i").count == 2)
     }
+
+    @Test func notesWriteDeltaRejectsUnchangedExistingNoteAndProtectsModifiedClipboard() {
+        // 回归 03a：原笔记已有 100 字，计划粘贴 3,000 字却毫无变化时，绝不能按原有长度误判成功。
+        #expect(!WebResearchToNotesPipeline.verifyNotesWriteDelta(beforeLength: 100, afterLength: 100, expectedTextLength: 3_000))
+        #expect(!WebResearchToNotesPipeline.verifyNotesWriteDelta(beforeLength: 100, afterLength: 150, expectedTextLength: 3_000))
+        #expect(WebResearchToNotesPipeline.verifyNotesWriteDelta(beforeLength: 100, afterLength: 3_100, expectedTextLength: 3_000))
+        #expect(WebResearchToNotesPipeline.verifyNotesWriteDelta(beforeLength: 0, afterLength: 12, expectedTextLength: 12))
+        #expect(!WebResearchToNotesPipeline.verifyNotesWriteDelta(beforeLength: 0, afterLength: 5, expectedTextLength: 12))
+
+        // 回归 03b：用户中途复制了新内容（changeCount 变化）时，绝不覆盖用户新剪贴板。
+        #expect(WebResearchToNotesPipeline.shouldRestoreClipboard(currentChangeCount: 42, expectedPasteChangeCount: 42))
+        #expect(!WebResearchToNotesPipeline.shouldRestoreClipboard(currentChangeCount: 43, expectedPasteChangeCount: 42))
+    }
 }
