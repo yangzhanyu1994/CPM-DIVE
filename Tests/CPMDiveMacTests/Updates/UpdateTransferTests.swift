@@ -45,14 +45,14 @@ private final class FakeNetwork: URLProtocol, @unchecked Sendable {
 struct UpdateTransferTests {
     private let content = Data((0..<200_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
     private let id = UUID().uuidString
-    private var address: String { "https://github.com/\(id)/Versailles-0.2.2.dmg" }
+    private var address: String { "https://github.com/\(id)/CPM-DIVE-0.2.2.dmg" }
     private var storage: String { "https://objects.githubusercontent.com/\(id)" }
     private var transfer: UpdateTransfer { UpdateTransfer(source: .gitHub, protocols: [FakeNetwork.self]) }
 
     private func sha256(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
 
     private func image(size: Int? = nil, digest: UpdateOffer.Image.Digest? = nil, at url: String? = nil) -> UpdateOffer.Image {
-        .init(name: "Versailles-0.2.2.dmg", url: URL(string: url ?? address)!, size: size ?? content.count,
+        .init(name: "CPM-DIVE-0.2.2.dmg", url: URL(string: url ?? address)!, size: size ?? content.count,
               digest: digest ?? .sha256(sha256(content)))
     }
 
@@ -73,7 +73,7 @@ struct UpdateTransferTests {
             let headers = request.allHTTPHeaderFields ?? [:]
             #expect(Set(headers.keys.map { $0.lowercased() }).isSubset(of: ["user-agent", "accept", "accept-language", "accept-encoding"]),
                     "\(headers.keys)")
-            #expect((headers["User-Agent"] ?? "Versailles") == "Versailles")
+            #expect((headers["User-Agent"] ?? "CPM-DIVE") == "CPM-DIVE")
         }
     }
 
@@ -108,7 +108,7 @@ struct UpdateTransferTests {
     @Test func readsTheDigestFromItsFile() async throws {
         let list = address + ".sha256"
         FakeNetwork.set(address, .data(content))
-        FakeNetwork.set(list, .data(Data("\(sha256(content))  Versailles-0.2.2.dmg\n".utf8)))
+        FakeNetwork.set(list, .data(Data("\(sha256(content))  CPM-DIVE-0.2.2.dmg\n".utf8)))
         #expect(try await download(image(digest: .listed(at: URL(string: list)!))) == content)
         FakeNetwork.set(list, .data(Data("\(sha256(content))  other.dmg\n".utf8)))
         await #expect(throws: UpdateTransferError.wrongDigest) { try await download(image(digest: .listed(at: URL(string: list)!))) }
@@ -118,10 +118,10 @@ struct UpdateTransferTests {
         let folder = FileManager.default.temporaryDirectory.appending(path: "feed-" + id)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let file = folder.appending(path: "Versailles-0.2.2.dmg"), feed = folder.appending(path: "feed.json")
+        let file = folder.appending(path: "CPM-DIVE-0.2.2.dmg"), feed = folder.appending(path: "feed.json")
         try content.write(to: file)
         try Data("""
-        {"tag_name": "v0.2.2", "assets": [{"name": "Versailles-0.2.2.dmg", "size": \(content.count),
+        {"tag_name": "v0.2.2", "assets": [{"name": "CPM-DIVE-0.2.2.dmg", "size": \(content.count),
          "digest": "sha256:\(sha256(content))", "browser_download_url": "\(file.absoluteString)"}]}
         """.utf8).write(to: feed)
         let source = try #require(UpdateSource(localFeed: feed.path))

@@ -99,7 +99,7 @@ public enum UpdateFeed {
         let release = try JSONDecoder().decode(Release.self, from: data)
         guard release.draft != true, release.prerelease != true, let version = AppVersionNumber(release.tag_name)
         else { return nil }
-        let name = "Versailles-\(version).dmg"
+        let name = "CPM-DIVE-\(version).dmg"
         func file(_ name: String) -> (Release.Asset, URL)? {
             guard let asset = release.assets?.first(where: { $0.name == name }),
                   let url = URL(string: asset.browser_download_url),

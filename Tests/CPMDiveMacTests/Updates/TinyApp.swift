@@ -11,13 +11,13 @@ struct TinyApp {
         let files = FileManager.default, contents = app.appending(path: "Contents")
         try files.createDirectory(at: contents.appending(path: "MacOS"), withIntermediateDirectories: true)
         try files.createDirectory(at: contents.appending(path: "Resources"), withIntermediateDirectories: true)
-        let plist: [String: Any] = ["CFBundleIdentifier": identifier, "CFBundleExecutable": "Versailles",
+        let plist: [String: Any] = ["CFBundleIdentifier": identifier, "CFBundleExecutable": "CPMDive",
                                     "CFBundlePackageType": "APPL", "CFBundleShortVersionString": version,
                                     "LSMinimumSystemVersion": minimum]
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             .write(to: contents.appending(path: "Info.plist"))
         try Data(version.utf8).write(to: contents.appending(path: "Resources/what.txt"))
-        let program = contents.appending(path: "MacOS/Versailles")
+        let program = contents.appending(path: "MacOS/CPMDive")
         if let script {
             try Data("#!/bin/sh\n\(script)\n".utf8).write(to: program)
         } else {

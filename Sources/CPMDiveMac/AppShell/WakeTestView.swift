@@ -22,7 +22,7 @@ struct WakeTestView: View {
         _test = State(initialValue: test)
     }
 
-    private var name: String { settings.phrases.first ?? "Versailles" }
+    private var name: String { settings.phrases.first ?? "CPM DIVE" }
     /// Off, or not able to listen, there is nothing to test: the card already says what is missing.
     private var canTest: Bool { settings.isActive && status.unavailability == nil && status.downloadProgress == nil }
 

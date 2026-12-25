@@ -15,7 +15,7 @@ struct PillThemePicker: View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(appText("Tema da barra", "Pill Theme", chinese: "悬浮窗主题")).font(.headline)
-                Text(appText("Escolha a aparência da pílula Dobra enquanto o Versailles está ativo. A mudança é imediata.", "Choose how the Dobra pill looks while Versailles is active. The change takes effect right away.", chinese: "选择 Versailles 工作时悬浮窗的外观。更改会立即生效。"))
+                Text(appText("Escolha a aparência da pílula Dobra enquanto o CPM DIVE está ativo. A mudança é imediata.", "Choose how the Dobra pill looks while CPM DIVE is active. The change takes effect right away.", chinese: "选择 CPM DIVE 工作时悬浮窗的外观。更改会立即生效。"))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

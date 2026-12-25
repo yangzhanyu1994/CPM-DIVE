@@ -908,7 +908,7 @@ public struct ProviderConnectionTester: Sendable {
             case .decoding:
                 return Self.report(
                     providerID: providerID, failure: .decoding,
-                    message: appText("O provedor respondeu, mas num formato que o Versailles não entende. Confira o modelo e o endereço.", "The provider responded, but in a format Versailles doesn't understand. Check the model and the address.", chinese: "无法解析服务商的响应，请检查模型和地址。"),
+                    message: appText("O provedor respondeu, mas num formato que o CPM DIVE não entende. Confira o modelo e o endereço.", "The provider responded, but in a format CPM DIVE doesn't understand. Check the model and the address.", chinese: "无法解析服务商的响应，请检查模型和地址。"),
                     checkedEndpoint: checkedEndpoint
                 )
             default:

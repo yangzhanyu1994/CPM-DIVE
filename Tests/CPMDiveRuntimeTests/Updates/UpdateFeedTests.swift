@@ -6,7 +6,7 @@ struct UpdateFeedTests {
     private static let digest = String(repeating: "ab", count: 32)
     private static let files = "https://github.com/yangzhanyu1994/CPM-DIVE/releases/download"
 
-    private func feed(tag: String = "v0.2.2", name: String = "Versailles-0.2.2.dmg", url: String? = nil, size: Int = 12,
+    private func feed(tag: String = "v0.2.2", name: String = "CPM-DIVE-0.2.2.dmg", url: String? = nil, size: Int = 12,
                       digest: String? = "sha256:" + digest, extra: String = "", assets: String = "") -> Data {
         let url = url ?? "\(Self.files)/\(tag)/\(name)"
         let digest = digest.map { "\"\($0)\"" } ?? "null"
@@ -29,7 +29,7 @@ struct UpdateFeedTests {
         let offer = try #require(try UpdateFeed.offer(from: feed(), source: .gitHub))
         #expect(offer.version.description == "0.2.2")
         #expect(offer.image?.size == 12 && offer.image?.digest == .sha256(Self.digest))
-        #expect(UpdateSource.page(of: offer.version).absoluteString.hasSuffix("/Versailles/releases/tag/v0.2.2"))
+        #expect(UpdateSource.page(of: offer.version).absoluteString.hasSuffix("/CPM-DIVE/releases/tag/v0.2.2"))
     }
 
     @Test func previewsAndDraftsAreIgnored() throws {
@@ -42,11 +42,11 @@ struct UpdateFeedTests {
     /// The version is told, and the person downloads it from the page.
     @Test func whatCannotBeTrustedIsOnlyMentioned() throws {
         let strange = [
-            feed(url: "https://example.com/yangzhanyu1994/CPM-DIVE/releases/download/v0.2.2/Versailles-0.2.2.dmg"),
-            feed(url: "https://github.com/other/Versailles/releases/download/v0.2.2/Versailles-0.2.2.dmg"),
-            feed(url: "https://github.com/yangzhanyu1994/CPM-DIVE/releases/download/v0.2.1/Versailles-0.2.2.dmg"),
-            feed(url: "http://github.com/yangzhanyu1994/CPM-DIVE/releases/download/v0.2.2/Versailles-0.2.2.dmg"),
-            feed(url: "file:///tmp/Versailles-0.2.2.dmg"),
+            feed(url: "https://example.com/yangzhanyu1994/CPM-DIVE/releases/download/v0.2.2/CPM-DIVE-0.2.2.dmg"),
+            feed(url: "https://github.com/other/CPM-DIVE/releases/download/v0.2.2/CPM-DIVE-0.2.2.dmg"),
+            feed(url: "https://github.com/yangzhanyu1994/CPM-DIVE/releases/download/v0.2.1/CPM-DIVE-0.2.2.dmg"),
+            feed(url: "http://github.com/yangzhanyu1994/CPM-DIVE/releases/download/v0.2.2/CPM-DIVE-0.2.2.dmg"),
+            feed(url: "file:///tmp/CPM-DIVE-0.2.2.dmg"),
             feed(name: "Other.dmg"), feed(size: 0), feed(size: 1 << 40), feed(digest: nil),
             feed(digest: "md5:abc"), feed(digest: "sha256:abc"),
         ]
@@ -57,14 +57,14 @@ struct UpdateFeedTests {
     }
 
     @Test func theDigestMayComeInItsOwnFile() throws {
-        let list = "\(Self.files)/v0.2.2/Versailles-0.2.2.dmg.sha256"
-        let asset = ", {\"name\": \"Versailles-0.2.2.dmg.sha256\", \"size\": 90, \"browser_download_url\": \"\(list)\"}"
+        let list = "\(Self.files)/v0.2.2/CPM-DIVE-0.2.2.dmg.sha256"
+        let asset = ", {\"name\": \"CPM-DIVE-0.2.2.dmg.sha256\", \"size\": 90, \"browser_download_url\": \"\(list)\"}"
         let offer = try UpdateFeed.offer(from: feed(digest: nil, assets: asset), source: .gitHub)
         #expect(offer?.image?.digest == .listed(at: try #require(URL(string: list))))
-        let written = Data("\(Self.digest)  Versailles-0.2.2.dmg\n".utf8)
-        #expect(UpdateFeed.digest(of: "Versailles-0.2.2.dmg", in: written) == Self.digest)
-        #expect(UpdateFeed.digest(of: "Versailles-0.2.3.dmg", in: written) == nil)
-        #expect(UpdateFeed.digest(of: "Versailles-0.2.2.dmg", in: Data("abc  Versailles-0.2.2.dmg".utf8)) == nil)
+        let written = Data("\(Self.digest)  CPM-DIVE-0.2.2.dmg\n".utf8)
+        #expect(UpdateFeed.digest(of: "CPM-DIVE-0.2.2.dmg", in: written) == Self.digest)
+        #expect(UpdateFeed.digest(of: "CPM-DIVE-0.2.3.dmg", in: written) == nil)
+        #expect(UpdateFeed.digest(of: "CPM-DIVE-0.2.2.dmg", in: Data("abc  CPM-DIVE-0.2.2.dmg".utf8)) == nil)
     }
 
     @Test func onlyGitHubAddressesPass() throws {
@@ -90,7 +90,7 @@ struct UpdateFeedTests {
             #expect(UpdateSource(localFeed: bad) == nil, "\(bad)")
         }
         let source = try #require(UpdateSource(localFeed: "/tmp/feed.json"))
-        let offer = try UpdateFeed.offer(from: feed(url: "file:///tmp/Versailles-0.2.2.dmg"), source: source)
+        let offer = try UpdateFeed.offer(from: feed(url: "file:///tmp/CPM-DIVE-0.2.2.dmg"), source: source)
         #expect(offer?.image?.url.isFileURL == true)
         #expect(try UpdateFeed.offer(from: feed(), source: source)?.image == nil, "a local feed brings nothing from outside")
     }

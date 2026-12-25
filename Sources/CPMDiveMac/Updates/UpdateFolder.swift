@@ -19,15 +19,15 @@ struct UpdateFolder: Sendable {
         var other: URL { folder.appending(path: app.lastPathComponent, directoryHint: .isDirectory) }
     }
 
-    private static let prefix = "Versailles-update-"
+    private static let prefix = "CPMDive-update-"
 
     let root: URL
 
     static var standard: UpdateFolder {
-        UpdateFolder(root: URL.applicationSupportDirectory.appending(path: "Versailles/Updates", directoryHint: .isDirectory))
+        UpdateFolder(root: URL.applicationSupportDirectory.appending(path: "CPM DIVE/Updates", directoryHint: .isDirectory))
     }
 
-    var ready: URL { root.appending(path: "ready/Versailles.app", directoryHint: .isDirectory) }
+    var ready: URL { root.appending(path: "ready/CPM DIVE.app", directoryHint: .isDirectory) }
     private var note: URL { root.appending(path: "exchange.json") }
     private var refusal: URL { root.appending(path: "refused") }
 
@@ -120,10 +120,10 @@ struct UpdateInstaller: Sendable {
     func prepare(_ image: URL, version: AppVersionNumber) throws {
         let temporary = try folder.temporary()
         defer { UpdateFolder.remove(temporary) }
-        let copy = temporary.appending(path: "ready/Versailles.app", directoryHint: .isDirectory)
+        let copy = temporary.appending(path: "ready/CPM DIVE.app", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: false)
         try withImage(image) { files in
-            let app = files.appending(path: "Versailles.app", directoryHint: .isDirectory)
+            let app = files.appending(path: "CPM DIVE.app", directoryHint: .isDirectory)
             guard (try? app.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { throw UpdateInstallError.appMissing }
             try FileManager.default.copyItem(at: app, to: copy)
         }

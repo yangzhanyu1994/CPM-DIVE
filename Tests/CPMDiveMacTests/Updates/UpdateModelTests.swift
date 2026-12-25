@@ -332,10 +332,11 @@ struct UpdateModelTests {
     }
 
     @Test func theWordsAreShortInBothLanguages() {
-        for (language, piece) in [("pt-BR", "Reiniciar e atualizar"), ("en-US", "Restart and Update")] {
+        for (language, piece) in [("pt-BR", "Reiniciar e atualizar"), ("en-US", "Restart and Update"), ("zh-Hans", "重新启动并更新")] {
             let text = UpdateText(preferredLanguages: [language])
-            #expect(text.restart(new) .contains("0.2.2") && text.restart(new).hasSuffix(piece))
-            #expect(text.automaticDetail.contains("GitHub"))
+            #expect(text.restart(new).contains("CPM DIVE 0.2.2") && text.restart(new).hasSuffix(piece))
+            #expect(text.automaticDetail.contains("GitHub") && text.automaticDetail.contains("CPM DIVE"))
+            #expect(!text.automaticDetail.contains("Versailles") && !text.available(new).contains("Versailles"))
             let hour = text.status(.idle, restartsWhenFree: false, lastCheck: Date(timeIntervalSinceNow: -7_200))
             #expect(hour.contains("2"), "\(hour)")
         }

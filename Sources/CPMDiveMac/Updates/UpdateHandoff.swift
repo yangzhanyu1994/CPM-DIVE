@@ -119,7 +119,7 @@ public enum UpdateHandoff {
     }
 
     private static func program(of app: URL) -> URL {
-        let name = AppSignature.information(of: app)?["CFBundleExecutable"] as? String ?? "Versailles"
+        let name = AppSignature.information(of: app)?["CFBundleExecutable"] as? String ?? "CPMDive"
         return app.appending(path: "Contents/MacOS").appending(path: name)
     }
 

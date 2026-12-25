@@ -43,9 +43,9 @@ enum DecisionKeyHelp {
     static func text(_ missing: Missing, preferredLanguages: [String] = Locale.preferredLanguages) -> String {
         switch missing {
         case .key:
-            appText("Para entender pedidos, o Versailles precisa de uma chave do Jev, Gemini, OpenCode ou QuebraGalho. Sem ela, só comandos simples funcionam, como “abre o Notas”.",
-                    "To understand requests, Versailles needs a key from Jev, Gemini, OpenCode, or QuebraGalho. Without one, only simple commands work, like “open Notes”.",
-                    chinese: "要理解请求，Versailles 需要 Jev、Gemini、OpenCode 或 QuebraGalho 的密钥。没有密钥时，只能使用“打开备忘录”这类简单指令。",
+            appText("Para entender pedidos, o CPM DIVE precisa de uma chave do Jev, Gemini, OpenCode ou QuebraGalho. Sem ela, só comandos simples funcionam, como “abre o Notas”.",
+                    "To understand requests, CPM DIVE needs a key from Jev, Gemini, OpenCode, or QuebraGalho. Without one, only simple commands work, like “open Notes”.",
+                    chinese: "要理解请求，CPM DIVE 需要 Jev、Gemini、OpenCode 或 QuebraGalho 的密钥。没有密钥时，只能使用“打开备忘录”这类简单指令。",
                     preferredLanguages: preferredLanguages)
         case .keyBesideText:
             appText("Um modelo de texto sozinho não basta: falta a chave de decisão, do Jev, Gemini, OpenCode ou QuebraGalho.",

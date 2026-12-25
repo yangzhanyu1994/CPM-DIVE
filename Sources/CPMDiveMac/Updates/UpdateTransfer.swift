@@ -51,7 +51,7 @@ struct UpdateTransfer: Sendable {
         configuration.allowsConstrainedNetworkAccess = false
         if !protocols.isEmpty { configuration.protocolClasses = protocols }
         // Fixed: the system's own would tell the versions of the app and of macOS.
-        configuration.httpAdditionalHeaders = ["User-Agent": "Versailles", "Accept-Language": "en"]
+        configuration.httpAdditionalHeaders = ["User-Agent": "CPM-DIVE", "Accept-Language": "en"]
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         if file == nil { request.setValue("application/vnd.github+json, */*", forHTTPHeaderField: "Accept") }
         let receiver = try Receiver(source: source, limit: limit, file: file)

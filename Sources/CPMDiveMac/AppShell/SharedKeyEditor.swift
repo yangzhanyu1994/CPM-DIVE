@@ -209,7 +209,7 @@ struct SharedKeyEditor: View {
     private var planNote: String {
         if draft.planIsByHand { return appText("Escolhido por você.", "Chosen by you.", chinese: "由你选择。") }
         guard draft.found else {
-            return appText("O Versailles descobre ao testar ou salvar a chave.", "Versailles finds out when it tests or saves the key.", chinese: "Versailles 会在测试或保存密钥时确认。")
+            return appText("O CPM DIVE descobre ao testar ou salvar a chave.", "CPM DIVE finds out when it tests or saves the key.", chinese: "CPM DIVE 会在测试或保存密钥时确认。")
         }
         return draft.plan == .go ? appText("Esta chave tem o plano Go.", "This key has the Go plan.", chinese: "此密钥使用 Go 套餐。")
             : appText("Esta chave usa o saldo da API.", "This key uses the API balance.", chinese: "此密钥使用 API 余额。")

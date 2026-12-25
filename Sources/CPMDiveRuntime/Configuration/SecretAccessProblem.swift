@@ -54,29 +54,33 @@ public enum SecretAccessProblem: Hashable, Sendable {
         switch self {
         case .savedByAnotherBuild:
             return appText(
-                "A chave está salva nas Chaves do macOS, mas foi gravada por outra versão do Versailles, "
+                "A chave está salva nas Chaves do macOS, mas foi gravada por outra versão do CPM DIVE, "
                     + "e o macOS não deixa esta versão lê-la sem a sua senha. Cole a chave de novo em Ajustes › "
                     + "Provedores: ela passa a valer para esta versão. (Chaves, código \(code))",
-                "The key is saved in the macOS keychain, but another version of Versailles saved it, and macOS "
+                "The key is saved in the macOS keychain, but another version of CPM DIVE saved it, and macOS "
                     + "won't let this version read it without your password. Paste the key again in Settings › "
-                    + "Providers to use it with this version. (Keychain, code \(code))")
+                    + "Providers to use it with this version. (Keychain, code \(code))",
+                chinese: "密钥已保存在 macOS 钥匙串中，但由另一版本的 CPM DIVE 写入，macOS 不允许当前版本直接读取。请在“设置 › 服务商”中重新粘贴密钥即可生效。（钥匙串，错误码 \(code)）")
         case .keychainUnavailable:
             return appText(
                 "O macOS não liberou as Chaves agora (Chaves trancadas ou sessão sem tela). Desbloqueie o "
-                    + "Mac e abra o Versailles de novo; a chave salva continua lá. (Chaves, código \(code))",
+                    + "Mac e abra o CPM DIVE de novo; a chave salva continua lá. (Chaves, código \(code))",
                 "macOS didn't allow access to the keychain right now (it's locked, or the session has no screen). "
-                    + "Unlock your Mac and open Versailles again; the saved key is still there. (Keychain, code \(code))")
+                    + "Unlock your Mac and open CPM DIVE again; the saved key is still there. (Keychain, code \(code))",
+                chinese: "macOS 暂时拒绝访问钥匙串（钥匙串已锁定或当前无界面会话）。请解锁 Mac 后重新打开 CPM DIVE，已保存的密钥仍在。（钥匙串，错误码 \(code)）")
         case .cancelled:
             return appText(
-                "O pedido de acesso às Chaves foi cancelado; a chave salva continua lá. Abra o Versailles "
+                "O pedido de acesso às Chaves foi cancelado; a chave salva continua lá. Abra o CPM DIVE "
                     + "de novo para tentar outra vez. (Chaves, código \(code))",
-                "The keychain access request was canceled; the saved key is still there. Open Versailles again "
-                    + "to retry. (Keychain, code \(code))")
+                "The keychain access request was canceled; the saved key is still there. Open CPM DIVE again "
+                    + "to retry. (Keychain, code \(code))",
+                chinese: "钥匙串访问请求已取消，已保存的密钥仍在。请重新打开 CPM DIVE 重试。（钥匙串，错误码 \(code)）")
         case .other:
             return appText(
                 "Não foi possível ler a chave nas Chaves do macOS; ela pode continuar salva. "
                     + "(Chaves, código \(code))",
-                "The key couldn't be read from the macOS keychain; it may still be saved. (Keychain, code \(code))")
+                "The key couldn't be read from the macOS keychain; it may still be saved. (Keychain, code \(code))",
+                chinese: "无法从 macOS 钥匙串读取密钥，它可能仍然保留在钥匙串中。（钥匙串，错误码 \(code)）")
         }
     }
 }

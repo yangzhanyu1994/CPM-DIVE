@@ -13,7 +13,7 @@ struct UpdateInstallerTests {
         let app: URL
         let folder: UpdateFolder
 
-        init(name: String = "Versailles.app") throws {
+        init(name: String = "CPM DIVE.app") throws {
             base = try TinyApp.temporary()
             app = base.appending(path: "Applications/\(name)", directoryHint: .isDirectory)
             folder = UpdateFolder(root: base.appending(path: "Updates", directoryHint: .isDirectory))
@@ -33,7 +33,7 @@ struct UpdateInstallerTests {
         UpdateInstaller(folder: place.folder, check: check, checkSigner: signer)
     }
 
-    @Test(arguments: ["Versailles.app", "Versailles cópia.app"])
+    @Test(arguments: ["CPM DIVE.app", "CPM DIVE cópia.app"])
     func theTwoCopiesChangePlacesAndBack(name: String) throws {
         let place = try Place(name: name), installer = installer(place)
         try installer.install(new, over: place.app, from: old)
@@ -60,7 +60,7 @@ struct UpdateInstallerTests {
         }
         do {
             let place = try Place()
-            try Data("#!/bin/sh\nexit 1\n".utf8).write(to: place.folder.ready.appending(path: "Contents/MacOS/Versailles"))
+            try Data("#!/bin/sh\nexit 1\n".utf8).write(to: place.folder.ready.appending(path: "Contents/MacOS/CPMDive"))
             #expect(throws: UpdateInstallError.doesNotStart) { try installer(place).install(new, over: place.app, from: old) }
             #expect(place.version == "0.2.1" && place.folder.refused == new && place.folder.exchange == nil)
         }
@@ -112,7 +112,7 @@ struct UpdateInstallerTests {
 
     @Test func takesTheAppOutOfARealImage() throws {
         let place = try Place(), files = place.base.appending(path: "files"), image = place.base.appending(path: "image.dmg")
-        try TinyApp.make("0.2.3", at: files.appending(path: "Versailles.app"), script: "echo 0.2.3", signed: false)
+        try TinyApp.make("0.2.3", at: files.appending(path: "CPM DIVE.app"), script: "echo 0.2.3", signed: false)
         try TinyApp.run("/usr/bin/hdiutil", ["create", "-srcfolder", files.path, "-format", "UDZO", "-volname", "Tiny", image.path])
         let version = try #require(AppVersionNumber("0.2.3"))
         try installer(place).prepare(image, version: version)
@@ -212,7 +212,7 @@ struct UpdateInstallerTests {
         // This very process, seen by its path.
         let program = Process()
         try TinyApp.make("0.2.4", at: place.base.appending(path: "Sleep.app"), signed: false)
-        let sleeper = place.base.appending(path: "Sleep.app/Contents/MacOS/Versailles")
+        let sleeper = place.base.appending(path: "Sleep.app/Contents/MacOS/CPMDive")
         try FileManager.default.removeItem(at: sleeper)
         try FileManager.default.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: sleeper)
         try TinyApp.run("/usr/bin/codesign", ["--force", "--sign", "-", sleeper.path])
