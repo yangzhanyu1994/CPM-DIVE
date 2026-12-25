@@ -1630,9 +1630,18 @@ final class AppComposition {
                     }
                     await turnTask.value
                     watchdog.cancel()
+                    let finalState = await current.state
                     let added = await assembly.journal.entries().filter { !before.contains($0.id) }
                     let succeeded = added.filter { $0.outcome == .success }
-                    ShortcutTrace.log("minicpm tool journal=\(added.count) succeeded=\(succeeded.count) yielded=\(watchdogYielded.value)")
+                    ShortcutTrace.log("minicpm tool journal=\(added.count) succeeded=\(succeeded.count) yielded=\(watchdogYielded.value) state=\(finalState.rawValue)")
+                    // 用户主动动鼠标/按 Esc 接管时立即返回强刹停信号，防止 MiniCPM 以为“未按上”而继续连发。
+                    if !watchdogYielded.value, finalState == .interrupted {
+                        return Self.miniCPMToolJSON([
+                            "status": "cancelled",
+                            "user_interrupted": "true",
+                            "message": "User took over the mouse or keyboard. STOP immediately and do NOT call perform_desktop_request again until the user asks.",
+                        ])
+                    }
                     if watchdogYielded.value, !succeeded.isEmpty {
                         await MainActor.run { self?.requestMade = true }
                         let summary = succeeded.map(\.redactedSummary).joined(separator: "; ")

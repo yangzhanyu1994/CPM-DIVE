@@ -1218,6 +1218,21 @@ extension CommandGrammar {
             return [.scroll(target: .focused, dx: 0, dy: -420)]
         case "向上滚动", "往上滚", "往上滚动", "向上翻页":
             return [.scroll(target: .focused, dx: 0, dy: 420)]
+        // 方向键与常用安全单键 1ms 本地直通，避免玩游戏/翻页每按一次键都绕云端规划器耗时 2 秒。
+        case "按上", "按上键", "按上方向键", "上方向键", "向上", "向上移动", "往上", "往上移", "往上滑", "按方向键上", "方向键上":
+            return (try? KeyCombo(key: "up", modifiers: [])).map { [.press($0)] }
+        case "按下", "按下键", "按下方向键", "下方向键", "向下", "向下移动", "往下", "往下移", "往下滑", "按方向键下", "方向键下":
+            return (try? KeyCombo(key: "down", modifiers: [])).map { [.press($0)] }
+        case "按左", "按左键", "按左方向键", "左方向键", "向左", "向左移动", "往左", "往左移", "往左滑", "按方向键左", "方向键左":
+            return (try? KeyCombo(key: "left", modifiers: [])).map { [.press($0)] }
+        case "按右", "按右键", "按右方向键", "右方向键", "向右", "向右移动", "往右", "往右移", "往右滑", "按方向键右", "方向键右":
+            return (try? KeyCombo(key: "right", modifiers: [])).map { [.press($0)] }
+        case "按回车", "按回车键", "回车", "按enter", "按确认键":
+            return (try? KeyCombo(key: "return", modifiers: [])).map { [.press($0)] }
+        case "按空格", "按空格键", "空格键":
+            return (try? KeyCombo(key: "space", modifiers: [])).map { [.press($0)] }
+        case "按esc", "按esc键", "按退出键":
+            return (try? KeyCombo(key: "escape", modifiers: [])).map { [.press($0)] }
         case "新建标签页", "打开新标签页":
             return (try? KeyCombo(key: "t", modifiers: [.command])).map { [.press($0)] }
         case "新建", "新建文档", "新建笔记", "新建备忘录", "新建文件", "新建表格", "新建窗口":
