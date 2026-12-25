@@ -228,10 +228,24 @@ public struct PlannerPromptBuilder: Sendable {
     /// screen, an app or a site. Measured on 21/12/2026 with Claude Haiku 5.5: thinking took about 0.6 s of the
     /// 1.4 s before the first step, and most wrong plans without it were bare prose, not a wrong target.
     static func deservesThinking(_ requestText: String) -> Bool {
-        if isComplexMultiStepRequest(requestText) { return true }
+        if isComplexMultiStepRequest(requestText) || isContinuousUntilGoalRequest(requestText) { return true }
         return !ConfirmationCategoryPolicy.requestedCategories(in: requestText).isDisjoint(with: [
             .sendOrPublish, .payOrBuy, .deleteRecoverably, .deletePermanently, .closeOrQuit,
         ])
+    }
+
+    /// 识别“持续执行直到目标达成/游戏结束/批量循环”类长程多步任务，
+    /// 用于放宽单轮步数与时间预算、放行画面持续变化时的连续按键，并指导规划器每轮看新画面后不提前 `done`。
+    public static func isContinuousUntilGoalRequest(_ requestText: String) -> Bool {
+        let normalized = requestText.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return false }
+        let keywords = [
+            "一直", "持续", "直到", "玩到", "玩游戏", "帮我玩", "自动玩", "继续玩", "通关", "游戏结束",
+            "2048", "一局", "打完", "玩完", "循环", "不停",
+            "keep playing", "play until", "until game over", "until finished", "until done",
+            "until the end", "keep going", "all the way", "auto play", "autoplay",
+        ]
+        return keywords.contains { normalized.contains($0) }
     }
 
     /// 识别包含跨应用收集、整理、总结、分析或串联多阶段操作的复杂任务，自动保留规划器深度思考并启用跨屏工作记忆。
@@ -324,7 +338,7 @@ public struct PlannerPromptBuilder: Sendable {
         guard configuration.promptTokenBudget >= Self.taskHintsMinimumPromptBudget else { return "" }
         return """
 
-        - You can do any multi-step task here; the safety gate checks risky steps. Write every step this screen allows, one per line (each runs on arrival); stop without done when the next needs the screen an action leaves (you get it); else end with done. <history> lists steps done: never repeat them. App switching: ALWAYS use open "APP OR BUNDLE ID" (e.g. open "com.google.Chrome", open "com.apple.Notes"); NEVER press cmd+space, Spotlight, Launchpad, or click a covered background window to switch apps. Web scrolling: target the main content area or focused with large vertical deltas (scroll focused 0,-600 for down, 0,600 for up) or press page-down / page-up. Web search: open-url a search page below with TERMS filled in; in a browser, press cmd+l to type an address. Content or a service this screen lacks: go there, unasked. Only if no app, site or search can do it, end with cannot "REASON" (short, specific).\(searchPages)
+        - You can do any multi-step task here; the safety gate checks risky steps. Write every step this screen allows, one per line (each runs on arrival); stop without done when the next needs the screen an action leaves (you get it); else end with done. <history> lists steps done: never repeat them. Continuous / game loops (e.g. "一直玩到结束", 2048, "play until game over"): observe the latest screen each round, emit only 1–2 best steps and STOP WITHOUT done so the next round sees the updated screen; emit done ONLY when the goal is complete, "Game Over" / "游戏结束" appears, or no valid move remains. App switching: ALWAYS use open "APP OR BUNDLE ID" (e.g. open "com.google.Chrome", open "com.apple.Notes"); NEVER press cmd+space, Spotlight, Launchpad, or click a covered background window to switch apps. Web scrolling: target the main content area or focused with large vertical deltas (scroll focused 0,-600 for down, 0,600 for up) or press page-down / page-up. Web search: open-url a search page below with TERMS filled in; in a browser, press cmd+l to type an address. Content or a service this screen lacks: go there, unasked. Only if no app, site or search can do it, end with cannot "REASON" (short, specific).\(searchPages)
         """
     }
 

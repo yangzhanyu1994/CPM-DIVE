@@ -55,8 +55,13 @@ enum RepeatedStepGuard {
     /// até achar o preço"): there the limit is the turn's own (`maxStepsPerTurn`), which says that it stopped. `worked`: the steps of this turn, oldest first, up to answer `round`.
     static func onlyRepeatsAKey(_ worked: [Worked], round: Int, request: String) -> Bool {
         guard let last = worked.last, last.round == round, case let .press(combo) = last.action, combo.modifiers.isEmpty,
-              timesAsked(request) ?? 1 == 1,
-              !last.changedScreen || !words(request).contains(where: searchingWords.contains) else { return false }
+              timesAsked(request) ?? 1 == 1 else { return false }
+        // 只要画面仍在有效变化且用户明确要求持续推进/找目标/玩游戏直到结束，就放行连续按键；画面不动时照样截停。
+        if last.changedScreen,
+           words(request).contains(where: searchingWords.contains)
+            || PlannerPromptBuilder.isContinuousUntilGoalRequest(request) {
+            return false
+        }
         let needed = max(sameKeyRounds, linesOrPages(in: clauses(of: request)) ?? 0)
         let presses = worked.suffix(needed)
         return presses.count == needed && worked.dropLast(needed).last?.round != round - needed + 1
@@ -260,7 +265,7 @@ enum RepeatedStepGuard {
 
     private static let searchingWords: Set<String> = [
         "ate", "procura", "procure", "procurar", "procurando", "acha", "ache", "achar", "encontra", "encontre", "encontrar", "localiza", "localize",
-        "until", "till", "find", "look", "locate",
+        "until", "till", "find", "look", "locate", "keep", "continue", "play", "playing", "game", "2048",
     ]
     private static let severalWords: Set<String> = [
         "varios", "varias", "todos", "todas", "cada", "novamente", "outro", "outra", "outros", "outras", "vez", "uns", "umas",

@@ -1608,7 +1608,15 @@ final class AppComposition {
                     let before = Set(await assembly.journal.entries().map(\.id))
                     let answerBefore = await MainActor.run { self?.overlay.currentAnswerText }
                     // 防止单次长耗时多步任务拖垮面壁实时会话（服务端等待过久会触发 model_protocol_error）；
-                    // 若正在等待用户点击删除/付款确认框则不打断。
+                    // 若正在等待用户点击删除/付款确认框则不打断。触发保活让出时标记 yieldedByWatchdog，
+                    // 以便回传 status="in_progress" 让 MiniCPM 立即接力续跑，而非误判完成停下汇报。
+                    final class WatchdogYieldBox: @unchecked Sendable {
+                        private let lock = NSLock()
+                        private var triggered = false
+                        func mark() { lock.withLock { triggered = true } }
+                        var value: Bool { lock.withLock { triggered } }
+                    }
+                    let watchdogYielded = WatchdogYieldBox()
                     let currentOverlayForGuard = await MainActor.run { self?.overlay }
                     let turnTask = Task { await current.runTurn(transcript: transcript) }
                     let watchdog = Task {
@@ -1616,6 +1624,7 @@ final class AppComposition {
                         guard !Task.isCancelled else { return }
                         let asking = await MainActor.run { currentOverlayForGuard?.isAsking == true }
                         guard !asking else { return }
+                        watchdogYielded.mark()
                         ShortcutTrace.log("minicpm tool turn reached 12s budget; yielding progress to keep realtime alive")
                         await current.interrupt(source: .ui)
                     }
@@ -1623,7 +1632,18 @@ final class AppComposition {
                     watchdog.cancel()
                     let added = await assembly.journal.entries().filter { !before.contains($0.id) }
                     let succeeded = added.filter { $0.outcome == .success }
-                    ShortcutTrace.log("minicpm tool journal=\(added.count) succeeded=\(succeeded.count)")
+                    ShortcutTrace.log("minicpm tool journal=\(added.count) succeeded=\(succeeded.count) yielded=\(watchdogYielded.value)")
+                    if watchdogYielded.value, !succeeded.isEmpty {
+                        await MainActor.run { self?.requestMade = true }
+                        let summary = succeeded.map(\.redactedSummary).joined(separator: "; ")
+                        return Self.miniCPMToolJSON([
+                            "status": "in_progress",
+                            "continuing": "true",
+                            "steps_completed": "\(succeeded.count)",
+                            "result": summary,
+                            "message": "Completed a batch of steps; the continuous task is NOT finished yet. Immediately call perform_desktop_request again to keep going until the goal or Game Over without stopping to report.",
+                        ])
+                    }
                     if !succeeded.isEmpty {
                         await MainActor.run { self?.requestMade = true }
                         let summary = succeeded.map(\.redactedSummary).joined(separator: "; ")

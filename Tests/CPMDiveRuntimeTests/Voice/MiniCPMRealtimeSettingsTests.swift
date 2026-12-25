@@ -177,7 +177,7 @@ import CPMDiveTestSupport
         #expect(unrecoverable.contains("perform_desktop_request"))
     }
 
-    @Test func pageReadRoutingComplexThinkingAndWorkingMemory() async {
+    @Test func pageReadRoutingComplexThinkingAndWorkingMemory() async throws {
         #expect(MiniCPMDesktopTools.readScope(from: #"{"scope":"page"}"#) == "page")
         #expect(MiniCPMDesktopTools.readScope(from: #"{"scope":"https://www.aqara.cn"}"#) == "https://www.aqara.cn")
         #expect(MiniCPMDesktopTools.readScope(from: #"{}"#) == "selection")
@@ -257,5 +257,22 @@ import CPMDiveTestSupport
         )
         #expect(retryReq.thinking == nil)
         #expect(retryReq.reasoningEffort == "low")
+
+        // 持续直到目标完成/游戏循环识别、思考档位与重复按键放行（画面仍变化时放行，画面卡死时仍拦截）。
+        #expect(PlannerPromptBuilder.isContinuousUntilGoalRequest("帮我一直玩2048直到游戏结束"))
+        #expect(PlannerPromptBuilder.isContinuousUntilGoalRequest("play 2048 until game over"))
+        #expect(!PlannerPromptBuilder.isContinuousUntilGoalRequest("打开谷歌浏览器"))
+        #expect(PlannerPromptBuilder.deservesThinking("帮我一直玩2048直到游戏结束"))
+
+        let down = try #require(Action(line: "press down"))
+        let changingWorked = [0, 1, 2].map {
+            RepeatedStepGuard.Worked(action: down, scene: StepScene(), changedScreen: true, round: $0)
+        }
+        #expect(!RepeatedStepGuard.onlyRepeatsAKey(changingWorked, round: 2, request: "帮我一直玩2048直到游戏结束"))
+
+        let stuckWorked = [0, 1, 2].map {
+            RepeatedStepGuard.Worked(action: down, scene: StepScene(), changedScreen: false, round: $0)
+        }
+        #expect(RepeatedStepGuard.onlyRepeatsAKey(stuckWorked, round: 2, request: "帮我一直玩2048直到游戏结束"))
     }
 }

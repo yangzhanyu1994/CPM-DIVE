@@ -381,6 +381,26 @@ public actor SessionCoordinator {
     /// turn's worth of steps and a few more (the observation before the turn, a settle re-read).
     private var recentScreens: [(generation: UInt64, snapshot: AccessibilitySnapshot)] = []
     private var recentScreensKept: Int { configuration.maxStepsPerTurn + 4 }
+
+    /// 对“一直执行 / 玩游戏直到结束”类长程目标，在常规配置下动态放宽单轮步数（80 步）与时长（180 秒），
+    /// 同时保留显式收紧配置（例如测试用的极小步数或短超时）原样不变。
+    private func effectiveMaxStepsPerTurn(for requestText: String?) -> Int {
+        guard let requestText,
+              configuration.maxStepsPerTurn >= 12,
+              PlannerPromptBuilder.isContinuousUntilGoalRequest(requestText) else {
+            return configuration.maxStepsPerTurn
+        }
+        return max(configuration.maxStepsPerTurn, 80)
+    }
+
+    private func effectiveTurnTimeLimit(for requestText: String?) -> Duration {
+        guard let requestText,
+              configuration.turnTimeLimit >= .seconds(60),
+              PlannerPromptBuilder.isContinuousUntilGoalRequest(requestText) else {
+            return configuration.turnTimeLimit
+        }
+        return max(configuration.turnTimeLimit, .seconds(180))
+    }
     private var pendingConfirmation: PendingConfirmation?
     /// The last question that ended, and how: an answer that comes late is told from one that was already given.
     private var endedQuestion: (id: UUID, outcome: ConfirmationOutcome)?
@@ -2211,7 +2231,7 @@ public actor SessionCoordinator {
             raceContinuation.yield(false)
         }
         let watchdogClock = timeSource
-        let watchdogDeadline = watchdogClock.now().advanced(by: configuration.turnTimeLimit)
+        let watchdogDeadline = watchdogClock.now().advanced(by: effectiveTurnTimeLimit(for: transcript.text))
         let deadlineTask = Task { [weak self] in
             do {
                 try await watchdogClock.sleep(watchdogDeadline)
@@ -2306,7 +2326,7 @@ public actor SessionCoordinator {
         whichOne: ItemAnswered? = nil,
         pausesPlayer: Bool = false
     ) async {
-        let turnDeadline = timeSource.now().advanced(by: configuration.turnTimeLimit)
+        let turnDeadline = timeSource.now().advanced(by: effectiveTurnTimeLimit(for: transcript.text))
         endPhrase()
         var executedSteps = 0
         turnOpenedApplication = nil
@@ -2792,7 +2812,7 @@ public actor SessionCoordinator {
             screenImage: observation.image,
             history: history,
             iteration: 0,
-            remainingSteps: max(0, configuration.maxStepsPerTurn - executedSteps),
+            remainingSteps: max(0, effectiveMaxStepsPerTurn(for: currentRequestText) - executedSteps),
             remainingTime: remainingTime,
             isConfirmationPending: false,
             sessionOpen: state == .listening || state == .thinking || state == .acting || state == .awaitingConfirmation,
@@ -3439,8 +3459,9 @@ public actor SessionCoordinator {
         // Hard ceiling on `continuePlanner` calls per turn (brief R4): at most `maxSteps + 1`.
         // The clock alone is not a bound — an empty immediate stream spins the loop until the
         // deadline (probe S5: 277,826 calls in ~700 ms).
+        let stepLimit = effectiveMaxStepsPerTurn(for: transcript.text)
         var continueCalls = 0
-        let maxContinueCalls = configuration.maxStepsPerTurn + 1
+        let maxContinueCalls = stepLimit + 1
         // Executable actions seen in the current stream iteration; reset per iteration and
         // used to detect a planner that keeps answering without making any progress.
         var streamExecutableActions = 0
@@ -3501,7 +3522,7 @@ public actor SessionCoordinator {
                 await handleTurnLimitReached(message: appText("Atingi o limite de tempo deste turno.", "I reached the time limit for this request.", chinese: "本次操作已达到超时上限。"), generation: generation)
                 return
             }
-            if executedSteps >= configuration.maxStepsPerTurn {
+            if executedSteps >= stepLimit {
                 await handleTurnLimitReached(message: appText("Atingi o limite de passos deste turno.", "I reached the step limit for this request.", chinese: "本次操作已达到步骤上限。"), generation: generation)
                 return
             }
@@ -4252,7 +4273,7 @@ public actor SessionCoordinator {
 
             guard !Task.isCancelled, activeTurnGeneration == generation else { return }
 
-            if executedSteps >= configuration.maxStepsPerTurn {
+            if executedSteps >= stepLimit {
                 await handleTurnLimitReached(message: appText("Atingi o limite de passos deste turno.", "I reached the step limit for this request.", chinese: "本次操作已达到步骤上限。"), generation: generation)
                 return
             }
@@ -4480,7 +4501,7 @@ public actor SessionCoordinator {
     /// wait to show (a page, an application), nor where the loop has its own way on: results to wait for, a text to write
     /// into the item just created, a limit reached.
     private func mayAskAhead(after step: ActionStep, continueCalls: Int) -> Bool {
-        guard turnCreatedItemApplication == nil, continueCalls < configuration.maxStepsPerTurn else {
+        guard turnCreatedItemApplication == nil, continueCalls < effectiveMaxStepsPerTurn(for: currentRequestText) else {
             return false
         }
         switch step.action {
@@ -4514,7 +4535,7 @@ public actor SessionCoordinator {
             screenImage: observation?.image,
             history: history,
             iteration: iteration,
-            remainingSteps: max(0, configuration.maxStepsPerTurn - executedSteps),
+            remainingSteps: max(0, effectiveMaxStepsPerTurn(for: currentRequestText) - executedSteps),
             remainingTime: remainingDuration(until: turnDeadline),
             isConfirmationPending: false,
             sessionOpen: state == .listening || state == .thinking || state == .acting || state == .awaitingConfirmation,
@@ -4699,7 +4720,7 @@ public actor SessionCoordinator {
             return .stopTurnLimitReached
         }
 
-        if executedSteps >= configuration.maxStepsPerTurn {
+        if executedSteps >= effectiveMaxStepsPerTurn(for: currentRequestText) {
             await presentFailure(appText("Atingi o limite de passos deste turno.", "I reached the step limit for this request.", chinese: "本次操作已达到步骤上限。"), generation: generation)
             return .stopTurnLimitReached
         }
@@ -6410,7 +6431,7 @@ public actor SessionCoordinator {
             screenImage: observation?.image,
             history: history,
             iteration: 0,
-            remainingSteps: max(0, configuration.maxStepsPerTurn - executedSteps),
+            remainingSteps: max(0, effectiveMaxStepsPerTurn(for: currentRequestText) - executedSteps),
             remainingTime: remainingDuration(until: turnDeadline),
             isConfirmationPending: false,
             sessionOpen: state == .listening || state == .thinking || state == .acting || state == .awaitingConfirmation,
