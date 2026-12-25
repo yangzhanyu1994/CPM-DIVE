@@ -141,13 +141,14 @@ private final class OnceTask: Sendable {
 }
 
 /// Preserve the invocation's privacy boundary during speculation and final routing.
-struct InvokedRouter: TurnRouter, InvocationFastPathProviding, DirectTextWriting, EarlyRoundPlanning, ScreenlessRouting {
+struct InvokedRouter: TurnRouter, InvocationFastPathProviding, DirectTextWriting, EarlyRoundPlanning, ScreenlessRouting, TextGeneratorProviding {
     let engine: TurnRouterEngine
     private let warming = OnceTask()
 
     init(engine: TurnRouterEngine) { self.engine = engine }
 
     var invocationFastPath: FastPathEngine { engine.fastPath }
+    var textGenerator: (any GeneratorProvider)? { engine.generator }
 
     func screenNeed(_ transcript: Transcript, context: RoutingContext) -> ScreenNeed {
         transcript.isFinal ? engine.screenNeed(transcript, context: context) : .wholeScreen
@@ -491,13 +492,33 @@ public struct SessionAssembly: Sendable {
             mayOpenMicrophone: mayOpenStopMicrophone ?? Self.microphoneIsAllowed,
             names: { WakePhraseDetector(settings: .load()) }, diagnostics: { ShortcutTrace.log($0) },
             hostTime: { EngineAudioInput.hostTimeNanos() }, onCommand: { [tail] in tail.begin() })
+        let researchOverlay = overlay
+        let webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> String?)?
+        if let generator = (router as? TextGeneratorProviding)?.textGenerator {
+            webResearchHandler = { @Sendable request, locale, navigate in
+                guard WebResearchToNotesPipeline.matches(request) else { return nil }
+                let outcome = await WebResearchToNotesPipeline.run(
+                    request: request,
+                    generator: generator,
+                    locale: locale,
+                    onStatus: { @Sendable status in
+                        await researchOverlay.show(state: .acting, detail: status)
+                    },
+                    navigateToTargetPage: navigate
+                )
+                return outcome.succeeded ? outcome.message : nil
+            }
+        } else {
+            webResearchHandler = nil
+        }
         return SessionCoordinator(dependencies: .init(router: router, gate: makeGate(), executor: executor,
             observer: observer, voice: voice, overlay: overlay, journal: journal, eventBus: events,
             userActivity: filtered, gateContextEnrichmentProvider: gateEnrichment,
             diagnostics: { ShortcutTrace.log($0) }, frontWaiter: WorkspaceFrontApplicationWaiter(),
             newItemMenuProbe: AXNewItemMenuProbe(), stopListener: stopListener,
             mediaPlayback: mediaPlayback, recentRequest: recentRequest,
-            measureVoice: { await VoiceInTheRoom.measure($0, at: $1) }),
+            measureVoice: { await VoiceInTheRoom.measure($0, at: $1) },
+            webResearchHandler: webResearchHandler),
             configuration: .init(silentMode: silent, reopenListeningOnAsk: reopenListeningOnAsk,
                                  answerShortcut: answerShortcut),
             applicationResolver: installedApplications.map(RoutingServices.resolver))

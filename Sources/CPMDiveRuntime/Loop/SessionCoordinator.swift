@@ -145,6 +145,8 @@ public actor SessionCoordinator {
         /// What the microphone says of words heard while this Mac had an output open, by when each one was said
         /// (`Transcript.wordTimes`). Only asked of words nobody measured yet. Nil: nobody can tell.
         public var measureVoice: (@Sendable (_ words: String, _ times: [UInt64]) async -> MeasuredVoice?)?
+        /// 可选的端到端「网页调研采集 → 强模型整理 → 写入备忘录」处理回调；返回 nil 时回退常规规划器。
+        public var webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> String?)?
 
         public init(
             router: any TurnRouter,
@@ -163,11 +165,13 @@ public actor SessionCoordinator {
             stopListener: (any StopOnlyListening)? = nil,
             mediaPlayback: (any MediaPlaybackProbing)? = nil,
             recentRequest: RecentRequest = RecentRequest(),
-            measureVoice: (@Sendable (_ words: String, _ times: [UInt64]) async -> MeasuredVoice?)? = nil
+            measureVoice: (@Sendable (_ words: String, _ times: [UInt64]) async -> MeasuredVoice?)? = nil,
+            webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> String?)? = nil
         ) {
             self.router = router
             self.recentRequest = recentRequest
             self.measureVoice = measureVoice
+            self.webResearchHandler = webResearchHandler
             self.mediaPlayback = mediaPlayback
             self.gate = gate
             self.executor = executor
@@ -296,6 +300,8 @@ public actor SessionCoordinator {
     public private(set) var state: AgentState = .idle
     /// 记录最近一次执行动作后屏幕/界面树是否发生实际变化，用于向实时模型反馈“方向已堵死需换向”。
     public private(set) var lastObservedScreenChanged: Bool?
+    /// 防止端到端网页调研管道在触发导航子目标时递归重入。
+    private var inWebResearchNavigation = false
     /// The continuous loop running now ("Rolando… diga pare"), for the pill and the app shell; nil otherwise.
     public private(set) var continuousRun: ContinuousRunStatus?
     /// The turn generation whose loop owns `continuousRun` and the stop-only microphone.
@@ -2316,6 +2322,31 @@ public actor SessionCoordinator {
         activeTurnTask?.cancel()
     }
 
+    /// 供端到端网页调研闭环在浏览器尚未停在目标页面时，执行一次纯导航子目标（绝不重入管道本身）。
+    private func runWebResearchNavigation(_ navGoal: String, locale: String) async {
+        inWebResearchNavigation = true
+        defer { inWebResearchNavigation = false }
+        let now = Date()
+        let subTranscript = Transcript(
+            id: UUID(),
+            text: navGoal,
+            isFinal: true,
+            locale: locale,
+            confidence: 1,
+            startedAt: now,
+            updatedAt: now,
+            providerID: "web-research-nav"
+        )
+        let subTurnID = UUID()
+        let subGen = activeTurnGeneration
+        await performTurn(
+            transcript: subTranscript,
+            turnID: subTurnID,
+            generation: subGen,
+            preparedRoute: nil
+        )
+    }
+
     private func cancellationFinishDetail(generation: UInt64) -> String {
         expiredTurnGenerations.contains(generation) ? "limit" : "cancelled"
     }
@@ -2359,6 +2390,23 @@ public actor SessionCoordinator {
             return conversation
         }
         let answeredText = continuedQuestion == nil ? transcript.text : requestText + "\n" + transcript.text
+        // 若命中端到端「网页调研→整理→写入备忘录」管道，直接走高速闭环，避免规划器反复盲点或只写少量摘要。
+        if continuedQuestion == nil, !pausesPlayer, !inWebResearchNavigation,
+           let handler = dependencies.webResearchHandler {
+            let locale = transcript.locale
+            let navTranscriptLocale = locale
+            let resultMessage = await handler(transcript.text, locale) { [weak self] navGoal in
+                guard let self else { return }
+                await self.runWebResearchNavigation(navGoal, locale: navTranscriptLocale)
+            }
+            if let resultMessage, !resultMessage.isEmpty {
+                guard !Task.isCancelled, activeTurnGeneration == generation else { return }
+                await dependencies.overlay.showAnswer(resultMessage, isComplete: true)
+                await emitTiming(stage: .turnFinished, detail: "web-research-done")
+                await transition(to: .idle, detail: nil, expectedGeneration: generation)
+                return
+            }
+        }
         turnRequestedNewItem = NewItemKind.requested(in: answeredText)
         turnPressedNewItemShortcut = false
         turnRefusedOpenItem = nil

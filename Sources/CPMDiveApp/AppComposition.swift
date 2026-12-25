@@ -1600,10 +1600,44 @@ final class AppComposition {
                         }
                     }
                 )
+                let researchGenerator = (router as? TextGeneratorProviding)?.textGenerator
                 let tools = MiniCPMDesktopToolExecutor(
                     log: { ShortcutTrace.log($0) },
                     atomic: atomicHandlers,
                     runRequest: { [assembly, weak self] request in
+                    // 优先识别「网页/官网产品列表调研整理 → 写入备忘录」类跨应用闭环任务，直接用强模型端到端完成，
+                    // 避免轻量实时语音模型漏调读页工具或被 12 秒短看门狗反复打断。
+                    if WebResearchToNotesPipeline.matches(request), let generator = researchGenerator {
+                        let outcome = await WebResearchToNotesPipeline.run(
+                            request: request,
+                            generator: generator,
+                            locale: locale,
+                            onStatus: { status in
+                                await assembly.overlay.show(state: .acting, detail: "MiniCPM-o 5.5 · \(status)")
+                            },
+                            navigateToTargetPage: { navGoal in
+                                let navTranscript = MiniCPMDesktopTools.addressedTranscript(request: navGoal, locale: locale)
+                                let navTask = Task { await current.runTurn(transcript: navTranscript) }
+                                let navGuard = Task {
+                                    try? await Task.sleep(for: .seconds(15))
+                                    guard !Task.isCancelled else { return }
+                                    await current.interrupt(source: .ui)
+                                }
+                                await navTask.value
+                                navGuard.cancel()
+                            }
+                        )
+                        if outcome.succeeded {
+                            await MainActor.run { self?.requestMade = true }
+                            return Self.miniCPMToolJSON([
+                                "status": "done",
+                                "result": outcome.message,
+                                "page_title": outcome.pageTitle,
+                                "written_chars": "\(outcome.writtenChars)",
+                            ])
+                        }
+                        ShortcutTrace.log("minicpm web-pipeline fell back reason=\(outcome.message)", level: .warning)
+                    }
                     let transcript = MiniCPMDesktopTools.addressedTranscript(request: request, locale: locale)
                     let before = Set(await assembly.journal.entries().map(\.id))
                     let answerBefore = await MainActor.run { self?.overlay.currentAnswerText }
@@ -1657,15 +1691,24 @@ final class AppComposition {
                         await MainActor.run { self?.requestMade = true }
                         let summary = succeeded.map(\.redactedSummary).joined(separator: "; ")
                         let screenChanged = await current.lastObservedScreenChanged
+                        var payload: [String: String] = [
+                            "status": "done",
+                            "screen_changed": screenChanged == false ? "false" : "true",
+                            "result": summary,
+                        ]
                         if screenChanged == false {
-                            return Self.miniCPMToolJSON([
-                                "status": "done",
-                                "screen_changed": "false",
-                                "result": summary,
-                                "hint": "Screen did NOT change after this action — this direction may be blocked or the board lacks focus. Try a DIFFERENT direction instead of repeating the same key.",
-                            ])
+                            payload["hint"] = "Screen did NOT change after this action — this direction may be blocked or the board lacks focus. Try a DIFFERENT direction instead of repeating the same key."
+                        } else if !Self.isSingleKeyOnlySummary(summary),
+                                  let front = await Self.frontExternalApp(),
+                                  AXPageContentReader.isBrowserBundleID(front.bundleID),
+                                  let pageSnap = AXPageContentReader.readFrontPage(maxCharacters: 3_500, timeoutSeconds: 0.35),
+                                  !pageSnap.text.isEmpty {
+                            // 在浏览器完成打开/点击/滚动后顺手附带当前页清晰正文，防止实时模型漏调读页工具而凭糊图猜测。
+                            payload["page_title"] = pageSnap.title
+                            if let url = pageSnap.url { payload["page_url"] = url }
+                            payload["page_excerpt"] = pageSnap.text
                         }
-                        return Self.miniCPMToolJSON(["status": "done", "screen_changed": "true", "result": summary])
+                        return Self.miniCPMToolJSON(payload)
                     }
                     let answerAfter = await MainActor.run { self?.overlay.currentAnswerText }
                     if let answerAfter, !answerAfter.isEmpty, answerAfter != answerBefore {
@@ -1794,6 +1837,12 @@ final class AppComposition {
             guard !Task.isCancelled, let self, !self.minicpmUserStopped else { return }
             self.startMiniCPM(settings: settings, holdToTalk: false, isReconnect: true)
         }
+    }
+
+    private nonisolated static func isSingleKeyOnlySummary(_ summary: String) -> Bool {
+        let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.contains(";") else { return false }
+        return trimmed.hasPrefix("press ")
     }
 
     private nonisolated static func frontExternalApp() async -> AppRef? {
