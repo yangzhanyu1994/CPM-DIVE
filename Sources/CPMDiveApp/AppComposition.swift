@@ -1676,6 +1676,13 @@ final class AppComposition {
                             "message": "User took over the mouse or keyboard. STOP immediately and do NOT call perform_desktop_request again until the user asks.",
                         ])
                     }
+                    // 若完成验收门发现外部阻塞（如登录窗/验证码）或未完整达成，诚实返回 blocked 禁止谎报完成。
+                    if let blockReason = await current.lastTurnVerificationBlockReason, !blockReason.isEmpty {
+                        return Self.miniCPMToolJSON([
+                            "status": "blocked",
+                            "message": blockReason,
+                        ])
+                    }
                     if watchdogYielded.value, !succeeded.isEmpty {
                         await MainActor.run { self?.requestMade = true }
                         let summary = succeeded.map(\.redactedSummary).joined(separator: "; ")

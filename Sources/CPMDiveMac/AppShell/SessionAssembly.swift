@@ -494,6 +494,7 @@ public struct SessionAssembly: Sendable {
             hostTime: { EngineAudioInput.hostTimeNanos() }, onCommand: { [tail] in tail.begin() })
         let researchOverlay = overlay
         let webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> String?)?
+        let completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)?
         if let generator = (router as? TextGeneratorProviding)?.textGenerator {
             webResearchHandler = { @Sendable request, locale, navigate in
                 guard WebResearchToNotesPipeline.matches(request) else { return nil }
@@ -508,8 +509,18 @@ public struct SessionAssembly: Sendable {
                 )
                 return outcome.succeeded ? outcome.message : nil
             }
+            completionVerifier = { @Sendable request, history, snapshot, screenImage in
+                await GoalCompletionVerifier.verifyWithModel(
+                    request: request,
+                    history: history,
+                    snapshot: snapshot,
+                    screenImage: screenImage,
+                    generator: generator
+                )
+            }
         } else {
             webResearchHandler = nil
+            completionVerifier = nil
         }
         return SessionCoordinator(dependencies: .init(router: router, gate: makeGate(), executor: executor,
             observer: observer, voice: voice, overlay: overlay, journal: journal, eventBus: events,
@@ -518,7 +529,8 @@ public struct SessionAssembly: Sendable {
             newItemMenuProbe: AXNewItemMenuProbe(), stopListener: stopListener,
             mediaPlayback: mediaPlayback, recentRequest: recentRequest,
             measureVoice: { await VoiceInTheRoom.measure($0, at: $1) },
-            webResearchHandler: webResearchHandler),
+            webResearchHandler: webResearchHandler,
+            completionVerifier: completionVerifier),
             configuration: .init(silentMode: silent, reopenListeningOnAsk: reopenListeningOnAsk,
                                  answerShortcut: answerShortcut),
             applicationResolver: installedApplications.map(RoutingServices.resolver))

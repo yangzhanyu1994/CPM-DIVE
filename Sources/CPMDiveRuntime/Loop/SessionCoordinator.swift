@@ -147,6 +147,8 @@ public actor SessionCoordinator {
         public var measureVoice: (@Sendable (_ words: String, _ times: [UInt64]) async -> MeasuredVoice?)?
         /// 可选的端到端「网页调研采集 → 强模型整理 → 写入备忘录」处理回调；返回 nil 时回退常规规划器。
         public var webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> String?)?
+        /// 可选的第二级强模型完成验收回调（仅复杂多步任务触发，用于拦截视觉/状态未完成的假 `done`）。
+        public var completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)?
 
         public init(
             router: any TurnRouter,
@@ -166,12 +168,14 @@ public actor SessionCoordinator {
             mediaPlayback: (any MediaPlaybackProbing)? = nil,
             recentRequest: RecentRequest = RecentRequest(),
             measureVoice: (@Sendable (_ words: String, _ times: [UInt64]) async -> MeasuredVoice?)? = nil,
-            webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> String?)? = nil
+            webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> String?)? = nil,
+            completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)? = nil
         ) {
             self.router = router
             self.recentRequest = recentRequest
             self.measureVoice = measureVoice
             self.webResearchHandler = webResearchHandler
+            self.completionVerifier = completionVerifier
             self.mediaPlayback = mediaPlayback
             self.gate = gate
             self.executor = executor
@@ -300,6 +304,10 @@ public actor SessionCoordinator {
     public private(set) var state: AgentState = .idle
     /// 记录最近一次执行动作后屏幕/界面树是否发生实际变化，用于向实时模型反馈“方向已堵死需换向”。
     public private(set) var lastObservedScreenChanged: Bool?
+    /// 本轮被 Completion Verifier 判定阻塞或未完成的真实原因；非 nil 时禁止对外谎报已完成。
+    public private(set) var lastTurnVerificationBlockReason: String?
+    /// 当前多步任务的可视化子目标状态机（单步普通任务为 nil，零额外开销）。
+    private var turnChecklist: GoalChecklist?
     /// 防止端到端网页调研管道在触发导航子目标时递归重入。
     private var inWebResearchNavigation = false
     /// The continuous loop running now ("Rolando… diga pare"), for the pill and the app shell; nil otherwise.
@@ -2364,6 +2372,13 @@ public actor SessionCoordinator {
         let turnDeadline = timeSource.now().advanced(by: effectiveTurnTimeLimit(for: transcript.text))
         endPhrase()
         lastObservedScreenChanged = nil
+        lastTurnVerificationBlockReason = nil
+        turnChecklist = (continuedQuestion == nil && !pausesPlayer && !inWebResearchNavigation)
+            ? GoalChecklist.build(for: transcript.text) : nil
+        if let checklist = turnChecklist {
+            let zh = transcript.locale.lowercased().hasPrefix("zh")
+            await dependencies.overlay.show(state: .acting, detail: checklist.overlaySummary(chinese: zh))
+        }
         var executedSteps = 0
         turnOpenedApplication = nil
         turnSubject = nil
@@ -3559,6 +3574,7 @@ public actor SessionCoordinator {
         let soundIsAllItAsks = PlaybackRequest.asksOnlyToPlay(transcript.text)
         var forgaveAClick = false
         var playbackRounds = 0
+        var verificationRepairRounds = 0
         var opened: [Action] = []
         /// The last step that acted; a wait does not count.
         var lastActed: Action?
@@ -4289,6 +4305,93 @@ public actor SessionCoordinator {
                 }
             }
 
+            // 实时推进可视化 Checklist 进度并刷新灵动岛状态。
+            if turnChecklist != nil, executedSteps > stepsBefore {
+                let historySoFar = await currentTurnHistory().map { entry -> JournalEntry in
+                    var copy = entry
+                    copy.scene = turnScenes[entry.stepID]
+                    return copy
+                }
+                turnChecklist?.update(history: historySoFar, snapshot: currentObservation?.snapshot)
+                if let checklist = turnChecklist, !sawTerminal {
+                    let zh = transcript.locale.lowercased().hasPrefix("zh")
+                    await dependencies.overlay.show(state: .acting, detail: checklist.overlaySummary(chinese: zh))
+                }
+            }
+
+            // 独立完成验收门（Completion Verifier）：在规划器声称 `done` 前先拦截核验，
+            // 防止“刚打开应用/卡在登录窗/没写入内容/游戏未结束”就提前谎报完成。
+            if sawTerminal, untoldRefusal == nil, unrecoveredFailure == nil, executedSteps > 0, !inWebResearchNavigation,
+               (turnChecklist != nil || PlannerPromptBuilder.isComplexMultiStepRequest(transcript.text) || PlannerPromptBuilder.isContinuousUntilGoalRequest(transcript.text)) {
+                let historyNow = await currentTurnHistory().map { entry -> JournalEntry in
+                    var copy = entry
+                    copy.scene = turnScenes[entry.stepID]
+                    return copy
+                }
+                turnChecklist?.update(history: historyNow, snapshot: currentObservation?.snapshot)
+                var verdict = GoalCompletionVerifier.verifyDeterministic(
+                    request: transcript.text,
+                    checklist: turnChecklist,
+                    history: historyNow,
+                    snapshot: currentObservation?.snapshot,
+                    lastScreenChanged: lastObservedScreenChanged
+                )
+                if case .verified = verdict,
+                   PlannerPromptBuilder.isComplexMultiStepRequest(transcript.text),
+                   let modelVerifier = dependencies.completionVerifier {
+                    let zh = transcript.locale.lowercased().hasPrefix("zh")
+                    await dependencies.overlay.show(state: .thinking, detail: zh ? "正在验收任务是否完整完成…" : "Verifying completion…")
+                    verdict = await modelVerifier(
+                        transcript.text,
+                        historyNow,
+                        currentObservation?.snapshot,
+                        currentObservation?.image
+                    )
+                }
+                guard canContinueGeneration(generation) else { return }
+                switch verdict {
+                case .verified:
+                    turnChecklist?.markAllDone()
+                    if let checklist = turnChecklist {
+                        let zh = transcript.locale.lowercased().hasPrefix("zh")
+                        await dependencies.overlay.show(state: .acting, detail: checklist.overlaySummary(chinese: zh))
+                    }
+                case let .incomplete(missing):
+                    if verificationRepairRounds < GoalCompletionVerifier.maxAutoRepairRounds {
+                        verificationRepairRounds += 1
+                        diagnose("verifier rejected premature done round=\(verificationRepairRounds)")
+                        let repairNote = "Completion verifier rejected your done: \(missing) Continue from the current screen and finish it; do NOT emit done until verified."
+                        pendingPlannerNote = PlannerRoundPolicy.joinedNotes(pendingPlannerNote, repairNote)
+                        consecutiveNoProgress = 0
+                        sawTerminal = false
+                        if let checklist = turnChecklist {
+                            let zh = transcript.locale.lowercased().hasPrefix("zh")
+                            await dependencies.overlay.show(state: .acting, detail: checklist.overlaySummary(chinese: zh))
+                        }
+                    } else {
+                        diagnose("verifier incomplete after max repairs; reporting honestly")
+                        turnChecklist?.markCurrentBlocked()
+                        lastTurnVerificationBlockReason = missing
+                        launchDetachedTeardownIfActive(generation: generation)
+                        await presentFailure("任务尚未完全完成：\(missing)", generation: generation)
+                        guard canContinueGeneration(generation) else { return }
+                        await emitTiming(stage: .turnFinished, detail: "incomplete")
+                        await transition(to: .idle, detail: nil, expectedGeneration: generation)
+                        return
+                    }
+                case let .blocked(reason):
+                    diagnose("verifier detected external blocker; stopping honestly")
+                    turnChecklist?.markCurrentBlocked()
+                    lastTurnVerificationBlockReason = reason
+                    launchDetachedTeardownIfActive(generation: generation)
+                    await presentFailure(reason, generation: generation)
+                    guard canContinueGeneration(generation) else { return }
+                    await emitTiming(stage: .turnFinished, detail: "blocked")
+                    await transition(to: .idle, detail: nil, expectedGeneration: generation)
+                    return
+                }
+            }
+
             if sawTerminal {
                 launchDetachedTeardownIfActive(generation: generation)
                 if let untoldRefusal {
@@ -4607,7 +4710,11 @@ public actor SessionCoordinator {
             recordWorkingMemory(from: snapshot)
         }
         let memoryNote = workingMemoryNote()
-        context.plannerNote = [note, turnMissingItemNotice, memoryNote].compactMap { $0 }.joined(separator: "\n")
+        if turnChecklist != nil {
+            turnChecklist?.update(history: history, snapshot: observation?.snapshot)
+        }
+        let checklistNote = turnChecklist?.plannerNote()
+        context.plannerNote = [note, turnMissingItemNotice, checklistNote, memoryNote].compactMap { $0 }.joined(separator: "\n")
         if context.plannerNote?.isEmpty == true { context.plannerNote = nil }
         if ahead == nil { turnMissingItemNotice = nil }
         return (context, screenTextInPrompt)
