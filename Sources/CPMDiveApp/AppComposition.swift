@@ -59,6 +59,7 @@ final class AppComposition {
     private var minicpmMonitorTask: Task<Void, Never>?
     private var minicpmStepLogTask: Task<Void, Never>?
     private var minicpmReconnectTask: Task<Void, Never>?
+    private var minicpmPipelineTask: Task<WebResearchToNotesPipeline.Outcome, Never>?
     private var minicpmLive = false
     private var minicpmWakeClaimed = false
     private var minicpmUserStopped = false
@@ -1646,7 +1647,9 @@ final class AppComposition {
                                 }
                             )
                         }
+                        await MainActor.run { self?.minicpmPipelineTask = pipelineTask }
                         let outcome = await pipelineTask.value
+                        await MainActor.run { self?.minicpmPipelineTask = nil }
                         if outcome.succeeded {
                             await MainActor.run { self?.requestMade = true }
                             await assembly.overlay.showAnswer(outcome.message, isComplete: true)
@@ -1658,9 +1661,10 @@ final class AppComposition {
                             ])
                         }
                         ShortcutTrace.log("minicpm web-pipeline did not finish reason=\(outcome.message)", level: .warning)
+                        await assembly.overlay.showAnswer(outcome.message, isComplete: true)
                         return Self.miniCPMToolJSON([
                             "status": "blocked",
-                            "message": outcome.message,
+                            "message": outcome.message + " Do NOT retry automatically; tell the user directly.",
                         ])
                     }
                     let transcript = MiniCPMDesktopTools.addressedTranscript(request: request, locale: locale)
@@ -1904,6 +1908,8 @@ final class AppComposition {
             minicpmUserStopped = true
             minicpmReconnectTask?.cancel()
             minicpmReconnectTask = nil
+            minicpmPipelineTask?.cancel()
+            minicpmPipelineTask = nil
         }
         minicpmMonitorTask?.cancel()
         minicpmMonitorTask = nil

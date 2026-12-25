@@ -15,7 +15,12 @@ public protocol TextGeneratorProviding: Sendable {
 /// 端到端「网页采集 → 强模型深度整理 → 一键写入备忘录」通用执行闭环。
 /// 彻底避免由轻量实时语音模型手动串联 7 步或规划器在网页上反复盲点。
 public enum WebResearchToNotesPipeline: Sendable {
-    private static let inFlight = OSAllocatedUnfairLock(initialState: false)
+    private struct RunGuard: Sendable {
+        var busy = false
+        var lastFailedRequest: String?
+        var lastFailedAt: ContinuousClock.Instant?
+    }
+    private static let guardState = OSAllocatedUnfairLock(initialState: RunGuard())
 
     public struct Outcome: Equatable, Sendable {
         public var succeeded: Bool
@@ -167,18 +172,26 @@ public enum WebResearchToNotesPipeline: Sendable {
         navigateToTargetPage: (@Sendable (String) async -> Void)? = nil
     ) async -> Outcome {
         let zh = locale.lowercased().hasPrefix("zh")
-        let acquired = inFlight.withLock { busy -> Bool in
-            if busy { return false }
-            busy = true
-            return true
+        let normalizedReq = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rejection: String? = guardState.withLock { state in
+            if state.busy {
+                return zh ? "正在整理并写入备忘录中，请稍候。" : "Already organizing and writing to Notes."
+            }
+            if state.lastFailedRequest == normalizedReq,
+               let failedAt = state.lastFailedAt,
+               ContinuousClock.now - failedAt < .seconds(12) {
+                return zh ? "刚才已尝试过该整理任务并遇到阻断，请先查看备忘录状态后再试。" : "This task was just blocked; please check Notes before retrying."
+            }
+            state.busy = true
+            return nil
         }
-        guard acquired else {
+        if let rejection {
             return Outcome(
                 succeeded: false, pageTitle: "", pageURL: nil, sourceChars: 0, writtenChars: 0,
-                message: zh ? "正在整理并写入备忘录中，请稍候。" : "Already organizing and writing to Notes."
+                message: rejection
             )
         }
-        defer { inFlight.withLock { $0 = false } }
+        defer { guardState.withLock { $0.busy = false } }
 
         // 1. 检查当前活跃浏览器是否已在目标网页；如不在且有导航器，先一步打开目标页并等待页面充分渲染。
         var initialBrowser = AXPageContentReader.readActiveBrowserPage(maxCharacters: 4_000)
@@ -191,8 +204,9 @@ public enum WebResearchToNotesPipeline: Sendable {
             initialBrowser = AXPageContentReader.readActiveBrowserPage(maxCharacters: 4_000)
         }
 
-        // 2. 双源全量采集（前台浏览器自动翻屏 5 屏 + 公开 URL HTML 正文合并；后台浏览器直接穿透读取）。
-        await onStatus?(zh ? "正在完整采集网页内容…" : "Collecting full webpage content…")
+        // 2. 将目标浏览器切到前台展示，让用户亲眼看到正在采集的网页并触发前台平滑滚屏刷出懒加载内容。
+        await onStatus?(zh ? "正在切到浏览器并采集网页内容…" : "Bringing browser to front and collecting content…")
+        await bringActiveBrowserToFront(preferredAppName: initialBrowser?.app)
         let frontIsBrowser = await MainActor.run {
             AXPageContentReader.isBrowserBundleID(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
         }
@@ -266,16 +280,39 @@ public enum WebResearchToNotesPipeline: Sendable {
             )
         }
 
-        // 4. 自动打开 Apple 备忘录 → 新建笔记 → 一次性完整粘贴。
+        // 4. 自动打开 Apple 备忘录（重建主窗口）→ 新建笔记 → 一次性完整粘贴并回读验证。
+        if Task.isCancelled {
+            return Outcome(
+                succeeded: false, pageTitle: fullSnapshot.title, pageURL: fullSnapshot.url,
+                sourceChars: fullSnapshot.text.count, writtenChars: 0,
+                message: zh ? "已取消本次整理任务。" : "Cancelled."
+            )
+        }
         await onStatus?(zh ? "正在写入备忘录…" : "Writing organized note to Apple Notes…")
         let wrote = await writeToAppleNotes(organizedNote)
         ShortcutTrace.log("web-pipeline write-notes ok=\(wrote) writtenChars=\(organizedNote.count)")
         guard wrote else {
+            // 绝不丢弃已经整理好的内容：保留在剪贴板方便用户直接 ⌘V 粘贴，并记录短期防重入。
+            await MainActor.run {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(organizedNote, forType: .string)
+            }
+            guardState.withLock {
+                $0.lastFailedRequest = normalizedReq
+                $0.lastFailedAt = ContinuousClock.now
+            }
             return Outcome(
                 succeeded: false, pageTitle: fullSnapshot.title, pageURL: fullSnapshot.url,
                 sourceChars: fullSnapshot.text.count, writtenChars: 0,
-                message: zh ? "已整理完成，但未能自动写入备忘录。" : "Organized the content, but could not write into Apple Notes."
+                message: zh
+                    ? "已整理完成（\(organizedNote.count) 字）并已复制到剪贴板，但备忘录当前无法自动新建写入，请打开备忘录直接按 ⌘V 粘贴。"
+                    : "Organized (\(organizedNote.count) chars) and copied to clipboard, but could not auto-write into Apple Notes."
             )
+        }
+        guardState.withLock {
+            $0.lastFailedRequest = nil
+            $0.lastFailedAt = nil
         }
         return Outcome(
             succeeded: true,
@@ -341,21 +378,23 @@ public enum WebResearchToNotesPipeline: Sendable {
         return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// 激活 Apple 备忘录，新建一条笔记、显式聚焦正文编辑区、粘贴完整长文，并回读确认正文确实写入成功。
+    /// 激活 Apple 备忘录（若主窗口已关闭则通过 openApplication + ⌘0 重建主窗口），新建一条笔记、
+    /// 显式聚焦正文编辑区、粘贴完整长文，并回读确认正文确实写入成功。
     public static func writeToAppleNotes(_ text: String) async -> Bool {
-        guard !text.isEmpty, AXIsProcessTrusted() else { return false }
+        guard !text.isEmpty, !Task.isCancelled, AXIsProcessTrusted() else { return false }
         let notesBundleID = "com.apple.Notes"
 
+        // 始终通过 NSWorkspace.openApplication 触发 macOS reopen 语义，确保即使 Notes 进程在跑但主窗口已关（windows=0）也能重建主窗口。
         let launched = await MainActor.run { () -> Bool in
-            if let existing = NSRunningApplication.runningApplications(withBundleIdentifier: notesBundleID).first {
-                existing.unhide()
-                return existing.activate(options: [.activateAllWindows])
-            }
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: notesBundleID) {
                 let config = NSWorkspace.OpenConfiguration()
                 config.activates = true
                 NSWorkspace.shared.openApplication(at: url, configuration: config)
                 return true
+            }
+            if let existing = NSRunningApplication.runningApplications(withBundleIdentifier: notesBundleID).first {
+                existing.unhide()
+                return existing.activate(options: [.activateAllWindows])
             }
             return false
         }
@@ -365,6 +404,7 @@ public enum WebResearchToNotesPipeline: Sendable {
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(2_500))
         var notesPID: pid_t?
         while ContinuousClock.now < deadline {
+            if Task.isCancelled { return false }
             let front = await MainActor.run { NSWorkspace.shared.frontmostApplication }
             if front?.bundleIdentifier == notesBundleID {
                 notesPID = front?.processIdentifier
@@ -373,25 +413,50 @@ public enum WebResearchToNotesPipeline: Sendable {
             try? await Task.sleep(for: .milliseconds(100))
         }
         guard let pid = notesPID else { return false }
-        try? await Task.sleep(for: .milliseconds(250))
+        try? await Task.sleep(for: .milliseconds(300))
 
-        // 优先通过菜单栏直接触发「新建备忘录」（即使焦点在侧边栏也能稳稳新建），失败再兜底 ⌘N。
+        // 若主窗口依然为 0 个（例如系统未响应 reopen），显式通过菜单栏「主窗口」或 ⌘0 唤出主窗口。
         let menuCommand = AXMenuCommand()
         let notesAppRef = AppRef(bundleID: notesBundleID, name: "Notes", pid: pid)
-        let menuOutcome = await menuCommand.pressMenuItem(
+        if await MainActor.run(body: { notesWindowCount(pid: pid) }) == 0 {
+            let mainWinOutcome = await menuCommand.pressMenuItem(
+                titledAnyOf: ["主窗口", "Main Window", "备忘录", "Notes"],
+                in: notesAppRef,
+                timeout: .milliseconds(400)
+            )
+            if case .notPressed = mainWinOutcome {
+                _ = await MainActor.run { postCommandKey(virtualKey: 0x1D) } // ⌘0
+            }
+            try? await Task.sleep(for: .milliseconds(600))
+        }
+
+        // 优先通过菜单栏直接触发「新建备忘录」；若菜单为 disabled（例如停在「最近删除」文件夹），先点侧边栏正常文件夹再新建。
+        var menuOutcome = await menuCommand.pressMenuItem(
             titledAnyOf: ["新建备忘录", "New Note"],
             in: notesAppRef,
             timeout: .milliseconds(400)
         )
         if case .notPressed = menuOutcome {
-            _ = await MainActor.run { postCommandKey(virtualKey: 0x2D) } // ⌘N
+            let switchedFolder = await MainActor.run { selectWritableNotesFolder(pid: pid) }
+            if switchedFolder {
+                try? await Task.sleep(for: .milliseconds(350))
+                menuOutcome = await menuCommand.pressMenuItem(
+                    titledAnyOf: ["新建备忘录", "New Note"],
+                    in: notesAppRef,
+                    timeout: .milliseconds(400)
+                )
+            }
+            if case .notPressed = menuOutcome {
+                _ = await MainActor.run { postCommandKey(virtualKey: 0x2D) } // ⌘N
+            }
         }
-        try? await Task.sleep(for: .milliseconds(550))
+        try? await Task.sleep(for: .milliseconds(600))
 
         // 最多尝试 2 次：显式聚焦正文 AXTextArea → 写剪贴板 → ⌘V 粘贴 → 回读正文长度实测验收。
         let expectedMinDelta = min(max(20, text.count / 3), 200)
         for attempt in 1...2 {
-            let beforeLen = await MainActor.run { focusNotesBodyAndMeasureLength(pid: pid, clickIfNeeded: attempt > 1) } ?? 0
+            if Task.isCancelled { return false }
+            let beforeLen = await MainActor.run { focusNotesBodyAndMeasureLength(pid: pid, clickIfNeeded: true) } ?? 0
             try? await Task.sleep(for: .milliseconds(120))
             await MainActor.run {
                 let pb = NSPasteboard.general
@@ -401,11 +466,102 @@ public enum WebResearchToNotesPipeline: Sendable {
             try? await Task.sleep(for: .milliseconds(80))
             let pasted = await MainActor.run { postCommandKey(virtualKey: 0x09) } // ⌘V
             guard pasted else { continue }
-            try? await Task.sleep(for: .milliseconds(350))
+            try? await Task.sleep(for: .milliseconds(380))
             let afterLen = await MainActor.run { measureNotesBodyLength(pid: pid) } ?? 0
             ShortcutTrace.log("web-pipeline notes verify attempt=\(attempt) before=\(beforeLen) after=\(afterLen) target=\(text.count)")
             if afterLen >= beforeLen + expectedMinDelta || afterLen >= min(text.count, 80) {
                 return true
+            }
+        }
+        return false
+    }
+
+    /// 采集前把运行中的目标浏览器切到前台，既让用户所见即所得，又方便触发前台滚动采集动态内容。
+    private static func bringActiveBrowserToFront(preferredAppName: String?) async {
+        let alreadyFront = await MainActor.run {
+            AXPageContentReader.isBrowserBundleID(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+        }
+        guard !alreadyFront else { return }
+        let targetPID: pid_t? = await MainActor.run {
+            let ownPID = ProcessInfo.processInfo.processIdentifier
+            let browsers = NSWorkspace.shared.runningApplications.filter { app in
+                app.processIdentifier != ownPID
+                    && !app.isTerminated
+                    && AXPageContentReader.isBrowserBundleID(app.bundleIdentifier)
+            }
+            let chosen = browsers.first(where: { app in
+                guard let preferredAppName, !preferredAppName.isEmpty else { return false }
+                return app.localizedName == preferredAppName
+            }) ?? browsers.first
+            guard let chosen else { return nil }
+            chosen.unhide()
+            _ = chosen.activate(options: [.activateAllWindows])
+            return chosen.processIdentifier
+        }
+        guard let targetPID else { return }
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(900))
+        while ContinuousClock.now < deadline {
+            if Task.isCancelled { return }
+            let frontPID = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+            if frontPID == targetPID { break }
+            try? await Task.sleep(for: .milliseconds(80))
+        }
+        try? await Task.sleep(for: .milliseconds(250))
+    }
+
+    @MainActor
+    private static func notesWindowCount(pid: pid_t) -> Int {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.1)
+        var winsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &winsRef) == .success,
+              let arr = winsRef as? [AnyObject] else { return 0 }
+        return arr.count
+    }
+
+    /// 当备忘录停留在「最近删除」导致新建禁用时，自动选中侧边栏中的正常可写文件夹（如“所有 iCloud”/“备忘录”）。
+    @MainActor
+    private static func selectWritableNotesFolder(pid: pid_t) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.12)
+        var winRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else { return false }
+        let window = unsafeDowncast(winRef, to: AXUIElement.self)
+        let preferred = ["所有 icloud", "备忘录", "all icloud", "notes", "我的 mac 上", "on my mac"]
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var visited = 0
+        while !queue.isEmpty, visited < 220 {
+            let (node, depth) = queue.removeFirst()
+            visited += 1
+            var roleRef: CFTypeRef?
+            let role = (AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleRef) == .success) ? (roleRef as? String ?? "") : ""
+            if role == "AXStaticText" || role == "AXTextField" || role == "AXRow" || role == "AXCell" {
+                var valRef: CFTypeRef?
+                var titleRef: CFTypeRef?
+                let v = (AXUIElementCopyAttributeValue(node, kAXValueAttribute as CFString, &valRef) == .success ? valRef as? String : nil) ?? ""
+                let t = (AXUIElementCopyAttributeValue(node, kAXTitleAttribute as CFString, &titleRef) == .success ? titleRef as? String : nil) ?? ""
+                let text = (v.isEmpty ? t : v).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !text.isEmpty, !text.contains("最近删除"), !text.contains("recently deleted"),
+                   preferred.contains(where: { text == $0 || text.hasPrefix($0) }),
+                   let center = elementCenter(node),
+                   let source = CGEventSource(stateID: .combinedSessionState),
+                   let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: center, mouseButton: .left),
+                   let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: center, mouseButton: .left) {
+                    down.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
+                    up.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
+                    return true
+                }
+            }
+            guard depth < 10 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let arr = childrenRef as? [AnyObject] {
+                for item in arr.prefix(25) where CFGetTypeID(item) == AXUIElementGetTypeID() {
+                    queue.append((unsafeDowncast(item, to: AXUIElement.self), depth + 1))
+                }
             }
         }
         return false
