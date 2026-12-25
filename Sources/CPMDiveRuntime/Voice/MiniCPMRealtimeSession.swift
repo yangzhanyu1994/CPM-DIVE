@@ -465,8 +465,6 @@ public actor MiniCPMRealtimeSession {
             }
         }
         guard running, !Task.isCancelled else { return }
-        activeToolID = call.id
-        activeToolRequest = requestKey
         await dependencies.overlay?.show(state: .acting, detail: toolBadge(for: call))
         let result = await dependencies.tools.execute(call)
         if result.contains("\"user_interrupted\"") {
@@ -555,7 +553,7 @@ public actor MiniCPMRealtimeSession {
         if chinese {
             let outputStyle = muted ? "当前为纯文字静默模式，请用简洁清晰的文字直接回答。" : "你可以说话回复。"
             let perception = mode == .omni ? "你可以听、看屏幕。" : "你可以听用户的指令。"
-            return "你是 CPM DIVE 的智能桌面助手。\(perception)\(outputStyle)操作 Mac 必须调用工具（严格 JSON）：(1) 遇到“整理整篇网页内容/调研官网产品并写进备忘录/文档”等跨应用任务时，严格按顺序执行：①先确保读取到目标网页完整正文——页面在浏览器中时立刻调 read_selected_text(scope=\"page\")（若网页是动态长页或只读到开头，再调 scope=\"scroll_read\" 自动翻屏抓全；若已切到备忘录，直接调 scope=\"browser\" 免切窗回读后台浏览器，切勿把备忘录内容当成网页）；②由你基于完整正文做详尽的结构化中文整理（保留原文章节、核心观点、完整产品/要点清单与关键数据，严禁只写标题或一两百字敷衍）；③调 perform_desktop_request(request=\"打开备忘录新建笔记\")，再立刻调 insert_text_at_cursor(text=\"整理好的完整长文\") 一次性完整写入。(2) 遇到“一直玩游戏到结束（如 2048）/ 解谜 / 持续操作直到完成”类需要深度思考的长程策略任务时，禁止把任务拆成“按一下下方向键”这种单键瞎发，直接把完整目标整句交给 perform_desktop_request（如“一直玩2048直到游戏结束，把最大数固定在角落合并”）；只要工具返回 status=\"in_progress\" 严禁停下汇报，立刻再次调用 perform_desktop_request 接力推进，直到返回 status=\"done\" 或用户叫停；若单步按键收到 screen_changed=\"false\" 必须立刻改换不同方向，绝不原地死撞。(3) 改写/翻译选中文字时先调 read_selected_text(scope=\"selection\")，写回光标用 insert_text_at_cursor。(4) 打开/切换应用、滚屏、点击、搜索及任何删除/付款一律调 perform_desktop_request（简短明确的应用名，如“打开谷歌浏览器”，不要通过系统搜索页找应用）。(5) 常规安全菜单可调 press_front_app_menu。严禁在未调用工具且未收到 status=done 前声称已完成；删除/付款由本地确认框处理，不要口头反问确认。"
+            return "你是 CPM DIVE 的智能桌面助手。\(perception)\(outputStyle)操作 Mac 必须调用工具（严格 JSON）：(1) 遇到“去某某官网看产品/整理整篇网页内容写进备忘录（笔记）”这类跨应用调研整理写入任务时，严禁自己拆成“先开浏览器→再读页→再开备忘录→再粘贴”多个零碎工具！直接把用户的完整原话（如“去Aqara官网产品里看下都有什么产品整理到备忘录”）一次性传给 perform_desktop_request，系统会自动完成打开网页、全量采集、强模型深度整理并写入备忘录。(2) 遇到“一直玩游戏到结束（如 2048）/ 解谜 / 持续操作直到完成”类长程策略任务时，禁止拆成单键瞎发，直接把完整目标整句交给 perform_desktop_request；只要返回 status=\"in_progress\" 严禁停下汇报，立刻再次调用 perform_desktop_request 接力推进，直到返回 status=\"done\" 或用户叫停；若单步按键收到 screen_changed=\"false\" 必须立刻改换不同方向。(3) 仅当用户明确要求读取当前选中文字/当前网页或改写翻译选中文字时，调 read_selected_text(scope=\"selection\" 或 \"page\" 或 \"scroll_read\")，写回光标用 insert_text_at_cursor。(4) 普通打开/切换应用、滚屏、点击、搜索及任何删除/付款一律调 perform_desktop_request（简短明确的应用名，不要通过系统搜索页找应用）。(5) 常规安全菜单可调 press_front_app_menu。严禁在未调用工具且未收到 status=done 前声称已完成；删除/付款由本地确认框处理，不要口头反问确认。"
         }
         if locale.lowercased().hasPrefix("pt") {
             return "Você é o assistente do CPM DIVE. Para tarefas complexas (pesquisar num site, organizar e escrever em Notas), abra a página com perform_desktop_request, leia o texto completo com read_selected_text(scope=\"page\"), organize bem o conteúdo, abra o app de destino e escreva tudo de uma vez com insert_text_at_cursor. Nunca diga que concluiu antes de receber status=done."

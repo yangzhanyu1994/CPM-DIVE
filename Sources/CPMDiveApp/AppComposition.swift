@@ -1455,7 +1455,16 @@ final class AppComposition {
                             ])
                         }
                         if lower == "browser" {
-                            guard var snapshot = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000) else {
+                            var snapshot = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000)
+                            // 刚打开网址时网页可能仍在加载骨架屏（字数极少），等待 1.3s 重读一次。
+                            if (snapshot?.text.count ?? 0) < 250 {
+                                try? await Task.sleep(for: .milliseconds(1_300))
+                                if let retried = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000),
+                                   retried.text.count >= (snapshot?.text.count ?? 0) {
+                                    snapshot = retried
+                                }
+                            }
+                            guard var snapshot else {
                                 return MiniCPMDesktopTools.encodeJSON(["status": "empty", "message": "no active browser page found"])
                             }
                             var source = "browser"
@@ -1513,6 +1522,14 @@ final class AppComposition {
                             return MiniCPMDesktopTools.encodeJSON(["status": "blocked", "app": front.name, "message": "cannot read from a password manager"])
                         }
                         var snapshot = AXPageContentReader.readFrontPage(maxCharacters: 14_000)
+                        if AXPageContentReader.isBrowserBundleID(front.bundleID),
+                           (snapshot?.text.count ?? 0) < 250 {
+                            try? await Task.sleep(for: .milliseconds(1_300))
+                            if let retried = AXPageContentReader.readFrontPage(maxCharacters: 14_000),
+                               retried.text.count >= (snapshot?.text.count ?? 0) {
+                                snapshot = retried
+                            }
+                        }
                         var source = "front_app"
                         // 若前台不是浏览器（例如已切到备忘录新建空白笔记）且正文较短无 URL，自动回读后台活跃浏览器网页。
                         if !AXPageContentReader.isBrowserBundleID(front.bundleID),
