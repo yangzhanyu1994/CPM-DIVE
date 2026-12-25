@@ -1264,8 +1264,44 @@ extension CommandGrammar {
         case "保存":
             return (try? KeyCombo(key: "s", modifiers: [.command])).map { [.press($0)] }
         default:
-            return nil
+            return Self.chineseArrowKeyShortcut(compact)
         }
+    }
+
+    /// 泛化匹配中文/中英混合的纯方向键指令（如“按一下下方向键”“按向左方向键”“按右箭头”“往下按一下”），
+    /// 排除否定、复合动作、滚动与文字输入，确保玩游戏/导航单键 1ms 本地直通不绕云端规划器。
+    private static func chineseArrowKeyShortcut(_ compact: String) -> [Action]? {
+        guard compact.count >= 2, compact.count <= 14 else { return nil }
+        let forbidden = [
+            "不要", "别", "不用", "勿", "再", "然后", "并且", "接着", "输入", "写", "点", "搜", "打开",
+            "关", "删", "付", "买", "滚", "翻页", "标签", "窗口", "桌面", "页面", "一页", "一直", "直到",
+        ]
+        if forbidden.contains(where: compact.contains) { return nil }
+        let stripped = compact
+            .replacingOccurrences(of: "按一下", with: "")
+            .replacingOccurrences(of: "一下", with: "")
+            .replacingOccurrences(of: "一次", with: "")
+            .replacingOccurrences(of: "方向键", with: "")
+            .replacingOccurrences(of: "箭头键", with: "")
+            .replacingOccurrences(of: "箭头", with: "")
+            .replacingOccurrences(of: "移动", with: "")
+            .replacingOccurrences(of: "滑动", with: "")
+            .replacingOccurrences(of: "按钮", with: "")
+            .replacingOccurrences(of: "键", with: "")
+            .replacingOccurrences(of: "按", with: "")
+            .replacingOccurrences(of: "向", with: "")
+            .replacingOccurrences(of: "往", with: "")
+            .replacingOccurrences(of: "移", with: "")
+            .replacingOccurrences(of: "滑", with: "")
+        let key: String? = switch stripped {
+        case "上", "up", "uparrow", "arrowup": "up"
+        case "下", "down", "downarrow", "arrowdown": "down"
+        case "左", "left", "leftarrow", "arrowleft": "left"
+        case "右", "right", "rightarrow", "arrowright": "right"
+        default: nil
+        }
+        guard let key, let combo = try? KeyCombo(key: key, modifiers: []) else { return nil }
+        return [.press(combo)]
     }
 
     private func englishShowDesktop(_ words: [String], original: String?) -> [Action]? {

@@ -294,6 +294,8 @@ public actor SessionCoordinator {
 
     /// Current user-visible state mirrored on `EventBus` and `Overlay`.
     public private(set) var state: AgentState = .idle
+    /// 记录最近一次执行动作后屏幕/界面树是否发生实际变化，用于向实时模型反馈“方向已堵死需换向”。
+    public private(set) var lastObservedScreenChanged: Bool?
     /// The continuous loop running now ("Rolando… diga pare"), for the pill and the app shell; nil otherwise.
     public private(set) var continuousRun: ContinuousRunStatus?
     /// The turn generation whose loop owns `continuousRun` and the stop-only microphone.
@@ -2058,6 +2060,7 @@ public actor SessionCoordinator {
             let observation = try await observer.reobserveDetailed(after: action) { handOut.yield($0) }
             handOut.finish()
             await asking
+            lastObservedScreenChanged = observation.measurement.settleDiagnostics?.changed
             diagnose(SettleListening.logLine(action, observation.measurement))
             return portableUpdate(from: observation)
         }
@@ -2067,6 +2070,7 @@ public actor SessionCoordinator {
             } else {
                 try await detailed.reobserveDetailed(after: action, picture: picture)
             }
+            lastObservedScreenChanged = observation.measurement.settleDiagnostics?.changed
             diagnose(SettleListening.logLine(action, observation.measurement))
             return portableUpdate(from: observation)
         }
@@ -2328,6 +2332,7 @@ public actor SessionCoordinator {
     ) async {
         let turnDeadline = timeSource.now().advanced(by: effectiveTurnTimeLimit(for: transcript.text))
         endPhrase()
+        lastObservedScreenChanged = nil
         var executedSteps = 0
         turnOpenedApplication = nil
         turnSubject = nil

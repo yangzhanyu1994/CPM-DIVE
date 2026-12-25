@@ -1656,7 +1656,16 @@ final class AppComposition {
                     if !succeeded.isEmpty {
                         await MainActor.run { self?.requestMade = true }
                         let summary = succeeded.map(\.redactedSummary).joined(separator: "; ")
-                        return Self.miniCPMToolJSON(["status": "done", "result": summary])
+                        let screenChanged = await current.lastObservedScreenChanged
+                        if screenChanged == false {
+                            return Self.miniCPMToolJSON([
+                                "status": "done",
+                                "screen_changed": "false",
+                                "result": summary,
+                                "hint": "Screen did NOT change after this action — this direction may be blocked or the board lacks focus. Try a DIFFERENT direction instead of repeating the same key.",
+                            ])
+                        }
+                        return Self.miniCPMToolJSON(["status": "done", "screen_changed": "true", "result": summary])
                     }
                     let answerAfter = await MainActor.run { self?.overlay.currentAnswerText }
                     if let answerAfter, !answerAfter.isEmpty, answerAfter != answerBefore {
