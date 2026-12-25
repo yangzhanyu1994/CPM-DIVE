@@ -64,13 +64,24 @@ struct WebResearchToNotesPipelineTests {
         #expect(merged.components(separatedBy: "Aqara D200i").count == 2)
     }
 
-    @Test func notesWriteDeltaRejectsUnchangedExistingNoteAndProtectsModifiedClipboard() {
-        // 回归 03a：原笔记已有 100 字，计划粘贴 3,000 字却毫无变化时，绝不能按原有长度误判成功。
+    @Test func notesWriteDeltaRejectsTruncatedWriteSwitchedNoteAndProtectsModifiedClipboard() {
+        // 回归 03a & 第二轮 03：原笔记已有 100 字，粘贴 3,000 字无变化或仅写入 200 字都必须拒绝（显示未核实）。
         #expect(!WebResearchToNotesPipeline.verifyNotesWriteDelta(beforeLength: 100, afterLength: 100, expectedTextLength: 3_000))
-        #expect(!WebResearchToNotesPipeline.verifyNotesWriteDelta(beforeLength: 100, afterLength: 150, expectedTextLength: 3_000))
-        #expect(WebResearchToNotesPipeline.verifyNotesWriteDelta(beforeLength: 100, afterLength: 3_100, expectedTextLength: 3_000))
+        #expect(!WebResearchToNotesPipeline.verifyNotesWriteDelta(beforeLength: 100, afterLength: 300, expectedTextLength: 3_000))
+        #expect(!WebResearchToNotesPipeline.verifyNotesWriteDelta(beforeLength: 0, afterLength: 200, expectedTextLength: 3_000))
+        #expect(WebResearchToNotesPipeline.verifyNotesWriteDelta(beforeLength: 100, afterLength: 2_800, expectedTextLength: 3_000))
         #expect(WebResearchToNotesPipeline.verifyNotesWriteDelta(beforeLength: 0, afterLength: 12, expectedTextLength: 12))
         #expect(!WebResearchToNotesPipeline.verifyNotesWriteDelta(beforeLength: 0, afterLength: 5, expectedTextLength: 12))
+
+        // 第二轮 03：同一应用内切换到另一条笔记或另一窗口时，目标身份不匹配，绝不得粘贴。
+        let noteA = WebResearchToNotesPipeline.NotesBodyIdentity(
+            pid: 123, windowTitle: "新建备忘录", elementHash: 111, textLength: 0, prefixSnippet: ""
+        )
+        let noteB = WebResearchToNotesPipeline.NotesBodyIdentity(
+            pid: 123, windowTitle: "工作周报", elementHash: 222, textLength: 85, prefixSnippet: "本周工作进度"
+        )
+        #expect(WebResearchToNotesPipeline.matchesSameNotesTarget(expected: noteA, current: noteA))
+        #expect(!WebResearchToNotesPipeline.matchesSameNotesTarget(expected: noteA, current: noteB))
 
         // 回归 03b：用户中途复制了新内容（changeCount 变化）时，绝不覆盖用户新剪贴板。
         #expect(WebResearchToNotesPipeline.shouldRestoreClipboard(currentChangeCount: 42, expectedPasteChangeCount: 42))

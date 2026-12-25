@@ -200,11 +200,31 @@ public enum LocalShellExecutor: Sendable {
 
 /// 端到端「自然语言任务 → 强模型生成精准 macOS 终端命令 → ShellCommandPolicy 三级审核（按需弹确认框）→ 执行并返回结果」闭环。
 public enum ShellTaskPipeline: Sendable {
+    /// 明确区分未匹配、规划失败、被拦截、已取消、超时、已启动后执行失败与成功，确保只有未匹配才交由下一路径，杜绝重复执行。
+    public enum Status: Equatable, Sendable {
+        case unmatched
+        case planFailed
+        case blocked
+        case cancelled
+        case timedOut
+        case failed
+        case succeeded
+    }
+
     public struct Outcome: Equatable, Sendable {
+        public var status: Status
         public var succeeded: Bool
         public var blocked: Bool
         public var command: String?
         public var message: String
+
+        public init(status: Status, command: String?, message: String) {
+            self.status = status
+            self.succeeded = (status == .succeeded)
+            self.blocked = (status == .blocked || status == .cancelled)
+            self.command = command
+            self.message = message
+        }
     }
 
     /// 判断自然语言请求是否更适合直接走本机终端/脚本秒杀（如创建 Excel/CSV/文件夹、查本机文件、查系统状态、跑快捷指令或显式终端命令）。
@@ -256,20 +276,27 @@ public enum ShellTaskPipeline: Sendable {
         return false
     }
 
-    /// 执行完整的受控终端闭环。
+    /// 执行完整的受控终端闭环（支持注入 `executeCommand` 以便测试统计底层执行次数）。
     public static func run(
         request: String,
         generator: any GeneratorProvider,
         overlay: any Overlay,
-        locale: String
+        locale: String,
+        executeCommand: @Sendable (String, Double) async -> ShellExecutionResult = { command, timeout in
+            await LocalShellExecutor.run(command: command, timeoutSeconds: timeout)
+        }
     ) async -> Outcome {
         let zh = locale.lowercased().hasPrefix("zh")
+        guard matches(request) else {
+            return Outcome(status: .unmatched, command: nil, message: "")
+        }
         await overlay.show(state: .thinking, detail: zh ? "CPM DIVE · 生成本机终端命令…" : "Generating safe shell command…")
 
         // 1. 让强文本模型把用户需求翻译为单条干净、可执行的 macOS zsh 命令。
         guard let planned = try? await generateShellCommand(request: request, generator: generator) else {
-            return Outcome(succeeded: false, blocked: false, command: nil,
-                           message: zh ? "未能生成可执行的终端命令。" : "Could not plan a shell command.")
+            let msg = zh ? "未能生成可执行的终端命令，未重复执行。" : "Could not plan a shell command."
+            await overlay.showAnswer(msg, isComplete: true)
+            return Outcome(status: .planFailed, command: nil, message: msg)
         }
 
         // 2. 通过 ShellCommandPolicy 严格三级审查。
@@ -277,7 +304,7 @@ public enum ShellTaskPipeline: Sendable {
         case let .block(reason):
             ShortcutTrace.log("shell-pipeline blocked reason=\(reason)")
             await overlay.showAnswer(reason, isComplete: true)
-            return Outcome(succeeded: false, blocked: true, command: planned.command, message: reason)
+            return Outcome(status: .blocked, command: planned.command, message: reason)
 
         case let .confirm(reason):
             ShortcutTrace.log("shell-pipeline requesting confirmation")
@@ -288,23 +315,21 @@ public enum ShellTaskPipeline: Sendable {
                 risk: .high,
                 origin: .planner
             )
-            let shownCommand = planned.command.count <= 1_200
-                ? planned.command
-                : String(planned.command.prefix(1_200)) + "…（过长已截断）"
+            // 完整展示将要执行的命令内容，绝不截断隐藏尾部参数。
             let confirmation = ConfirmationRequest(
                 id: UUID(),
                 summary: zh
-                    ? "即将执行终端命令（\(planned.summary)）：\(reason)\n完整命令：\(shownCommand)"
-                    : "Confirm shell command (\(planned.summary)): \(reason)\nCommand: \(shownCommand)",
+                    ? "即将执行终端命令（\(planned.summary)）：\(reason)\n完整命令：\(planned.command)"
+                    : "Confirm shell command (\(planned.summary)): \(reason)\nCommand: \(planned.command)",
                 risk: .high,
                 step: step,
-                expiresAt: Date().addingTimeInterval(20)
+                expiresAt: Date().addingTimeInterval(25)
             )
             let approved = await overlay.requestConfirmation(confirmation)
             guard approved else {
                 let msg = zh ? "已取消执行该终端命令。" : "Shell command cancelled."
                 await overlay.showAnswer(msg, isComplete: true)
-                return Outcome(succeeded: false, blocked: true, command: planned.command, message: msg)
+                return Outcome(status: .cancelled, command: planned.command, message: msg)
             }
 
         case .allow:
@@ -313,26 +338,26 @@ public enum ShellTaskPipeline: Sendable {
 
         // 3. 在安全沙箱环境中执行命令。
         await overlay.show(state: .acting, detail: zh ? "CPM DIVE · 终端执行中：\(planned.summary)" : "Running: \(planned.summary)")
-        let result = await LocalShellExecutor.run(command: planned.command, timeoutSeconds: 15)
-        ShortcutTrace.log("shell-pipeline exit=\(result.exitCode) timedOut=\(result.timedOut) outChars=\(result.stdout.count) errChars=\(result.stderr.count)")
+        let result = await executeCommand(planned.command, 15)
+        ShortcutTrace.log("shell-pipeline exit=\(result.exitCode) timedOut=\(result.timedOut) cancelled=\(result.cancelled) outChars=\(result.stdout.count) errChars=\(result.stderr.count)")
 
         if result.cancelled {
-            let msg = zh ? "终端命令已取消并停止。" : "Shell command cancelled and stopped."
+            let msg = zh ? "终端命令已取消并停止（未重复执行）。" : "Shell command cancelled and stopped."
             await overlay.showAnswer(msg, isComplete: true)
-            return Outcome(succeeded: false, blocked: true, command: planned.command, message: msg)
+            return Outcome(status: .cancelled, command: planned.command, message: msg)
         }
 
         if result.timedOut {
-            let msg = zh ? "终端命令执行超过 15 秒已自动中止。" : "Shell command timed out after 15s."
+            let msg = zh ? "终端命令执行超过 15 秒已中止（可能已有部分结果，未自动重试）。" : "Shell command timed out after 15s and was not retried."
             await overlay.showAnswer(msg, isComplete: true)
-            return Outcome(succeeded: false, blocked: false, command: planned.command, message: msg)
+            return Outcome(status: .timedOut, command: planned.command, message: msg)
         }
 
         if result.exitCode != 0 {
             let errDetail = result.stderr.isEmpty ? "exit \(result.exitCode)" : String(result.stderr.prefix(180))
-            let msg = zh ? "终端命令执行失败：\(errDetail)" : "Shell command failed: \(errDetail)"
+            let msg = zh ? "终端命令执行失败（\(errDetail)），未自动重试。" : "Shell command failed (\(errDetail)) and was not retried."
             await overlay.showAnswer(msg, isComplete: true)
-            return Outcome(succeeded: false, blocked: false, command: planned.command, message: msg)
+            return Outcome(status: .failed, command: planned.command, message: msg)
         }
 
         // 4. 整理清晰直观的中文结果反馈给用户。
@@ -347,7 +372,7 @@ public enum ShellTaskPipeline: Sendable {
                 ?? (zh ? "已完成（\(planned.summary)）：\n\(String(outputPreview.prefix(420)))…" : String(outputPreview.prefix(420)))
         }
         await overlay.showAnswer(finalMessage, isComplete: true)
-        return Outcome(succeeded: true, blocked: false, command: planned.command, message: finalMessage)
+        return Outcome(status: .succeeded, command: planned.command, message: finalMessage)
     }
 
     private static func generateShellCommand(

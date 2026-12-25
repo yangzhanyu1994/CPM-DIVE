@@ -61,8 +61,8 @@ final class AppComposition {
     private var minicpmReconnectTask: Task<Void, Never>?
     private var minicpmPipelineTask: Task<WebResearchToNotesPipeline.Outcome, Never>?
     private var minicpmShellTask: Task<ShellTaskPipeline.Outcome, Never>?
-    /// 记录因实时保活让出而尚未结束的桌面任务进度（按规范化指令复用同一任务 ID，避免续跑时重复新建/写入）。
-    private var minicpmInFlightTask: (id: String, normalizedRequest: String, completedSteps: [String])?
+    /// 仅按显式 `task_id` 索引尚未结束的桌面任务进度（绝不靠相似请求文本模糊继承旧进度）。
+    private var minicpmInFlightTasks: [String: [String]] = [:]
     private var minicpmLive = false
     private var minicpmWakeClaimed = false
     private var minicpmUserStopped = false
@@ -1630,7 +1630,7 @@ final class AppComposition {
                 let tools = MiniCPMDesktopToolExecutor(
                     log: { ShortcutTrace.log($0) },
                     atomic: atomicHandlers,
-                    runRequest: { [assembly, weak self] request in
+                    runRequestWithTaskID: { [assembly, weak self] request, resumeTaskID in
                     // 优先识别「网页/官网产品列表调研整理 → 写入备忘录」类跨应用闭环任务，直接用强模型端到端完成，
                     // 放入独立非托管 Task 避免面壁服务端瞬时重连误杀正在整理的笔记，且不再回退触发双重执行与 12 秒截断。
                     if WebResearchToNotesPipeline.matches(request), let generator = researchGenerator {
@@ -1675,7 +1675,7 @@ final class AppComposition {
                             "message": outcome.message + " Do NOT retry automatically; tell the user directly.",
                         ])
                     }
-                    // 分级受控终端执行器：文件/表格生成、本机目录查询、系统状态与显式终端任务 100ms 精准执行。
+                    // 分级受控终端执行器：单入口负责执行，只要命中即原地返回明确状态，绝不穿透到 runTurn 导致重复执行。
                     if ShellTaskPipeline.matches(request), let generator = researchGenerator {
                         let shellTask = Task {
                             await ShellTaskPipeline.run(
@@ -1688,32 +1688,47 @@ final class AppComposition {
                         await MainActor.run { self?.minicpmShellTask = shellTask }
                         let outcome = await shellTask.value
                         await MainActor.run { self?.minicpmShellTask = nil }
-                        if outcome.succeeded {
+                        switch outcome.status {
+                        case .succeeded:
                             await MainActor.run { self?.requestMade = true }
                             return Self.miniCPMToolJSON([
                                 "status": "done",
                                 "result": outcome.message,
                             ])
-                        }
-                        if outcome.blocked {
+                        case .blocked:
                             return Self.miniCPMToolJSON([
                                 "status": "blocked",
                                 "message": outcome.message + " Do NOT retry automatically.",
                             ])
+                        case .cancelled:
+                            return Self.miniCPMToolJSON([
+                                "status": "cancelled",
+                                "message": outcome.message + " Do NOT retry automatically.",
+                            ])
+                        case .timedOut:
+                            return Self.miniCPMToolJSON([
+                                "status": "failed",
+                                "timed_out": "true",
+                                "message": outcome.message + " Do NOT retry automatically because partial side effects may exist.",
+                            ])
+                        case .failed, .planFailed:
+                            return Self.miniCPMToolJSON([
+                                "status": "failed",
+                                "message": outcome.message + " Do NOT retry automatically.",
+                            ])
+                        case .unmatched:
+                            break
                         }
                     }
-                    let normalizedReq = request.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    let priorTask = await MainActor.run { () -> (id: String, completedSteps: [String])? in
-                        guard let existing = self?.minicpmInFlightTask,
-                              existing.normalizedRequest == normalizedReq || normalizedReq.contains(existing.normalizedRequest) || existing.normalizedRequest.contains(normalizedReq) else {
-                            return nil
-                        }
-                        return (existing.id, existing.completedSteps)
+                    // 仅当显式传入已存在的 task_id 时才恢复该任务进度；相似的新指令一律开启新 task_id，绝不串任务。
+                    let priorSteps: [String]? = await MainActor.run { () -> [String]? in
+                        guard let resumeTaskID, !resumeTaskID.isEmpty else { return nil }
+                        return self?.minicpmInFlightTasks[resumeTaskID]
                     }
-                    let taskID = priorTask?.id ?? String(UUID().uuidString.prefix(8))
+                    let taskID = (priorSteps != nil ? resumeTaskID : nil) ?? String(UUID().uuidString.prefix(8))
                     let effectiveRequest: String
-                    if let prior = priorTask, !prior.completedSteps.isEmpty {
-                        let doneText = prior.completedSteps.suffix(8).joined(separator: "、")
+                    if let priorSteps, !priorSteps.isEmpty {
+                        let doneText = priorSteps.suffix(8).joined(separator: "、")
                         effectiveRequest = "\(request)（续跑任务 \(taskID)，已完成：\(doneText)。请直接检查当前界面并仅继续未完成步骤，严禁重复新建或重复写入）"
                     } else {
                         effectiveRequest = request
@@ -1745,6 +1760,7 @@ final class AppComposition {
                     await turnTask.value
                     watchdog.cancel()
                     let finalState = await current.state
+                    let turnOutcome = await current.lastTurnOutcome
                     let added = await assembly.journal.entries().filter { !before.contains($0.id) }
                     let succeeded = added.filter { $0.outcome == .success }
                     let blockReason = await current.lastTurnVerificationBlockReason
@@ -1752,12 +1768,13 @@ final class AppComposition {
                     let screenChanged = await current.lastObservedScreenChanged
                     let answerAfter = await MainActor.run { self?.overlay.currentAnswerText }
                     let answerShown = (answerAfter != nil && !(answerAfter?.isEmpty ?? true) && answerAfter != answerBefore)
-                    ShortcutTrace.log("minicpm tool task=\(taskID) journal=\(added.count) succeeded=\(succeeded.count) yielded=\(watchdogYielded.value) state=\(finalState.rawValue)")
+                    ShortcutTrace.log("minicpm tool task=\(taskID) journal=\(added.count) succeeded=\(succeeded.count) yielded=\(watchdogYielded.value) state=\(finalState.rawValue) outcome=\(turnOutcome)")
 
                     let evaluation = MiniCPMToolOutcomeEvaluator.evaluate(
                         taskID: taskID,
                         added: added,
                         finalState: finalState,
+                        turnOutcome: turnOutcome,
                         watchdogYielded: watchdogYielded.value,
                         verificationBlockReason: blockReason,
                         verificationUnverifiedReason: unverifiedReason,
@@ -1769,12 +1786,14 @@ final class AppComposition {
                         await MainActor.run { self?.requestMade = true }
                     }
                     if evaluation.status == "in_progress" {
-                        let mergedSteps = (priorTask?.completedSteps ?? []) + succeeded.map(\.redactedSummary)
+                        let mergedSteps = (priorSteps ?? []) + succeeded.map(\.redactedSummary)
                         await MainActor.run {
-                            self?.minicpmInFlightTask = (id: taskID, normalizedRequest: normalizedReq, completedSteps: Array(mergedSteps.suffix(12)))
+                            self?.minicpmInFlightTasks[taskID] = Array(mergedSteps.suffix(12))
                         }
                     } else {
-                        await MainActor.run { self?.minicpmInFlightTask = nil }
+                        await MainActor.run {
+                            _ = self?.minicpmInFlightTasks.removeValue(forKey: taskID)
+                        }
                     }
                     var payload = evaluation.payload
                     if evaluation.status == "done",
@@ -1808,8 +1827,22 @@ final class AppComposition {
                         overlay: realtimeOverlay,
                         frontAppID: {
                             await MainActor.run {
-                                let front = NSWorkspace.shared.frontmostApplication
-                                return front?.bundleIdentifier ?? front?.localizedName
+                                guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+                                let appKey = front.bundleIdentifier ?? front.localizedName ?? "pid:\(front.processIdentifier)"
+                                // 连同前台聚焦窗口标题一起作为上下文标识，同一应用内切窗时也能立即令旧缓存截屏失效。
+                                let axApp = AXUIElementCreateApplication(front.processIdentifier)
+                                AXUIElementSetMessagingTimeout(axApp, 0.08)
+                                var winRef: CFTypeRef?
+                                var winTitle = ""
+                                if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+                                   let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() {
+                                    var titleRef: CFTypeRef?
+                                    if AXUIElementCopyAttributeValue(unsafeDowncast(winRef, to: AXUIElement.self), kAXTitleAttribute as CFString, &titleRef) == .success,
+                                       let title = titleRef as? String {
+                                        winTitle = title
+                                    }
+                                }
+                                return "\(appKey)#\(winTitle)"
                             }
                         }
                     ),
@@ -1950,7 +1983,7 @@ final class AppComposition {
             minicpmPipelineTask = nil
             minicpmShellTask?.cancel()
             minicpmShellTask = nil
-            minicpmInFlightTask = nil
+            minicpmInFlightTasks.removeAll()
         }
         minicpmMonitorTask?.cancel()
         minicpmMonitorTask = nil

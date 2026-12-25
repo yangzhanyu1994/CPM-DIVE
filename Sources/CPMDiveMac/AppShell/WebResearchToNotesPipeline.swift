@@ -289,15 +289,47 @@ public enum WebResearchToNotesPipeline: Sendable {
             )
         }
         await onStatus?(zh ? "正在写入备忘录…" : "Writing organized note to Apple Notes…")
-        let wrote = await writeToAppleNotes(organizedNote)
-        ShortcutTrace.log("web-pipeline write-notes ok=\(wrote) writtenChars=\(organizedNote.count)")
-        guard wrote else {
-            // 绝不丢弃已经整理好的内容：保留在剪贴板方便用户直接 ⌘V 粘贴，并记录短期防重入。
-            await MainActor.run {
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(organizedNote, forType: .string)
+        let writeResult = await writeToAppleNotes(organizedNote)
+        switch writeResult {
+        case let .written(actualChars):
+            ShortcutTrace.log("web-pipeline write-notes status=written actualChars=\(actualChars) targetChars=\(organizedNote.count)")
+            guardState.withLock {
+                $0.lastFailedRequest = nil
+                $0.lastFailedAt = nil
             }
+            return Outcome(
+                succeeded: true,
+                pageTitle: fullSnapshot.title,
+                pageURL: fullSnapshot.url,
+                sourceChars: fullSnapshot.text.count,
+                writtenChars: actualChars,
+                message: zh
+                    ? "已完整整理网页内容并写入备忘录（采集 \(fullSnapshot.text.count) 字，实写 \(actualChars) 字）。"
+                    : "Organized webpage content and verified \(actualChars) written chars in Apple Notes."
+            )
+        case .cancelled:
+            // 取消时立刻返回，绝不触碰或覆盖系统剪贴板（保留用户中途新复制的内容）。
+            ShortcutTrace.log("web-pipeline write-notes status=cancelled")
+            return Outcome(
+                succeeded: false, pageTitle: fullSnapshot.title, pageURL: fullSnapshot.url,
+                sourceChars: fullSnapshot.text.count, writtenChars: 0,
+                message: zh ? "已取消写入备忘录，保留你当前的剪贴板内容。" : "Cancelled writing to Apple Notes without modifying your clipboard."
+            )
+        case let .unverified(actualChars):
+            ShortcutTrace.log("web-pipeline write-notes status=unverified actualChars=\(actualChars) targetChars=\(organizedNote.count)")
+            guardState.withLock {
+                $0.lastFailedRequest = normalizedReq
+                $0.lastFailedAt = ContinuousClock.now
+            }
+            return Outcome(
+                succeeded: false, pageTitle: fullSnapshot.title, pageURL: fullSnapshot.url,
+                sourceChars: fullSnapshot.text.count, writtenChars: actualChars,
+                message: zh
+                    ? "未核实备忘录是否完整写入（目标 \(organizedNote.count) 字，仅确认新增 \(actualChars) 字），已停止自动重贴，请检查当前笔记。"
+                    : "Unverified Apple Notes write (expected \(organizedNote.count) chars, observed +\(actualChars) chars); stopped without auto-retried paste."
+            )
+        case let .failed(reason):
+            ShortcutTrace.log("web-pipeline write-notes status=failed reason=\(reason)")
             guardState.withLock {
                 $0.lastFailedRequest = normalizedReq
                 $0.lastFailedAt = ContinuousClock.now
@@ -306,24 +338,10 @@ public enum WebResearchToNotesPipeline: Sendable {
                 succeeded: false, pageTitle: fullSnapshot.title, pageURL: fullSnapshot.url,
                 sourceChars: fullSnapshot.text.count, writtenChars: 0,
                 message: zh
-                    ? "已整理完成（\(organizedNote.count) 字）并已复制到剪贴板，但备忘录当前无法自动新建写入，请打开备忘录直接按 ⌘V 粘贴。"
-                    : "Organized (\(organizedNote.count) chars) and copied to clipboard, but could not auto-write into Apple Notes."
+                    ? "未能自动写入备忘录（\(reason)），未覆盖你当前剪贴板，请切回备忘录后重试。"
+                    : "Could not write to Apple Notes (\(reason)); your clipboard was left untouched."
             )
         }
-        guardState.withLock {
-            $0.lastFailedRequest = nil
-            $0.lastFailedAt = nil
-        }
-        return Outcome(
-            succeeded: true,
-            pageTitle: fullSnapshot.title,
-            pageURL: fullSnapshot.url,
-            sourceChars: fullSnapshot.text.count,
-            writtenChars: organizedNote.count,
-            message: zh
-                ? "已完整整理网页内容并写入备忘录（采集 \(fullSnapshot.text.count) 字，写入 \(organizedNote.count) 字）。"
-                : "Organized webpage content and wrote \(organizedNote.count) chars to Apple Notes."
-        )
     }
 
     /// 使用已配置的强文本模型对完整网页正文进行结构化整理。
@@ -378,10 +396,36 @@ public enum WebResearchToNotesPipeline: Sendable {
         return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// 备忘录写入阶段的结构化结果：明确区分实测写满、取消、部分写入未核实与失败，防止误报或乱改剪贴板。
+    public enum WriteResult: Equatable, Sendable {
+        case written(actualChars: Int)
+        case cancelled
+        case unverified(actualChars: Int)
+        case failed(reason: String)
+    }
+
+    /// 备忘录正文输入区的目标身份指纹：绑定进程、窗口标题、编辑框哈希与初始正文特征，防止同一应用内切到另一笔记后误粘贴。
+    public struct NotesBodyIdentity: Equatable, Sendable {
+        public var pid: pid_t
+        public var windowTitle: String
+        public var elementHash: UInt
+        public var textLength: Int
+        public var prefixSnippet: String
+
+        public init(pid: pid_t, windowTitle: String, elementHash: UInt, textLength: Int, prefixSnippet: String) {
+            self.pid = pid
+            self.windowTitle = windowTitle
+            self.elementHash = elementHash
+            self.textLength = textLength
+            self.prefixSnippet = prefixSnippet
+        }
+    }
+
     /// 激活 Apple 备忘录（若主窗口已关闭则通过 openApplication + ⌘0 重建主窗口），新建一条笔记、
-    /// 显式聚焦正文编辑区、粘贴完整长文，并回读确认正文确实写入成功。
-    public static func writeToAppleNotes(_ text: String) async -> Bool {
-        guard !text.isEmpty, !Task.isCancelled, AXIsProcessTrusted() else { return false }
+    /// 绑定目标窗口与编辑框身份、校验剪贴板版本后单次粘贴，并按真实净增量回读验收。
+    public static func writeToAppleNotes(_ text: String) async -> WriteResult {
+        guard !text.isEmpty, AXIsProcessTrusted() else { return .failed(reason: "无辅助功能权限或内容为空") }
+        if Task.isCancelled { return .cancelled }
         let notesBundleID = "com.apple.Notes"
 
         // 始终通过 NSWorkspace.openApplication 触发 macOS reopen 语义，确保即使 Notes 进程在跑但主窗口已关（windows=0）也能重建主窗口。
@@ -398,13 +442,13 @@ public enum WebResearchToNotesPipeline: Sendable {
             }
             return false
         }
-        guard launched else { return false }
+        guard launched else { return .failed(reason: "无法启动备忘录") }
 
         // 等待备忘录切到最前台（最多 2.5 秒）。
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(2_500))
         var notesPID: pid_t?
         while ContinuousClock.now < deadline {
-            if Task.isCancelled { return false }
+            if Task.isCancelled { return .cancelled }
             let front = await MainActor.run { NSWorkspace.shared.frontmostApplication }
             if front?.bundleIdentifier == notesBundleID {
                 notesPID = front?.processIdentifier
@@ -412,8 +456,9 @@ public enum WebResearchToNotesPipeline: Sendable {
             }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        guard let pid = notesPID else { return false }
+        guard let pid = notesPID else { return .failed(reason: "备忘录未能切至前台") }
         try? await Task.sleep(for: .milliseconds(300))
+        if Task.isCancelled { return .cancelled }
 
         // 若主窗口依然为 0 个（例如系统未响应 reopen），显式通过菜单栏「主窗口」或 ⌘0 唤出主窗口。
         let menuCommand = AXMenuCommand()
@@ -428,6 +473,7 @@ public enum WebResearchToNotesPipeline: Sendable {
                 _ = await MainActor.run { postCommandKey(virtualKey: 0x1D) } // ⌘0
             }
             try? await Task.sleep(for: .milliseconds(600))
+            if Task.isCancelled { return .cancelled }
         }
 
         // 优先通过菜单栏直接触发「新建备忘录」；若菜单为 disabled（例如停在「最近删除」文件夹），先点侧边栏正常文件夹再新建。
@@ -440,6 +486,7 @@ public enum WebResearchToNotesPipeline: Sendable {
             let switchedFolder = await MainActor.run { selectWritableNotesFolder(pid: pid) }
             if switchedFolder {
                 try? await Task.sleep(for: .milliseconds(350))
+                if Task.isCancelled { return .cancelled }
                 menuOutcome = await menuCommand.pressMenuItem(
                     titledAnyOf: ["新建备忘录", "New Note"],
                     in: notesAppRef,
@@ -451,26 +498,25 @@ public enum WebResearchToNotesPipeline: Sendable {
             }
         }
         try? await Task.sleep(for: .milliseconds(600))
+        if Task.isCancelled { return .cancelled }
 
-        // 严格净增量验收：单次受控粘贴，绑定前台 Notes 进程与正文编辑区，不盲目重贴、不误覆用户新复制的剪贴板。
-        if Task.isCancelled { return false }
-        let focusCheck = await MainActor.run { () -> (isFront: Bool, beforeLength: Int?) in
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
-                return (false, nil)
-            }
-            let len = focusNotesBodyAndMeasureLength(pid: pid, clickIfNeeded: true)
-            return (true, len)
+        // 1. 显式聚焦正文编辑区并记录目标笔记身份（PID + 窗口标题 + AXTextArea + 初始字数/首段）。
+        let initialTarget: NotesBodyIdentity? = await MainActor.run {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+            return captureAndFocusNotesBodyIdentity(pid: pid, clickIfNeeded: true)
         }
-        guard focusCheck.isFront, let beforeLen = focusCheck.beforeLength else {
+        guard let target = initialTarget else {
             ShortcutTrace.log("web-pipeline notes abort: frontmost changed or body focus missing")
-            return false
+            return .failed(reason: "未定位到备忘录正文编辑区")
         }
         try? await Task.sleep(for: .milliseconds(120))
-        if Task.isCancelled { return false }
+        if Task.isCancelled { return .cancelled }
 
-        // 粘贴前备份用户原剪贴板纯文本并记录 changeCount；同时二次确认前台进程仍是 Notes 防止切窗误粘贴。
+        // 2. 写剪贴板前先备份用户原剪贴板内容，并确认窗口/笔记身份未切换。
         let pastePrep = await MainActor.run { () -> (ok: Bool, priorText: String?, ourChangeCount: Int) in
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  let currentIdentity = readNotesBodyIdentity(pid: pid),
+                  matchesSameNotesTarget(expected: target, current: currentIdentity) else {
                 return (false, nil, 0)
             }
             let pb = NSPasteboard.general
@@ -480,24 +526,61 @@ public enum WebResearchToNotesPipeline: Sendable {
             return (true, priorText, pb.changeCount)
         }
         guard pastePrep.ok else {
-            ShortcutTrace.log("web-pipeline notes abort before paste: frontmost changed")
-            return false
+            ShortcutTrace.log("web-pipeline notes abort before clipboard: target note changed")
+            return .failed(reason: "粘贴前备忘录窗口或当前笔记已切换")
         }
         try? await Task.sleep(for: .milliseconds(80))
-        if Task.isCancelled { return false }
+        if Task.isCancelled {
+            // 等待期间若被取消，仅在用户尚未复制新内容时恢复原剪贴板，绝不覆盖用户新复制文本。
+            if let prior = pastePrep.priorText {
+                await MainActor.run {
+                    let pb = NSPasteboard.general
+                    if shouldRestoreClipboard(currentChangeCount: pb.changeCount, expectedPasteChangeCount: pastePrep.ourChangeCount) {
+                        pb.clearContents()
+                        pb.setString(prior, forType: .string)
+                    }
+                }
+            }
+            return .cancelled
+        }
 
+        // 3. 发送 ⌘V 前最后一次三重核验：前台 PID + 同一笔记目标身份 + 剪贴板 changeCount 未被用户改写。
         let pasted = await MainActor.run { () -> Bool in
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+            let pb = NSPasteboard.general
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+                  pb.changeCount == pastePrep.ourChangeCount,
+                  let currentIdentity = readNotesBodyIdentity(pid: pid),
+                  matchesSameNotesTarget(expected: target, current: currentIdentity) else {
+                return false
+            }
             return postCommandKey(virtualKey: 0x09) // ⌘V
         }
-        guard pasted else { return false }
-        try? await Task.sleep(for: .milliseconds(420))
-        let afterLen = await MainActor.run { measureNotesBodyLength(pid: pid) } ?? beforeLen
-        let verified = verifyNotesWriteDelta(beforeLength: beforeLen, afterLength: afterLen, expectedTextLength: text.count)
-        ShortcutTrace.log("web-pipeline notes verify before=\(beforeLen) after=\(afterLen) target=\(text.count) verified=\(verified)")
+        guard pasted else {
+            if let prior = pastePrep.priorText {
+                await MainActor.run {
+                    let pb = NSPasteboard.general
+                    if shouldRestoreClipboard(currentChangeCount: pb.changeCount, expectedPasteChangeCount: pastePrep.ourChangeCount) {
+                        pb.clearContents()
+                        pb.setString(prior, forType: .string)
+                    }
+                }
+            }
+            return .failed(reason: "粘贴前检测到切窗、切换笔记或剪贴板已变更")
+        }
 
-        // 写入确认成功且用户期间没有新复制内容时，还原用户原本剪贴板；若写入未核实，保留内容供手动粘贴（前提仍是用户未新复制）。
-        if verified, let prior = pastePrep.priorText {
+        try? await Task.sleep(for: .milliseconds(450))
+        let afterIdentity = await MainActor.run { readNotesBodyIdentity(pid: pid) }
+        let afterLen = afterIdentity?.textLength ?? target.textLength
+        let actualDelta = max(0, afterLen - target.textLength)
+        let verified = verifyNotesWriteDelta(
+            beforeLength: target.textLength,
+            afterLength: afterLen,
+            expectedTextLength: text.count
+        )
+        ShortcutTrace.log("web-pipeline notes verify before=\(target.textLength) after=\(afterLen) delta=\(actualDelta) target=\(text.count) verified=\(verified)")
+
+        // 仅当用户期间没有新复制内容（changeCount 未变）时才恢复原剪贴板，绝不覆盖用户新剪贴板。
+        if let prior = pastePrep.priorText {
             await MainActor.run {
                 let pb = NSPasteboard.general
                 if shouldRestoreClipboard(currentChangeCount: pb.changeCount, expectedPasteChangeCount: pastePrep.ourChangeCount) {
@@ -506,23 +589,40 @@ public enum WebResearchToNotesPipeline: Sendable {
                 }
             }
         }
-        return verified
+        if verified {
+            return .written(actualChars: actualDelta)
+        }
+        return .unverified(actualChars: actualDelta)
     }
 
-    /// 严格校验备忘录正文长度净增量：彻底杜绝“原笔记已有 100 字、粘贴失败却按旧长度误判成功”。
+    /// 严格校验备忘录正文长度净增量：
+    /// 短文本要求全额增长，长文本要求净增量达到目标字数的 75% 以上（彻底移除 200 字低上限，防止 3,000 字截断只写 200 字却误报成功）。
     public static func verifyNotesWriteDelta(
         beforeLength: Int,
         afterLength: Int,
         expectedTextLength: Int
     ) -> Bool {
         guard expectedTextLength > 0, afterLength > beforeLength else { return false }
-        let expectedMinDelta: Int
+        let delta = afterLength - beforeLength
         if expectedTextLength < 20 {
-            expectedMinDelta = expectedTextLength
-        } else {
-            expectedMinDelta = min(max(20, expectedTextLength / 3), 200)
+            return delta >= expectedTextLength
         }
-        return (afterLength - beforeLength) >= expectedMinDelta
+        let requiredDelta = Int((Double(expectedTextLength) * 0.75).rounded(.up))
+        return delta >= requiredDelta
+    }
+
+    /// 核对当前是否仍停留在同一应用、同一窗口与同一条备忘录编辑框（防止同一应用内切换到另一笔记误粘贴）。
+    public static func matchesSameNotesTarget(
+        expected: NotesBodyIdentity,
+        current: NotesBodyIdentity
+    ) -> Bool {
+        guard expected.pid == current.pid,
+              expected.windowTitle == current.windowTitle,
+              expected.textLength == current.textLength,
+              expected.prefixSnippet == current.prefixSnippet else {
+            return false
+        }
+        return expected.elementHash == 0 || current.elementHash == 0 || expected.elementHash == current.elementHash
     }
 
     /// 仅当剪贴板自本应用写入后未被用户修改过时，才允许还原原剪贴板内容，绝不覆盖用户新复制的文本。
@@ -641,8 +741,8 @@ public enum WebResearchToNotesPipeline: Sendable {
     }
 
     @MainActor
-    private static func focusNotesBodyAndMeasureLength(pid: pid_t, clickIfNeeded: Bool) -> Int? {
-        guard let textArea = findNotesBodyTextArea(pid: pid) else { return nil }
+    private static func captureAndFocusNotesBodyIdentity(pid: pid_t, clickIfNeeded: Bool) -> NotesBodyIdentity? {
+        guard let (windowTitle, textArea) = findNotesBodyTextAreaAndWindow(pid: pid) else { return nil }
         AXUIElementSetAttributeValue(textArea, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         if clickIfNeeded, let center = elementCenter(textArea),
            let source = CGEventSource(stateID: .combinedSessionState),
@@ -654,28 +754,40 @@ public enum WebResearchToNotesPipeline: Sendable {
             up.post(tap: .cghidEventTap)
         }
         var valueRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef) == .success,
-              let value = valueRef as? String else { return 0 }
-        return value.count
+        let value = (AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef) == .success ? valueRef as? String : nil) ?? ""
+        return NotesBodyIdentity(
+            pid: pid,
+            windowTitle: windowTitle,
+            elementHash: CFHash(textArea),
+            textLength: value.count,
+            prefixSnippet: String(value.prefix(48))
+        )
     }
 
     @MainActor
-    private static func measureNotesBodyLength(pid: pid_t) -> Int? {
-        guard let textArea = findNotesBodyTextArea(pid: pid) else { return nil }
+    private static func readNotesBodyIdentity(pid: pid_t) -> NotesBodyIdentity? {
+        guard let (windowTitle, textArea) = findNotesBodyTextAreaAndWindow(pid: pid) else { return nil }
         var valueRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef) == .success,
-              let value = valueRef as? String else { return 0 }
-        return value.count
+        let value = (AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef) == .success ? valueRef as? String : nil) ?? ""
+        return NotesBodyIdentity(
+            pid: pid,
+            windowTitle: windowTitle,
+            elementHash: CFHash(textArea),
+            textLength: value.count,
+            prefixSnippet: String(value.prefix(48))
+        )
     }
 
     @MainActor
-    private static func findNotesBodyTextArea(pid: pid_t) -> AXUIElement? {
+    private static func findNotesBodyTextAreaAndWindow(pid: pid_t) -> (String, AXUIElement)? {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.12)
         var winRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
               let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else { return nil }
         let window = unsafeDowncast(winRef, to: AXUIElement.self)
+        var titleRef: CFTypeRef?
+        let windowTitle = (AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRef) == .success ? titleRef as? String : nil) ?? ""
         var queue: [(AXUIElement, Int)] = [(window, 0)]
         var visited = 0
         while !queue.isEmpty, visited < 240 {
@@ -684,7 +796,7 @@ public enum WebResearchToNotesPipeline: Sendable {
             var roleRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleRef) == .success,
                (roleRef as? String) == "AXTextArea" {
-                return node
+                return (windowTitle, node)
             }
             guard depth < 12 else { continue }
             var childrenRef: CFTypeRef?

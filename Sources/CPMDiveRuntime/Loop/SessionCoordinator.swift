@@ -308,6 +308,8 @@ public actor SessionCoordinator {
     public private(set) var lastTurnVerificationBlockReason: String?
     /// 本轮若因验收请求异常/空白/未知格式而无法核实，记录未核实说明（避免误报完成或自动重复写入）。
     public private(set) var lastTurnVerificationUnverifiedReason: String?
+    /// 最近一轮 `runTurn` 的唯一权威终态，防止出现“成功一步后达上限/失败却被外部评估器报 done”。
+    public private(set) var lastTurnOutcome: SessionTurnOutcome = .noAction
     /// 当前多步任务的可视化子目标状态机（单步普通任务为 nil，零额外开销）。
     private var turnChecklist: GoalChecklist?
     /// 防止端到端网页调研管道在触发导航子目标时递归重入。
@@ -2376,6 +2378,7 @@ public actor SessionCoordinator {
         lastObservedScreenChanged = nil
         lastTurnVerificationBlockReason = nil
         lastTurnVerificationUnverifiedReason = nil
+        lastTurnOutcome = .noAction
         turnChecklist = (continuedQuestion == nil && !pausesPlayer && !inWebResearchNavigation)
             ? GoalChecklist.build(for: transcript.text) : nil
         if let checklist = turnChecklist {
@@ -7262,9 +7265,45 @@ public actor SessionCoordinator {
         if stage == .turnFinished {
             guard !finishedTurnIDs.contains(clock.turnID) else { return }
             finishedTurnIDs.insert(clock.turnID)
+            lastTurnOutcome = Self.classifyTurnOutcome(
+                detail: detail,
+                blockReason: lastTurnVerificationBlockReason,
+                unverifiedReason: lastTurnVerificationUnverifiedReason
+            )
             await rememberTurn(ending: detail)
         }
         await timingBus.publish(clock.makeEvent(stage: stage, detail: detail))
+    }
+
+    /// 将每条 `runTurn` 退出分支的结束标记统一映射为权威 `SessionTurnOutcome`。
+    static func classifyTurnOutcome(
+        detail: String?,
+        blockReason: String?,
+        unverifiedReason: String?
+    ) -> SessionTurnOutcome {
+        let token = (detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if token == "done" || token == "web-research-done" {
+            return .completed
+        }
+        if token == "answered" || token == "replied" {
+            return .answered
+        }
+        if token == "limit" {
+            return .stepLimitReached
+        }
+        if token == "unverified" {
+            return .unverified(unverifiedReason)
+        }
+        if token == "blocked" || token == "declined" {
+            return .blocked(blockReason)
+        }
+        if token.hasPrefix("interrupted") || token == "cancelled" || token == "stopped" {
+            return .cancelled
+        }
+        if token == "failed" || token == "error" || token == "incomplete" {
+            return .failed(blockReason)
+        }
+        return .noAction
     }
 
     private func validateElementReferenceGeneration(

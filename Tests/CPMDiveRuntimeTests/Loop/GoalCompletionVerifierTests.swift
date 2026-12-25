@@ -187,6 +187,7 @@ struct GoalCompletionVerifierTests {
             taskID: "t01a",
             added: mixedHistory,
             finalState: .idle,
+            turnOutcome: .failed("write failed"),
             watchdogYielded: false,
             verificationBlockReason: nil,
             verificationUnverifiedReason: nil,
@@ -198,11 +199,31 @@ struct GoalCompletionVerifierTests {
         #expect(eval.payload["task_id"] == "t01a")
         #expect(eval.payload["completed_steps"]?.isEmpty == false)
 
-        // 回归 05：12s/35s 保活让出时携带 task_id、已完成步骤和防重做提示。
+        // 第二轮回归 01：成功 1 步后达到步数上限，无额外失败日志也绝不能报 done。
+        let limitEval = MiniCPMToolOutcomeEvaluator.evaluate(
+            taskID: "t01-limit",
+            added: [entry("open \"Notes\"", outcome: .success)],
+            finalState: .idle,
+            turnOutcome: .stepLimitReached,
+            watchdogYielded: false,
+            verificationBlockReason: nil,
+            verificationUnverifiedReason: nil,
+            screenChanged: true,
+            answerShown: false,
+            isContinuousTask: false
+        )
+        #expect(limitEval.status == "limit_reached")
+        #expect(limitEval.payload["completed_steps"]?.isEmpty == false)
+        #expect(SessionCoordinator.classifyTurnOutcome(detail: "limit", blockReason: nil, unverifiedReason: nil) == .stepLimitReached)
+        #expect(SessionCoordinator.classifyTurnOutcome(detail: "done", blockReason: nil, unverifiedReason: nil) == .completed)
+        #expect(SessionCoordinator.classifyTurnOutcome(detail: "unverified", blockReason: nil, unverifiedReason: "timeout") == .unverified("timeout"))
+
+        // 回归 05：让出保活携带 task_id 与防重做指引，且仅显式传 task_id 才解析出续跑 ID。
         let progress = MiniCPMToolOutcomeEvaluator.evaluate(
             taskID: "t05",
             added: [entry("open \"Notes\"", outcome: .success), entry("press cmd+n", outcome: .success)],
             finalState: .interrupted,
+            turnOutcome: .cancelled,
             watchdogYielded: true,
             verificationBlockReason: nil,
             verificationUnverifiedReason: nil,
@@ -212,6 +233,8 @@ struct GoalCompletionVerifierTests {
         )
         #expect(progress.status == "in_progress")
         #expect(progress.payload["task_id"] == "t05")
-        #expect(progress.payload["message"]?.contains("Do NOT recreate") == true)
+        #expect(progress.payload["message"]?.contains("task_id=\"t05\"") == true)
+        #expect(MiniCPMDesktopTools.taskID(from: #"{"request":"继续写入","task_id":"t05"}"#) == "t05")
+        #expect(MiniCPMDesktopTools.taskID(from: #"{"request":"打开备忘录写另一条"}"#) == nil)
     }
 }

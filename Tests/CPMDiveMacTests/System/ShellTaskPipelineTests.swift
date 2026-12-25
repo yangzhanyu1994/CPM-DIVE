@@ -1,5 +1,9 @@
 import Foundation
+import os
 import Testing
+import CPMDiveCore
+import CPMDivePlatform
+import CPMDiveProviders
 @testable import CPMDiveMac
 
 struct ShellTaskPipelineTests {
@@ -66,5 +70,70 @@ struct ShellTaskPipelineTests {
         #expect(result.cancelled)
         #expect(!result.timedOut)
         #expect(elapsed < .seconds(4))
+    }
+
+    @Test func timedOutShellCommandRunsOnceAndShowsFullConfirmationWithoutTruncation() async {
+        // 第二轮回归 04：模拟首次执行产生部分结果后超时，底层执行器仅被调用 1 次且返回 .timedOut（不穿透重跑）；
+        // 且超过 1,200 字的确认命令完整呈现尾部内容。
+        struct StaticCommandGenerator: GeneratorProvider {
+            let id = ProviderID(rawValue: "test-shell-gen")
+            let kind = ProviderKind.generator
+            let displayName = "Static"
+            let capabilities: Set<Capability> = []
+            let jsonReply: String
+            func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                let reply = jsonReply
+                return AsyncThrowingStream { continuation in
+                    continuation.yield(.textDelta(reply))
+                    continuation.finish()
+                }
+            }
+        }
+        actor CapturingOverlay: Overlay {
+            private(set) var lastConfirmationSummary: String?
+            var approveConfirmation = true
+            func show(state: AgentState, detail: String?) async {}
+            func highlight(_ rect: Rect, style: HighlightStyle) async {}
+            func showPointerIntent(at point: Point) async {}
+            func requestConfirmation(_ request: ConfirmationRequest) async -> Bool {
+                lastConfirmationSummary = request.summary
+                return approveConfirmation
+            }
+            func hide() async {}
+        }
+
+        let execCount = OSAllocatedUnfairLock(initialState: 0)
+        let overlay = CapturingOverlay()
+        let timeoutGen = StaticCommandGenerator(jsonReply: #"{"summary":"查桌面","command":"ls -la ~/Desktop"}"#)
+        let timeoutOutcome = await ShellTaskPipeline.run(
+            request: "桌面上有什么文件",
+            generator: timeoutGen,
+            overlay: overlay,
+            locale: "zh-CN",
+            executeCommand: { _, _ in
+                execCount.withLock { $0 += 1 }
+                return ShellExecutionResult(exitCode: -1, stdout: "partial", stderr: "", timedOut: true, cancelled: false)
+            }
+        )
+        #expect(timeoutOutcome.status == .timedOut)
+        #expect(execCount.withLock { $0 } == 1)
+
+        // 超过 1,200 字的需确认命令必须完整展示尾部标记，绝不截断。
+        let tailMarker = "TAIL_VERIFICATION_MARKER_2026"
+        let longCmd = "echo '" + String(repeating: "a", count: 1_400) + "' > ~/Desktop/\(tailMarker).txt"
+        let longGen = StaticCommandGenerator(jsonReply: #"{"summary":"写入长命令","command":"\#(longCmd)"}"#)
+        let confirmOverlay = CapturingOverlay()
+        let confirmOutcome = await ShellTaskPipeline.run(
+            request: "用终端执行这条长命令",
+            generator: longGen,
+            overlay: confirmOverlay,
+            locale: "zh-CN",
+            executeCommand: { _, _ in
+                ShellExecutionResult(exitCode: 0, stdout: "ok", stderr: "", timedOut: false, cancelled: false)
+            }
+        )
+        #expect(confirmOutcome.status == .succeeded)
+        let shown = await confirmOverlay.lastConfirmationSummary
+        #expect(shown?.contains(tailMarker) == true)
     }
 }

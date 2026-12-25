@@ -181,11 +181,22 @@ public final class AXTextInserter: TextInserter, Sendable {
         if !allowTerminal, KnownApplications.isTerminal(bundleID) { return false }
         let appElement = AXUIElementCreateApplication(targetPID)
         AXUIElementSetMessagingTimeout(appElement, 0.15)
+        var focusedWindowRef: CFTypeRef?
+        let initialWindowTitle: String? = {
+            guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWindowRef) == .success,
+                  let focusedWindowRef, CFGetTypeID(focusedWindowRef) == AXUIElementGetTypeID() else { return nil }
+            let win = unsafeDowncast(focusedWindowRef as AnyObject, to: AXUIElement.self)
+            return string(win, kAXTitleAttribute)
+        }()
+        var focusedElement: AXUIElement?
+        var beforeValueLength: Int?
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
            let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
             let focused = unsafeDowncast(focusedRef as AnyObject, to: AXUIElement.self)
+            focusedElement = focused
             AXUIElementSetMessagingTimeout(focused, 0.15)
+            beforeValueLength = string(focused, kAXValueAttribute)?.count
             let refusal = AXTextInsertionPolicy.refusal(
                 bundleID: bundleID,
                 role: string(focused, kAXRoleAttribute),
@@ -199,13 +210,31 @@ public final class AXTextInserter: TextInserter, Sendable {
                 if AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute as CFString, &settable) == .success,
                    settable.boolValue,
                    AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success {
+                    // 回读焦点元素确认内容确实落盘（若控件可读 AXValue 且写入前长度可读）。
+                    if let beforeLen = beforeValueLength,
+                       let afterLen = string(focused, kAXValueAttribute)?.count,
+                       afterLen == beforeLen {
+                        return false
+                    }
                     return true
                 }
             }
         }
         // Fallback for web/Electron editors where AXSelectedText is not directly settable.
-        // 写入剪贴板与发送 ⌘V 前再次绑定前台进程，防止切窗瞬间把文本粘进错误应用；并在未被打断时保护原剪贴板。
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else {
+        // 写入剪贴板与发送 ⌘V 前再次绑定前台进程、窗口标题与剪贴板版本，防止切窗/切笔记瞬间把文本粘进错误目标。
+        func matchesFrontTarget() -> Bool {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else { return false }
+            if let initialWindowTitle {
+                var winRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+                   let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() {
+                    let currentTitle = string(unsafeDowncast(winRef as AnyObject, to: AXUIElement.self), kAXTitleAttribute)
+                    if currentTitle != initialWindowTitle { return false }
+                }
+            }
+            return true
+        }
+        guard matchesFrontTarget() else {
             return false
         }
         let pasteboard = NSPasteboard.general
@@ -213,7 +242,8 @@ public final class AXTextInserter: TextInserter, Sendable {
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         let ourChangeCount = pasteboard.changeCount
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
+        guard matchesFrontTarget(),
+              pasteboard.changeCount == ourChangeCount,
               let source = CGEventSource(stateID: .combinedSessionState),
               let vDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
               let vUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false) else {
@@ -229,6 +259,14 @@ public final class AXTextInserter: TextInserter, Sendable {
         vUp.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
         vDown.post(tap: .cghidEventTap)
         vUp.post(tap: .cghidEventTap)
+        // 若焦点控件可读 AXValue，短等 80ms 回读确认长度确实增长，避免静默空粘贴误报成功。
+        var verified = true
+        if let focusedElement, let beforeLen = beforeValueLength {
+            usleep(80_000)
+            if let afterLen = string(focusedElement, kAXValueAttribute)?.count, afterLen <= beforeLen {
+                verified = false
+            }
+        }
         // 延迟 250ms 后，仅当用户期间没有新复制内容（changeCount 未变）才恢复原剪贴板。
         if let previousText {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) {
@@ -239,6 +277,6 @@ public final class AXTextInserter: TextInserter, Sendable {
                 }
             }
         }
-        return true
+        return verified
     }
 }

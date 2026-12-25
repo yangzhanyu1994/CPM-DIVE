@@ -97,8 +97,8 @@ public enum MiniCPMDesktopTools: Sendable {
         [
             MiniCPMToolDeclaration(
                 name: performDesktopRequest,
-                description: "Carry out any desktop action on this Mac via CPM DIVE (open/switch apps, show desktop, web search, click, scroll, delete/payment with confirmation).",
-                parametersJSON: #"{"type":"object","properties":{"request":{"type":"string","description":"Concise desktop command in the person's language."}},"required":["request"]}"#
+                description: "Carry out any desktop action on this Mac via CPM DIVE (open/switch apps, show desktop, web search, click, scroll, delete/payment with confirmation). Pass task_id only when resuming a paused in_progress task.",
+                parametersJSON: #"{"type":"object","properties":{"request":{"type":"string","description":"Concise desktop command in the person's language."},"task_id":{"type":"string","description":"Optional task_id returned by a previous in_progress response when resuming that exact task."}},"required":["request"]}"#
             ),
             MiniCPMToolDeclaration(
                 name: readSelectedText,
@@ -128,6 +128,31 @@ public enum MiniCPMDesktopTools: Sendable {
             || name == runDesktopAction
             || name == insertTextAtCursor
             || name == pressFrontAppMenu
+    }
+
+    /// 按实际操作效果分类：判断本次调用是否会移动鼠标、滚动页面、点击菜单或写入文本。
+    /// 人工接管后允许纯只读查询（如读选中文本、读当前页、抓公开网页、列菜单），但严禁任何会触发滚动或修改界面的调用。
+    public static func isMutatingOrInputCall(_ call: MiniCPMToolCall) -> Bool {
+        if isActionTool(call.name) {
+            return true
+        }
+        if call.name == readSelectedText {
+            let scope = readScope(from: call.argumentsJSON).lowercased()
+            return scope == "scroll_read" || scope == "full_page" || scope.contains("scroll")
+        }
+        return false
+    }
+
+    /// 解析 `perform_desktop_request` 可选的续跑任务 ID（仅显式提供时才允许恢复该任务进度）。
+    public static func taskID(from argumentsJSON: String) -> String? {
+        guard let object = decodedArguments(from: argumentsJSON) else { return nil }
+        for key in ["task_id", "taskId", "id"] {
+            if let value = object[key] as? String {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return nil
     }
 
     public static func requestText(from argumentsJSON: String) -> String? {
@@ -328,7 +353,7 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
         }
     }
 
-    private let runRequest: @Sendable (String) async -> String
+    private let runRequestWithTaskID: @Sendable (String, String?) async -> String
     private let atomic: AtomicHandlers
     private let log: (@Sendable (String) -> Void)?
 
@@ -339,7 +364,17 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
     ) {
         self.log = log
         self.atomic = atomic
-        self.runRequest = runRequest
+        self.runRequestWithTaskID = { request, _ in await runRequest(request) }
+    }
+
+    public init(
+        log: (@Sendable (String) -> Void)? = nil,
+        atomic: AtomicHandlers = .init(),
+        runRequestWithTaskID: @escaping @Sendable (String, String?) async -> String
+    ) {
+        self.log = log
+        self.atomic = atomic
+        self.runRequestWithTaskID = runRequestWithTaskID
     }
 
     public func execute(_ call: MiniCPMToolCall) async -> String {
@@ -434,8 +469,9 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
                 log?("minicpm tool request missing chars=\(call.argumentsJSON.count)")
                 return #"{"status":"error","message":"missing request"}"#
             }
-            log?("minicpm tool request chars=\(request.count) nonempty=true")
-            let result = await runRequest(request)
+            let resumeTaskID = MiniCPMDesktopTools.taskID(from: call.argumentsJSON)
+            log?("minicpm tool request chars=\(request.count) nonempty=true resumeTaskID=\(resumeTaskID ?? "none")")
+            let result = await runRequestWithTaskID(request, resumeTaskID)
             let acted = result.contains("\"status\":\"done\"") || result.contains("\"status\":\"answered\"")
             log?("minicpm tool finished acted=\(acted)")
             return result

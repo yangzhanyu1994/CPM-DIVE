@@ -71,11 +71,9 @@ public actor MiniCPMRealtimeSession {
     private var activeToolRequest: String?
     /// 单调递增的桌面操作代次：每次用户接管即递增，令所有已排队或滞后到达的旧桌面动作立刻失效。
     private var actionGeneration: UInt64 = 0
-    /// 用户主动接管鼠标/键盘后保持暂停桌面动作，仅允许继续语音聊天，直到用户发出新的明确指令才恢复。
+    /// 用户主动接管鼠标/键盘后保持暂停一切会改变界面或滚动的动作，仅允许继续语音聊天或纯只读查询，
+    /// 绝不因环境声音自动解除，仅在明确调用 `resumeDesktopControl()` 后恢复。
     private var pausedByUserTakeover = false
-    /// 接管之后是否检测到用户重新说话（用于全双工语音场景下识别新的明确语音指令）。
-    private var userSpokeSinceTakeover = false
-    private var takeoverSpeechChunks = 0
     private var running = false
     private var playing = false
     private var muted: Bool
@@ -187,8 +185,6 @@ public actor MiniCPMRealtimeSession {
         activeToolRequest = nil
         actionGeneration &+= 1
         pausedByUserTakeover = false
-        userSpokeSinceTakeover = false
-        takeoverSpeechChunks = 0
         lastJPEG = nil
         visualStale = false
         await interruptPlayback()
@@ -219,12 +215,10 @@ public actor MiniCPMRealtimeSession {
     }
 
     /// 用户主动接管鼠标/键盘或点击停止时调用：立即递增任务代次、取消正在运行与排队的全部桌面操作，
-    /// 并保持暂停直到用户重新发出明确指令（不再 4 秒后自动恢复）。
+    /// 并保持暂停直到用户明确恢复控制（绝不按计时器或环境音量自动解除）。
     public func recordUserTakeover(exceptCallID: String? = nil) async {
         actionGeneration &+= 1
         pausedByUserTakeover = true
-        userSpokeSinceTakeover = false
-        takeoverSpeechChunks = 0
         let pending = toolTasks
         toolTasks.removeAll()
         activeToolTask = nil
@@ -238,12 +232,10 @@ public actor MiniCPMRealtimeSession {
         onLog?("minicpm user takeover gen=\(actionGeneration) cancelled=\(cancelledCount)")
     }
 
-    /// 用户发出新的明确指令后解除接管暂停，恢复桌面操作派发。
+    /// 用户发出新的明确控制指令后解除接管暂停，恢复桌面操作派发。
     public func resumeDesktopControl() {
         guard pausedByUserTakeover else { return }
         pausedByUserTakeover = false
-        userSpokeSinceTakeover = false
-        takeoverSpeechChunks = 0
         onLog?("minicpm desktop control resumed gen=\(actionGeneration)")
     }
 
@@ -279,17 +271,6 @@ public actor MiniCPMRealtimeSession {
                     if Task.isCancelled || !running { break }
                     let samples = MiniCPMPCM.samples16k(from: chunk)
                     let chunkRMS = MiniCPMPCM.rms(samples)
-                    // 处于人工接管暂停态时，监测用户是否重新发声提出新指令（需连续 3 块以上有效人声，防止键盘杂音误解除）。
-                    if pausedByUserTakeover {
-                        if chunkRMS >= bargeInThreshold {
-                            takeoverSpeechChunks += 1
-                            if takeoverSpeechChunks >= bargeInMinimumChunks {
-                                userSpokeSinceTakeover = true
-                            }
-                        } else {
-                            takeoverSpeechChunks = 0
-                        }
-                    }
                     if playing, chunkRMS >= bargeInThreshold {
                         bargeInChunks += 1
                         bargeInSamples += samples.count
@@ -408,6 +389,7 @@ public actor MiniCPMRealtimeSession {
                 return captured.image.data
             }
         } catch {
+            guard running, !Task.isCancelled else { return nil }
             // 截图失败时仅允许在 TTL 内且前台应用未切换时短暂复用，否则立即失效并标记 visualStale。
             if let cached = lastJPEG {
                 let fresh = (now - cached.capturedAt) <= dependencies.frameMaxAge
@@ -423,6 +405,7 @@ public actor MiniCPMRealtimeSession {
             visualStale = true
             return nil
         }
+        guard running, !Task.isCancelled else { return nil }
         if let cached = lastJPEG {
             let fresh = (now - cached.capturedAt) <= dependencies.frameMaxAge
             let sameApp = (currentAppID == nil || cached.appID == nil || currentAppID == cached.appID)
@@ -444,9 +427,6 @@ public actor MiniCPMRealtimeSession {
         case .thinkBegin:
             dropInterruptedSpeech = false
             spokenText = ""
-            if pausedByUserTakeover, userSpokeSinceTakeover {
-                resumeDesktopControl()
-            }
         case .spokenDelta(let text, let audio, let sampleRate):
             guard !dropInterruptedSpeech else { break }
             if !text.isEmpty {
@@ -501,8 +481,8 @@ public actor MiniCPMRealtimeSession {
     private func startTool(_ call: MiniCPMToolCall) {
         guard !call.id.isEmpty, !handledTools.contains(call.id) else { return }
         handledTools.insert(call.id)
-        let isAction = MiniCPMDesktopTools.isActionTool(call.name)
-        if isAction, pausedByUserTakeover {
+        let isMutating = MiniCPMDesktopTools.isMutatingOrInputCall(call)
+        if isMutating, pausedByUserTakeover {
             let callID = call.id
             toolTasks[callID] = Task { [weak self] in
                 await self?.replyUserInterrupted(id: callID)
@@ -572,14 +552,14 @@ public actor MiniCPMRealtimeSession {
             }
         }
         guard running, !Task.isCancelled else { return }
-        let isAction = MiniCPMDesktopTools.isActionTool(call.name)
-        // 执行前再次核对任务代次与接管状态，确保排队期间发生接管时绝不执行任何写入/菜单/桌面动作。
-        if isAction, (pausedByUserTakeover || expectedGeneration != actionGeneration) {
+        let isMutating = MiniCPMDesktopTools.isMutatingOrInputCall(call)
+        // 执行前再次核对任务代次与接管状态，确保排队期间发生接管时绝不执行任何写入/菜单/滚动/桌面动作。
+        if isMutating, (pausedByUserTakeover || expectedGeneration != actionGeneration) {
             await replyUserInterrupted(id: call.id)
             return
         }
-        // 全模态模式下若截图连续失败导致画面过期或切窗，暂停依赖视觉的动作直到获取新画面。
-        if isAction, settings.mode == .omni, visualStale {
+        // 全模态模式下若截图连续失败导致画面过期或同应用切窗，暂停依赖视觉的动作直到获取新画面。
+        if isMutating, settings.mode == .omni, visualStale {
             await replyVisualStale(id: call.id)
             return
         }

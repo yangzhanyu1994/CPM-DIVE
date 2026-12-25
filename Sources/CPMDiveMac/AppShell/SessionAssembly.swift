@@ -507,7 +507,8 @@ public struct SessionAssembly: Sendable {
                         },
                         navigateToTargetPage: navigate
                     )
-                    return outcome.succeeded ? outcome.message : nil
+                    // 已由专用管道接管处理（无论成功、取消、未核实或失败），均直接返回结论，绝不穿透重跑导致重复写入。
+                    return outcome.message
                 }
                 if ShellTaskPipeline.matches(request) {
                     let outcome = await ShellTaskPipeline.run(
@@ -516,7 +517,8 @@ public struct SessionAssembly: Sendable {
                         overlay: researchOverlay,
                         locale: locale
                     )
-                    return (outcome.succeeded || outcome.blocked) ? outcome.message : nil
+                    // 仅当真正未匹配时才交给下一条路径；已启动执行后即使超时/非零退出/取消也必须原地结束，严禁重复执行。
+                    return outcome.status == .unmatched ? nil : outcome.message
                 }
                 return nil
             }

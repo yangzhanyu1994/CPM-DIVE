@@ -440,8 +440,21 @@ public enum GoalCompletionVerifier: Sendable {
     }
 }
 
+/// 单轮 `SessionCoordinator.runTurn` 对外暴露的唯一权威终态，
+/// 界面、语音反馈与实时工具共用此结论，杜绝“成功一步后达到上限/失败却仍报 done”。
+public enum SessionTurnOutcome: Equatable, Sendable {
+    case completed
+    case answered
+    case stepLimitReached
+    case failed(String?)
+    case cancelled
+    case blocked(String?)
+    case unverified(String?)
+    case noAction
+}
+
 /// 统一实时桌面工具回合的最终结果判定，确保界面、语音和工具返回对同一任务 ID 使用同一结论，
-/// 杜绝“前面步骤成功、末尾写入失败却先报 done”以及“12 秒让出后无进度信息导致重复新建/写入”。
+/// 杜绝“前面步骤成功、末尾写入失败或达到步数上限却先报 done”以及“让出后无进度信息导致重复新建/写入”。
 public enum MiniCPMToolOutcomeEvaluator: Sendable {
     public struct Evaluation: Equatable, Sendable {
         public var status: String
@@ -453,6 +466,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
         taskID: String,
         added: [JournalEntry],
         finalState: AgentState,
+        turnOutcome: SessionTurnOutcome = .completed,
         watchdogYielded: Bool,
         verificationBlockReason: String?,
         verificationUnverifiedReason: String?,
@@ -464,7 +478,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
         let completedSummary = succeeded.map(\.redactedSummary).joined(separator: "; ")
 
         // 1. 用户主动接管鼠标/键盘/Esc：最高优先级立即刹停。
-        if !watchdogYielded, finalState == .interrupted {
+        if !watchdogYielded, (finalState == .interrupted || turnOutcome == .cancelled) {
             return Evaluation(
                 status: "cancelled",
                 payload: [
@@ -491,6 +505,19 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
                 countsAsRequestMade: !succeeded.isEmpty
             )
         }
+        if case let .unverified(reason) = turnOutcome {
+            let text = reason ?? "未能核实任务是否完整完成，请检查当前结果（未自动重复写入）。"
+            return Evaluation(
+                status: "unverified",
+                payload: [
+                    "task_id": taskID,
+                    "status": "unverified",
+                    "completed_steps": completedSummary,
+                    "message": text,
+                ],
+                countsAsRequestMade: !succeeded.isEmpty
+            )
+        }
 
         // 3. 验收门发现阻塞或补救耗尽仍未完成：诚实返回 blocked。
         if let blockReason = verificationBlockReason, !blockReason.isEmpty {
@@ -505,9 +532,65 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
                 countsAsRequestMade: !succeeded.isEmpty
             )
         }
+        if case let .blocked(reason) = turnOutcome {
+            return Evaluation(
+                status: "blocked",
+                payload: [
+                    "task_id": taskID,
+                    "status": "blocked",
+                    "completed_steps": completedSummary,
+                    "message": reason ?? "blocked by safety rule or external prompt",
+                ],
+                countsAsRequestMade: !succeeded.isEmpty
+            )
+        }
 
-        // 4. 关键修补（01a）：若末尾步骤明确失败/取消/被安全拦截，即便前面步骤成功也绝不报 done！
-        if !watchdogYielded, let last = added.last, last.outcome != .success {
+        // 4. 预算让出保活（05）：附带 task_id 与已完成步骤，严禁续跑时重复新建或重复写入。
+        if watchdogYielded, !succeeded.isEmpty {
+            let hint = isContinuousTask
+                ? "Completed a batch of steps; the continuous task is NOT finished yet. Continue by passing task_id=\"\(taskID)\" from the current screen until Game Over."
+                : "Task paused for realtime keepalive with task_id=\"\(taskID)\". Already completed: [\(completedSummary)]. Pass task_id=\"\(taskID)\" to resume ONLY remaining steps; do NOT recreate documents or paste again."
+            return Evaluation(
+                status: "in_progress",
+                payload: [
+                    "task_id": taskID,
+                    "status": "in_progress",
+                    "continuing": "true",
+                    "steps_completed": "\(succeeded.count)",
+                    "completed_steps": completedSummary,
+                    "result": completedSummary,
+                    "message": hint,
+                ],
+                countsAsRequestMade: true
+            )
+        }
+
+        // 5. 关键修补（01）：达到步数/时间上限或协调器明确失败时，即便之前有成功步骤也绝不报 done！
+        if case .stepLimitReached = turnOutcome {
+            var payload: [String: String] = [
+                "task_id": taskID,
+                "status": "limit_reached",
+                "message": "Reached step or time limit before finishing the task. Earlier steps were kept; do NOT claim the task is done.",
+            ]
+            if !completedSummary.isEmpty {
+                payload["completed_steps"] = completedSummary
+            }
+            return Evaluation(status: "limit_reached", payload: payload, countsAsRequestMade: !succeeded.isEmpty)
+        }
+        if case let .failed(reason) = turnOutcome {
+            var payload: [String: String] = [
+                "task_id": taskID,
+                "status": "failed",
+                "message": reason ?? "Desktop task did not finish; earlier completed steps were kept. Do NOT claim the task is done.",
+            ]
+            if !completedSummary.isEmpty {
+                payload["completed_steps"] = completedSummary
+            }
+            return Evaluation(status: "failed", payload: payload, countsAsRequestMade: !succeeded.isEmpty)
+        }
+
+        // 6. 关键修补（01a）：若末尾步骤明确失败/取消/被安全拦截，即便前面步骤成功也绝不报 done！
+        if let last = added.last, last.outcome != .success {
             let status: String
             let reason: String
             switch last.outcome {
@@ -536,28 +619,8 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
             return Evaluation(status: status, payload: payload, countsAsRequestMade: !succeeded.isEmpty)
         }
 
-        // 5. 预算让出保活（05）：附带 task_id 与已完成步骤，严禁续跑时重复新建或重复写入。
-        if watchdogYielded, !succeeded.isEmpty {
-            let hint = isContinuousTask
-                ? "Completed a batch of steps; the continuous task is NOT finished yet. Continue with task_id=\(taskID) from the current screen until Game Over."
-                : "Task paused for realtime keepalive with task_id=\(taskID). Already completed: [\(completedSummary)]. Do NOT recreate documents or paste again; inspect current screen and continue ONLY remaining steps."
-            return Evaluation(
-                status: "in_progress",
-                payload: [
-                    "task_id": taskID,
-                    "status": "in_progress",
-                    "continuing": "true",
-                    "steps_completed": "\(succeeded.count)",
-                    "completed_steps": completedSummary,
-                    "result": completedSummary,
-                    "message": hint,
-                ],
-                countsAsRequestMade: true
-            )
-        }
-
-        // 6. 全部步骤均成功（或末尾成功）。
-        if !succeeded.isEmpty {
+        // 7. 只有协调器明确以 `.completed` 结束且有成功步骤时，才允许返回 `done`。
+        if turnOutcome == .completed, !succeeded.isEmpty {
             var payload: [String: String] = [
                 "task_id": taskID,
                 "status": "done",
@@ -570,7 +633,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
             return Evaluation(status: "done", payload: payload, countsAsRequestMade: true)
         }
 
-        if answerShown {
+        if turnOutcome == .answered || answerShown {
             return Evaluation(
                 status: "answered",
                 payload: ["task_id": taskID, "status": "answered", "message": "answer shown on screen"],

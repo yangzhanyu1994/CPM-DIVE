@@ -431,13 +431,23 @@ private actor RecordingTools: MiniCPMToolExecuting {
         await tools.resumeFirst()
         #expect(await session.isDesktopPausedByTakeover == true)
 
-        // 接管期间新到的写入/菜单也必须立刻被拦截返回 user_interrupted。
-        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_after","call":{"name":"insert_text_at_cursor","arguments":"{\"text\":\"接管后仍不该写\"}"}}"#)
-        try await waitUntil {
-            socket.sent().contains { $0.contains("tc_after") && $0.contains("user_interrupted") }
+        // 接管期间新到的写入/菜单以及会触发滚轮的 scroll_read 都必须被拦截；
+        // 且环境高音量音频 + 模型 thinkBegin 绝不自动解除接管，但纯只读 selection 仍可放行。
+        for _ in 0..<5 {
+            input.deliver(pcmChunk(samples: 1_600, amplitude: 0.4))
         }
+        socket.enqueue(#"{"type":"response.think.begin"}"#)
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_scroll","call":{"name":"read_selected_text","arguments":"{\"scope\":\"scroll_read\"}"}}"#)
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_after","call":{"name":"insert_text_at_cursor","arguments":"{\"text\":\"接管后仍不该写\"}"}}"#)
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_readonly","call":{"name":"read_selected_text","arguments":"{\"scope\":\"selection\"}"}}"#)
+        try await waitUntil {
+            socket.sent().contains { $0.contains("tc_scroll") && $0.contains("user_interrupted") }
+                && socket.sent().contains { $0.contains("tc_after") && $0.contains("user_interrupted") }
+                && socket.sent().contains { $0.contains("tc_readonly") && $0.contains("done") }
+        }
+        #expect(await session.isDesktopPausedByTakeover == true)
         let executedBeforeResume = await tools.executedIDs
-        #expect(executedBeforeResume == ["tc_1"])
+        #expect(executedBeforeResume == ["tc_1", "tc_readonly"])
 
         // 显式恢复控制后，新的指令才允许执行。
         await session.resumeDesktopControl()
@@ -504,8 +514,14 @@ private actor RecordingTools: MiniCPMToolExecuting {
         }
         #expect(await session.isVisualFrameStale == false)
 
-        // 切换到备忘录后截图失败 -> 旧 Chrome 缓存立刻失效，跳过发送旧图、保持会话在线，并阻断依赖视觉的桌面动作。
-        screen.setState(fail: true, appID: "com.apple.Notes")
+        // 同一应用内切换不同窗口（Notes#笔记A -> Notes#笔记B）且截图失败 -> 旧缓存立刻失效，
+        // 跳过发送旧图并阻断依赖视觉的桌面动作；且本地 stop() 依然可即时停止。
+        screen.setState(fail: false, appID: "com.apple.Notes#笔记A")
+        try await waitUntil {
+            input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
+            return await session.isVisualFrameStale == false
+        }
+        screen.setState(fail: true, appID: "com.apple.Notes#笔记B")
         try await waitUntil {
             input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
             return await session.isVisualFrameStale == true
@@ -521,15 +537,22 @@ private actor RecordingTools: MiniCPMToolExecuting {
         }
         #expect(await tools.calls.isEmpty)
 
-        // 恢复抓帧后清除 visualStale 并恢复发送新帧，后续操作正常放行。
-        screen.setState(fail: false, appID: "com.apple.Notes")
+        // 恢复抓帧后清除 visualStale 并恢复发送新帧，后续操作正常放行；最后验证本地 stop 立即收尾。
+        screen.setState(fail: false, appID: "com.apple.Notes#笔记B")
         try await waitUntil {
             input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
             return await session.isVisualFrameStale == false
         }
         socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_fresh","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"点保存\"}"}}"#)
         try await waitUntil { await tools.calls.count == 1 }
+        // 再次进入截图失败态，验证本地 stop() 不受阻、立即结束会话。
+        screen.setState(fail: true, appID: "com.apple.Notes#笔记C")
+        try await waitUntil {
+            input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
+            return await session.isVisualFrameStale == true
+        }
         await session.stop()
+        #expect(await session.isVisualFrameStale == false)
     }
 }
 
