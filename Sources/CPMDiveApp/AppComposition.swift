@@ -1606,29 +1606,33 @@ final class AppComposition {
                     atomic: atomicHandlers,
                     runRequest: { [assembly, weak self] request in
                     // 优先识别「网页/官网产品列表调研整理 → 写入备忘录」类跨应用闭环任务，直接用强模型端到端完成，
-                    // 避免轻量实时语音模型漏调读页工具或被 12 秒短看门狗反复打断。
+                    // 放入独立非托管 Task 避免面壁服务端瞬时重连误杀正在整理的笔记，且不再回退触发双重执行与 12 秒截断。
                     if WebResearchToNotesPipeline.matches(request), let generator = researchGenerator {
-                        let outcome = await WebResearchToNotesPipeline.run(
-                            request: request,
-                            generator: generator,
-                            locale: locale,
-                            onStatus: { status in
-                                await assembly.overlay.show(state: .acting, detail: "MiniCPM-o 5.5 · \(status)")
-                            },
-                            navigateToTargetPage: { navGoal in
-                                let navTranscript = MiniCPMDesktopTools.addressedTranscript(request: navGoal, locale: locale)
-                                let navTask = Task { await current.runTurn(transcript: navTranscript) }
-                                let navGuard = Task {
-                                    try? await Task.sleep(for: .seconds(15))
-                                    guard !Task.isCancelled else { return }
-                                    await current.interrupt(source: .ui)
+                        let pipelineTask = Task.detached(priority: .userInitiated) {
+                            await WebResearchToNotesPipeline.run(
+                                request: request,
+                                generator: generator,
+                                locale: locale,
+                                onStatus: { status in
+                                    await assembly.overlay.show(state: .acting, detail: "CPM DIVE · \(status)")
+                                },
+                                navigateToTargetPage: { navGoal in
+                                    let navTranscript = MiniCPMDesktopTools.addressedTranscript(request: navGoal, locale: locale)
+                                    let navTask = Task { await current.runTurn(transcript: navTranscript) }
+                                    let navGuard = Task {
+                                        try? await Task.sleep(for: .seconds(12))
+                                        guard !Task.isCancelled else { return }
+                                        await current.interrupt(source: .ui)
+                                    }
+                                    await navTask.value
+                                    navGuard.cancel()
                                 }
-                                await navTask.value
-                                navGuard.cancel()
-                            }
-                        )
+                            )
+                        }
+                        let outcome = await pipelineTask.value
                         if outcome.succeeded {
                             await MainActor.run { self?.requestMade = true }
+                            await assembly.overlay.showAnswer(outcome.message, isComplete: true)
                             return Self.miniCPMToolJSON([
                                 "status": "done",
                                 "result": outcome.message,
@@ -1636,7 +1640,11 @@ final class AppComposition {
                                 "written_chars": "\(outcome.writtenChars)",
                             ])
                         }
-                        ShortcutTrace.log("minicpm web-pipeline fell back reason=\(outcome.message)", level: .warning)
+                        ShortcutTrace.log("minicpm web-pipeline did not finish reason=\(outcome.message)", level: .warning)
+                        return Self.miniCPMToolJSON([
+                            "status": "blocked",
+                            "message": outcome.message,
+                        ])
                     }
                     let transcript = MiniCPMDesktopTools.addressedTranscript(request: request, locale: locale)
                     let before = Set(await assembly.journal.entries().map(\.id))

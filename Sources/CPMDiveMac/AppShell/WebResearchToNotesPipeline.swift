@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import os
 import CPMDiveCore
 import CPMDivePlatform
 import CPMDiveProviders
@@ -14,6 +15,8 @@ public protocol TextGeneratorProviding: Sendable {
 /// 端到端「网页采集 → 强模型深度整理 → 一键写入备忘录」通用执行闭环。
 /// 彻底避免由轻量实时语音模型手动串联 7 步或规划器在网页上反复盲点。
 public enum WebResearchToNotesPipeline: Sendable {
+    private static let inFlight = OSAllocatedUnfairLock(initialState: false)
+
     public struct Outcome: Equatable, Sendable {
         public var succeeded: Bool
         public var pageTitle: String
@@ -164,6 +167,18 @@ public enum WebResearchToNotesPipeline: Sendable {
         navigateToTargetPage: (@Sendable (String) async -> Void)? = nil
     ) async -> Outcome {
         let zh = locale.lowercased().hasPrefix("zh")
+        let acquired = inFlight.withLock { busy -> Bool in
+            if busy { return false }
+            busy = true
+            return true
+        }
+        guard acquired else {
+            return Outcome(
+                succeeded: false, pageTitle: "", pageURL: nil, sourceChars: 0, writtenChars: 0,
+                message: zh ? "正在整理并写入备忘录中，请稍候。" : "Already organizing and writing to Notes."
+            )
+        }
+        defer { inFlight.withLock { $0 = false } }
 
         // 1. 检查当前活跃浏览器是否已在目标网页；如不在且有导航器，先一步打开目标页。
         var initialBrowser = AXPageContentReader.readActiveBrowserPage(maxCharacters: 4_000)
@@ -304,9 +319,9 @@ public enum WebResearchToNotesPipeline: Sendable {
                 ChatMessage(role: .system, content: [.text(systemPrompt)]),
                 ChatMessage(role: .user, content: [.text(userBody)]),
             ],
-            maxOutputTokens: 2_800,
+            maxOutputTokens: 2_600,
             temperature: 0.2,
-            reasoningEffort: "medium"
+            reasoningEffort: "low"
         )
 
         var output = ""
