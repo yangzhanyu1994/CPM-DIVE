@@ -209,68 +209,84 @@ public actor MiniCPMRealtimeSession {
 
     private func captureLoop() async {
         let format = AudioFormat(sampleRate: 16_000, channelCount: 1, encoding: .pcmInt16)
-        let config = AudioInputConfiguration(format: format, voiceProcessing: true)
-        do {
-            let stream = try await dependencies.audioInput.start(config)
-            var nextSendAt = ContinuousClock.now
-            let maxBufferedSamples = MiniCPMPCM.samplesPerUnit * 2
-            for try await chunk in stream {
-                if Task.isCancelled || !running { break }
-                let samples = MiniCPMPCM.samples16k(from: chunk)
-                if playing, MiniCPMPCM.rms(samples) >= bargeInThreshold {
-                    bargeInChunks += 1
-                    bargeInSamples += samples.count
-                    if bargeInChunks >= bargeInMinimumChunks, bargeInSamples >= bargeInMinimumSamples {
+        // 静音模式下无需回声消除，直接关闭 voiceProcessing 以免触发蓝牙/外置声卡通道反复重配。
+        var useVoiceProcessing = settings.generateAudio && !muted
+        var didFallbackPlainMic = false
+        while running && !Task.isCancelled {
+            let config = AudioInputConfiguration(format: format, voiceProcessing: useVoiceProcessing)
+            do {
+                let stream = try await dependencies.audioInput.start(config)
+                var nextSendAt = ContinuousClock.now
+                let maxBufferedSamples = MiniCPMPCM.samplesPerUnit * 2
+                for try await chunk in stream {
+                    if Task.isCancelled || !running { break }
+                    let samples = MiniCPMPCM.samples16k(from: chunk)
+                    if playing, MiniCPMPCM.rms(samples) >= bargeInThreshold {
+                        bargeInChunks += 1
+                        bargeInSamples += samples.count
+                        if bargeInChunks >= bargeInMinimumChunks, bargeInSamples >= bargeInMinimumSamples {
+                            bargeInChunks = 0
+                            bargeInSamples = 0
+                            await interruptPlayback()
+                            dropInterruptedSpeech = true
+                            spokenText = ""
+                            eventsContinuation.yield(.interrupted)
+                            await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
+                        }
+                    } else if playing {
                         bargeInChunks = 0
                         bargeInSamples = 0
-                        await interruptPlayback()
-                        dropInterruptedSpeech = true
-                        spokenText = ""
-                        eventsContinuation.yield(.interrupted)
-                        await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
                     }
-                } else if playing {
-                    bargeInChunks = 0
-                    bargeInSamples = 0
+                    pendingSamples.append(contentsOf: samples)
+                    // Keep live latency bounded: if capture outruns network or screen capture, drop stale audio.
+                    if paceUnits, pendingSamples.count > maxBufferedSamples {
+                        pendingSamples.removeFirst(pendingSamples.count - MiniCPMPCM.samplesPerUnit)
+                    }
+                    while pendingSamples.count >= MiniCPMPCM.samplesPerUnit {
+                        if paceUnits, unitIndex > 0, ContinuousClock.now < nextSendAt {
+                            break
+                        }
+                        let unit = Array(pendingSamples.prefix(MiniCPMPCM.samplesPerUnit))
+                        pendingSamples.removeFirst(MiniCPMPCM.samplesPerUnit)
+                        let sendBegan = ContinuousClock.now
+                        try await sendUnit(unit)
+                        if paceUnits {
+                            let planned = nextSendAt + .seconds(1)
+                            nextSendAt = max(planned, sendBegan)
+                        } else {
+                            await Task.yield()
+                        }
+                    }
                 }
-                pendingSamples.append(contentsOf: samples)
-                // Keep live latency bounded: if capture outruns network or screen capture, drop stale audio.
-                if paceUnits, pendingSamples.count > maxBufferedSamples {
-                    pendingSamples.removeFirst(pendingSamples.count - MiniCPMPCM.samplesPerUnit)
-                }
-                while pendingSamples.count >= MiniCPMPCM.samplesPerUnit {
-                    if paceUnits, unitIndex > 0, ContinuousClock.now < nextSendAt {
+                // Protocol: keep sending silence units while the session is open.
+                while running && !Task.isCancelled {
+                    if paceUnits {
+                        try await Task.sleep(for: .seconds(1))
+                    } else if pendingSamples.isEmpty && unitIndex > 0 {
                         break
                     }
-                    let unit = Array(pendingSamples.prefix(MiniCPMPCM.samplesPerUnit))
-                    pendingSamples.removeFirst(MiniCPMPCM.samplesPerUnit)
-                    let sendBegan = ContinuousClock.now
-                    try await sendUnit(unit)
-                    if paceUnits {
-                        let planned = nextSendAt + .seconds(1)
-                        nextSendAt = max(planned, sendBegan)
-                    } else {
-                        await Task.yield()
+                    if pendingSamples.count < MiniCPMPCM.samplesPerUnit {
+                        pendingSamples.append(contentsOf: MiniCPMPCM.silenceUnit())
+                        pendingSamples = Array(pendingSamples.prefix(MiniCPMPCM.samplesPerUnit))
                     }
+                    let unit = Array(pendingSamples.prefix(MiniCPMPCM.samplesPerUnit))
+                    pendingSamples.removeFirst(min(pendingSamples.count, MiniCPMPCM.samplesPerUnit))
+                    try await sendUnit(unit)
                 }
+                break
+            } catch {
+                if !running || Task.isCancelled { break }
+                // 若开启 voiceProcessing 时因设备通道切换失败，自动降级为普通麦克风继续采集，不中断实时会话。
+                if useVoiceProcessing && !didFallbackPlainMic {
+                    didFallbackPlainMic = true
+                    useVoiceProcessing = false
+                    onLog?("minicpm mic fallback voiceProcessing=false")
+                    await dependencies.audioInput.stop()
+                    continue
+                }
+                await fail("microphone failed")
+                break
             }
-            // Protocol: keep sending silence units while the session is open.
-            while running && !Task.isCancelled {
-                if paceUnits {
-                    try await Task.sleep(for: .seconds(1))
-                } else if pendingSamples.isEmpty && unitIndex > 0 {
-                    break
-                }
-                if pendingSamples.count < MiniCPMPCM.samplesPerUnit {
-                    pendingSamples.append(contentsOf: MiniCPMPCM.silenceUnit())
-                    pendingSamples = Array(pendingSamples.prefix(MiniCPMPCM.samplesPerUnit))
-                }
-                let unit = Array(pendingSamples.prefix(MiniCPMPCM.samplesPerUnit))
-                pendingSamples.removeFirst(min(pendingSamples.count, MiniCPMPCM.samplesPerUnit))
-                try await sendUnit(unit)
-            }
-        } catch {
-            if running { await fail("microphone failed") }
         }
     }
 

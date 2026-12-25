@@ -63,6 +63,7 @@ final class AppComposition {
     private var minicpmWakeClaimed = false
     private var minicpmUserStopped = false
     private var minicpmReconnectAttempts = 0
+    private var minicpmConnectedAt: ContinuousClock.Instant?
     /// Agent test mode drives the panel itself and holds this while it runs.
     private var invocationPreparing = false
     /// Shortcut invocations: one preparation at a time, never stuck (see `InvocationGate`).
@@ -1674,7 +1675,7 @@ final class AppComposition {
                         guard let self else { break }
                         switch event {
                         case .connected:
-                            self.minicpmReconnectAttempts = 0
+                            self.minicpmConnectedAt = ContinuousClock.now
                         case .serverClosed(let reason):
                             await self.handleMiniCPMDisconnect(settings: settings, reason: "server_closed:\(reason)")
                             return
@@ -1707,25 +1708,48 @@ final class AppComposition {
         }
     }
 
-    /// 服务端达到单次实时会话上限主动断开时，在用户未手动停止的前提下自动无感重连。
+    /// 服务端达到单次实时会话上限或瞬时断开时，在用户未手动停止的前提下自动重连并展示准确原因。
     private func handleMiniCPMDisconnect(settings: MiniCPMRealtimeSettings, reason: String) async {
         guard !minicpmUserStopped else { return }
+        if let connectedAt = minicpmConnectedAt,
+           ContinuousClock.now - connectedAt >= .seconds(10) {
+            minicpmReconnectAttempts = 0
+        }
+        minicpmConnectedAt = nil
         let attempt = minicpmReconnectAttempts + 1
         ShortcutTrace.log("minicpm disconnected reason=\(reason) attempt=\(attempt)/3")
         await stopMiniCPM(userInitiated: false)
         guard !minicpmUserStopped else { return }
         guard attempt <= 3 else {
-            let message = appText("MiniCPM-o 5.5 desconectou.",
+            let message: String
+            if reason.contains("microphone") {
+                message = appText("Microfone interrompido no MiniCPM-o 5.5. Tente abrir novamente.",
+                                  "Microphone interrupted in MiniCPM-o 5.5. Please restart it.",
+                                  chinese: "麦克风音频设备异常中断，请检查音频输入后重试。")
+            } else {
+                message = appText("MiniCPM-o 5.5 desconectou.",
                                   "MiniCPM-o 5.5 disconnected.",
                                   chinese: "MiniCPM-o 5.5 连接已断开，请重新开启。")
+            }
             model.notice = message
             await assembly.overlay.show(state: .error, detail: message)
             return
         }
         minicpmReconnectAttempts = attempt
-        let detail = appText("MiniCPM-o 5.5 · Reconectando…",
+        let detail: String
+        if reason.hasPrefix("server_closed:") {
+            detail = appText("MiniCPM-o 5.5 · Reconectando…",
                              "MiniCPM-o 5.5 · Reconnecting…",
                              chinese: "MiniCPM-o 5.5 · 会话已满，自动重连中…")
+        } else if reason.contains("microphone") {
+            detail = appText("MiniCPM-o 5.5 · Reiniciando áudio…",
+                             "MiniCPM-o 5.5 · Restarting audio…",
+                             chinese: "MiniCPM-o 5.5 · 音频设备变动，正在重连…")
+        } else {
+            detail = appText("MiniCPM-o 5.5 · Reconectando…",
+                             "MiniCPM-o 5.5 · Reconnecting…",
+                             chinese: "MiniCPM-o 5.5 · 连接中断，正在重连…")
+        }
         await assembly.overlay.show(state: .thinking, detail: detail)
         minicpmReconnectTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(600))

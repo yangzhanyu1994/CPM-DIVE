@@ -203,9 +203,9 @@ public final class EngineAudioInput: AudioInput, @unchecked Sendable {
         var loggedFirstSound = false
         /// When voice processing last failed to start and the plain engine was used instead (`startEngine`).
         var voiceProcessingFailedAt: ContinuousClock.Instant?
-        /// The generation of the capture whose engine was already restarted once after an audio configuration
-        /// change (`configurationChanged`): a second change ends that capture with an error.
+        /// 同一次采集中因音频路由/通道变动已自动重启的代际与次数（允许最多 3 次以扛住蓝牙/聚合声卡连续重配）。
         var restartedGeneration: UInt64?
+        var restartCountForGeneration = 0
     }
 
     /// Thrown inside `startEngine` when the engine with voice processing failed and the plain one should be tried:
@@ -574,9 +574,16 @@ public final class EngineAudioInput: AudioInput, @unchecked Sendable {
                 if state.draining === prepared { state.draining = nil }
                 let playbacks = state.playbacks.values.filter { $0.prepared === prepared }
                 guard state.prepared === prepared else { return (nil, playbacks, nil) }
-                if state.continuation != nil, state.restartedGeneration != state.generation {
-                    state.restartedGeneration = state.generation
-                    return (nil, playbacks, state.generation)
+                if state.continuation != nil {
+                    if state.restartedGeneration != state.generation {
+                        state.restartedGeneration = state.generation
+                        state.restartCountForGeneration = 1
+                        return (nil, playbacks, state.generation)
+                    }
+                    if state.restartCountForGeneration < 3 {
+                        state.restartCountForGeneration += 1
+                        return (nil, playbacks, state.generation)
+                    }
                 }
                 let continuation = state.continuation
                 state.continuation = nil
