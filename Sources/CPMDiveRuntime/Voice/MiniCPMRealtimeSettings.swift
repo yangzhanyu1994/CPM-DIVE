@@ -1,0 +1,434 @@
+import Foundation
+import CPMDiveCore
+import CPMDiveProviders
+
+/// Persisted MiniCPM-o 5.5 full-duplex settings. The API key lives in the secret store,
+/// never in this value.
+public struct MiniCPMRealtimeSettings: Hashable, Sendable {
+    public static let enabledKey = "Versailles.minicpmRealtime.enabled"
+    public static let modeKey = "Versailles.minicpmRealtime.mode"
+    public static let endpointKey = "Versailles.minicpmRealtime.endpoint"
+    public static let maxSliceNumsKey = "Versailles.minicpmRealtime.maxSliceNums"
+    public static let generateAudioKey = "Versailles.minicpmRealtime.generateAudio"
+    public static let diagnosticKey = "Versailles.minicpmRealtime.diagnostic"
+    public static let secretRef = SecretRef(name: "provider.minicpm-realtime.apiKey")
+
+    public var enabled: Bool
+    public var mode: MiniCPMRealtimeMode
+    public var endpoint: String
+    public var maxSliceNums: Int
+    public var generateAudio: Bool
+
+    public init(
+        enabled: Bool = false,
+        mode: MiniCPMRealtimeMode = .omni,
+        endpoint: String = MiniCPMRealtimeProtocol.officialEndpoint,
+        maxSliceNums: Int = MiniCPMRealtimeProtocol.defaultMaxSliceNums,
+        generateAudio: Bool = true
+    ) {
+        self.enabled = enabled
+        self.mode = mode
+        self.endpoint = endpoint
+        self.maxSliceNums = min(4, max(1, maxSliceNums))
+        self.generateAudio = generateAudio
+    }
+
+    public static func load(from defaults: UserDefaults = .standard) -> MiniCPMRealtimeSettings {
+        let enabled = defaults.object(forKey: enabledKey) as? Bool ?? false
+        let mode = MiniCPMRealtimeMode(rawValue: defaults.string(forKey: modeKey) ?? "") ?? .omni
+        let endpoint = defaults.string(forKey: endpointKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let slices = defaults.object(forKey: maxSliceNumsKey) as? Int ?? MiniCPMRealtimeProtocol.defaultMaxSliceNums
+        let generateAudio = defaults.object(forKey: generateAudioKey) as? Bool ?? true
+        return MiniCPMRealtimeSettings(
+            enabled: enabled,
+            mode: mode,
+            endpoint: (endpoint?.isEmpty == false) ? endpoint! : MiniCPMRealtimeProtocol.officialEndpoint,
+            maxSliceNums: slices,
+            generateAudio: generateAudio
+        )
+    }
+
+    public func save(to defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: Self.enabledKey)
+        defaults.set(mode.rawValue, forKey: Self.modeKey)
+        defaults.set(endpoint, forKey: Self.endpointKey)
+        defaults.set(maxSliceNums, forKey: Self.maxSliceNumsKey)
+        defaults.set(generateAudio, forKey: Self.generateAudioKey)
+    }
+
+    public static func loadDiagnostic(from defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: diagnosticKey) ?? ""
+    }
+
+    public static func saveDiagnostic(_ value: String, to defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: diagnosticKey)
+    }
+
+    /// Validates the endpoint without contacting the network.
+    public func validatedEndpoint() throws -> URL {
+        try MiniCPMRealtimeProtocol.websocketURL(endpoint: endpoint, mode: mode)
+    }
+}
+
+/// Whether a local TTS engine may speak a reply. MiniCPM already generated audio
+/// when `generateAudio` is true, so a second voice must stay silent.
+public enum MiniCPMSpeechPolicy: Sendable {
+    public static func localTTSAllowed(generateAudio: Bool) -> Bool {
+        !generateAudio
+    }
+
+    public static func sessionSilentMode(existingSilent: Bool, generateAudio: Bool) -> Bool {
+        existingSilent || generateAudio
+    }
+}
+
+/// 提供给 MiniCPM-o 5.5 的桌面工具声明与参数解析；模型本身不直接执行系统动作。
+public enum MiniCPMDesktopTools: Sendable {
+    public static let performDesktopRequest = "perform_desktop_request"
+    /// 线上 MiniCPM-o 5.5 会话偶尔会发出该别名，统一视为桌面请求兜底工具。
+    public static let runDesktopAction = "run_desktop_action"
+    public static let readSelectedText = "read_selected_text"
+    public static let insertTextAtCursor = "insert_text_at_cursor"
+    public static let listFrontAppMenus = "list_front_app_menus"
+    public static let pressFrontAppMenu = "press_front_app_menu"
+    public static let providerID = "minicpm-o-5.5"
+
+    public static var declarations: [MiniCPMToolDeclaration] {
+        [
+            MiniCPMToolDeclaration(
+                name: performDesktopRequest,
+                description: "Carry out any desktop action on this Mac via CPM DIVE (open/switch apps, show desktop, web search, click, scroll, delete/payment with confirmation).",
+                parametersJSON: #"{"type":"object","properties":{"request":{"type":"string","description":"Concise desktop command in the person's language."}},"required":["request"]}"#
+            ),
+            MiniCPMToolDeclaration(
+                name: readSelectedText,
+                description: "Read exact text from this Mac: pass scope=\"selection\" for selected text, scope=\"page\" for the full visible browser/app page content and URL, or an https:// URL to fetch a public webpage directly.",
+                parametersJSON: #"{"type":"object","properties":{"scope":{"type":"string","description":"Use \"selection\", \"page\", or an https:// URL."}},"required":["scope"]}"#
+            ),
+            MiniCPMToolDeclaration(
+                name: insertTextAtCursor,
+                description: "Insert or replace text directly at the current cursor in the frontmost app.",
+                parametersJSON: #"{"type":"object","properties":{"text":{"type":"string","description":"Exact text to insert."}},"required":["text"]}"#
+            ),
+            MiniCPMToolDeclaration(
+                name: pressFrontAppMenu,
+                description: "Press a safe menu bar item of the frontmost app by its title (e.g. 新建, 保存, 进入全屏). Delete/payment menus must use perform_desktop_request.",
+                parametersJSON: #"{"type":"object","properties":{"title":{"type":"string","description":"Localized menu item title."}},"required":["title"]}"#
+            ),
+        ]
+    }
+
+    public static func isDesktopTool(_ name: String) -> Bool {
+        name == performDesktopRequest || name == runDesktopAction
+    }
+
+    public static func requestText(from argumentsJSON: String) -> String? {
+        guard let object = decodedArguments(from: argumentsJSON) else { return nil }
+        return requestText(in: object)
+    }
+
+    /// 解析 `read_selected_text` 的读取范围（`"selection"` / `"page"` / `https://...`）。
+    public static func readScope(from argumentsJSON: String) -> String {
+        guard let object = decodedArguments(from: argumentsJSON) else { return "selection" }
+        for key in ["scope", "mode", "url", "target"] {
+            if let value = object[key] as? String {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return "selection"
+    }
+
+    /// 解析 `insert_text_at_cursor` 的待插入正文（保留内部格式与换行，仅拒绝空字符串）。
+    public static func insertText(from argumentsJSON: String) -> String? {
+        guard let object = decodedArguments(from: argumentsJSON) else { return nil }
+        for key in ["text", "content", "value", "body"] {
+            if let text = object[key] as? String,
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return text
+            }
+        }
+        return nil
+    }
+
+    /// 解析 `press_front_app_menu` 的一个或多个候选菜单标题。
+    public static func menuTitles(from argumentsJSON: String) -> [String] {
+        guard let object = decodedArguments(from: argumentsJSON) else { return [] }
+        var titles: [String] = []
+        for key in ["title", "menu_title", "item", "name", "command"] {
+            if let single = object[key] as? String {
+                let trimmed = single.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { titles.append(trimmed) }
+            }
+        }
+        if let list = object["titles"] as? [String] {
+            for item in list {
+                let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && !titles.contains(trimmed) {
+                    titles.append(trimmed)
+                }
+            }
+        }
+        return titles
+    }
+
+    /// 为工具调用生成防重键，避免模型重复下发同一写入或桌面请求导致重复执行。
+    public static func deduplicationKey(for call: MiniCPMToolCall) -> String? {
+        let name = call.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        switch name {
+        case performDesktopRequest, runDesktopAction:
+            guard let req = requestText(from: call.argumentsJSON)?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !req.isEmpty else { return nil }
+            return "\(performDesktopRequest)\u{0}\(req)"
+        case insertTextAtCursor:
+            guard let text = insertText(from: call.argumentsJSON) else { return nil }
+            return "\(insertTextAtCursor)\u{0}\(text)"
+        case pressFrontAppMenu:
+            let titles = menuTitles(from: call.argumentsJSON)
+            guard !titles.isEmpty else { return nil }
+            return "\(pressFrontAppMenu)\u{0}\(titles.joined(separator: "|"))"
+        case readSelectedText:
+            return "\(readSelectedText)\u{0}\(readScope(from: call.argumentsJSON).lowercased())"
+        case listFrontAppMenus:
+            return name
+        default:
+            return nil
+        }
+    }
+
+    /// 拦截涉及删除、清空、付款、购买及账号凭据的高敏菜单项，强制改走 `perform_desktop_request` 触发安全门确认。
+    public static func isSensitiveMenuTitle(_ title: String) -> Bool {
+        let normalized = title
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .replacingOccurrences(of: "…", with: "")
+            .replacingOccurrences(of: "...", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return false }
+
+        let chineseKeywords = [
+            "删除", "删掉", "移除", "移到废纸篓", "移至废纸篓", "清倒废纸篓", "清空", "清除",
+            "擦除", "抹掉", "重置", "销毁", "彻底删除", "永久删除", "卸载",
+            "付款", "支付", "购买", "结账", "下单", "充值", "转账", "订阅", "续费",
+            "密码", "密钥", "钥匙串", "令牌", "退出登录", "登出", "注销",
+        ]
+        if chineseKeywords.contains(where: { normalized.contains($0) }) {
+            return true
+        }
+
+        let words = normalized.split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        let wordSet = Set(words)
+        let englishWords: Set<String> = [
+            "delete", "remove", "trash", "bin", "erase", "reset", "destroy", "purge", "uninstall", "clear",
+            "pay", "payment", "buy", "purchase", "checkout", "subscribe", "billing", "order",
+            "password", "passkey", "secret", "token", "keychain", "logout",
+        ]
+        if !wordSet.isDisjoint(with: englishWords) {
+            return true
+        }
+        let englishPhrases = ["move to trash", "move to bin", "empty trash", "empty bin", "sign out", "log out"]
+        return englishPhrases.contains(where: { normalized.contains($0) })
+    }
+
+    /// 将字典安全编码为 JSON 字符串返回给 MiniCPM-o 5.5。
+    public static func encodeJSON(_ payload: [String: Any]) -> String {
+        if JSONSerialization.isValidJSONObject(payload),
+           let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+           let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        return #"{"status":"error","message":"failed to encode tool response"}"#
+    }
+
+    private static func decodedArguments(from argumentsJSON: String) -> [String: Any]? {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        if let nested = object["arguments"] as? String,
+           let nestedData = nested.data(using: .utf8),
+           let nestedObject = try? JSONSerialization.jsonObject(with: nestedData) as? [String: Any] {
+            var merged = object
+            for (key, value) in nestedObject where merged[key] == nil {
+                merged[key] = value
+            }
+            return merged
+        }
+        return object
+    }
+
+    private static func requestText(in object: [String: Any]) -> String? {
+        for key in ["request", "action", "command", "instruction", "query", "text", "task", "input"] {
+            if let request = object[key] as? String {
+                let trimmed = request.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        let strings = object.values.compactMap { $0 as? String }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("{") }
+        return strings.count == 1 ? strings[0] : nil
+    }
+
+    /// A MiniCPM tool call is an explicit request from a session the person opened.
+    /// Without `.shortcut`, `Transcript` defaults to `.openMicrophone` and the router
+    /// sets the words aside as unaddressed talk.
+    public static func addressedTranscript(
+        request: String,
+        locale: String,
+        now: Date = Date(),
+        id: UUID = UUID()
+    ) -> Transcript {
+        Transcript(
+            id: id,
+            text: request,
+            isFinal: true,
+            locale: locale,
+            startedAt: now,
+            updatedAt: now,
+            providerID: providerID,
+            origin: .shortcut
+        )
+    }
+}
+
+/// Executes a MiniCPM tool call with the local action engine.
+public protocol MiniCPMToolExecuting: Sendable {
+    func execute(_ call: MiniCPMToolCall) async -> String
+}
+
+/// 将 MiniCPM-o 5.5 的桌面工具调用分发给本机原子能力或常规桌面执行链路。
+public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
+    public struct AtomicHandlers: Sendable {
+        public var readSelectedText: (@Sendable () async -> String)?
+        public var readPageContent: (@Sendable (String) async -> String)?
+        public var insertTextAtCursor: (@Sendable (String) async -> String)?
+        public var listFrontAppMenus: (@Sendable () async -> String)?
+        public var pressFrontAppMenu: (@Sendable ([String]) async -> String)?
+
+        public init(
+            readSelectedText: (@Sendable () async -> String)? = nil,
+            readPageContent: (@Sendable (String) async -> String)? = nil,
+            insertTextAtCursor: (@Sendable (String) async -> String)? = nil,
+            listFrontAppMenus: (@Sendable () async -> String)? = nil,
+            pressFrontAppMenu: (@Sendable ([String]) async -> String)? = nil
+        ) {
+            self.readSelectedText = readSelectedText
+            self.readPageContent = readPageContent
+            self.insertTextAtCursor = insertTextAtCursor
+            self.listFrontAppMenus = listFrontAppMenus
+            self.pressFrontAppMenu = pressFrontAppMenu
+        }
+    }
+
+    private let runRequest: @Sendable (String) async -> String
+    private let atomic: AtomicHandlers
+    private let log: (@Sendable (String) -> Void)?
+
+    public init(
+        log: (@Sendable (String) -> Void)? = nil,
+        atomic: AtomicHandlers = .init(),
+        runRequest: @escaping @Sendable (String) async -> String
+    ) {
+        self.log = log
+        self.atomic = atomic
+        self.runRequest = runRequest
+    }
+
+    public func execute(_ call: MiniCPMToolCall) async -> String {
+        if let error = call.errorMessage, !error.isEmpty {
+            let safeError = String(error.replacingOccurrences(of: "\n", with: " ").prefix(80))
+            log?("minicpm tool server error name=\(call.name) argChars=\(call.argumentsJSON.count) err=\(safeError)")
+            // 若服务端虽标记 error 但工具名与参数仍可恢复，则直接容错执行，避免模型反复重试失败。
+            let recoverable: Bool = switch call.name {
+            case MiniCPMDesktopTools.readSelectedText, MiniCPMDesktopTools.listFrontAppMenus:
+                true
+            case MiniCPMDesktopTools.insertTextAtCursor:
+                MiniCPMDesktopTools.insertText(from: call.argumentsJSON) != nil
+            case MiniCPMDesktopTools.pressFrontAppMenu:
+                !MiniCPMDesktopTools.menuTitles(from: call.argumentsJSON).isEmpty
+            default:
+                MiniCPMDesktopTools.isDesktopTool(call.name)
+                    && MiniCPMDesktopTools.requestText(from: call.argumentsJSON) != nil
+            }
+            if !recoverable {
+                return #"{"status":"error","message":"invalid tool call JSON; call perform_desktop_request with {\"request\":\"...\"}"}"#
+            }
+            log?("minicpm tool recovered from server error name=\(call.name)")
+        }
+        switch call.name {
+        case MiniCPMDesktopTools.readSelectedText:
+            let scope = MiniCPMDesktopTools.readScope(from: call.argumentsJSON)
+            let normalizedScope = scope.lowercased()
+            let wantsPageOrURL = normalizedScope == "page"
+                || normalizedScope == "screen"
+                || normalizedScope == "webpage"
+                || normalizedScope == "browser"
+                || normalizedScope.hasPrefix("https://")
+                || normalizedScope.hasPrefix("http://")
+            if wantsPageOrURL, let pageHandler = atomic.readPageContent {
+                let result = await pageHandler(scope)
+                log?("minicpm tool name=read_page_content finished done=\(result.contains("\"status\":\"done\""))")
+                return result
+            }
+            guard let handler = atomic.readSelectedText else {
+                return #"{"status":"unavailable","message":"read_selected_text is not enabled"}"#
+            }
+            let result = await handler()
+            log?("minicpm tool name=read_selected_text finished done=\(result.contains("\"status\":\"done\""))")
+            return result
+
+        case MiniCPMDesktopTools.insertTextAtCursor:
+            guard let handler = atomic.insertTextAtCursor else {
+                return #"{"status":"unavailable","message":"insert_text_at_cursor is not enabled"}"#
+            }
+            guard let text = MiniCPMDesktopTools.insertText(from: call.argumentsJSON) else {
+                log?("minicpm tool name=insert_text_at_cursor missing text")
+                return #"{"status":"error","message":"missing text"}"#
+            }
+            log?("minicpm tool name=insert_text_at_cursor chars=\(text.count)")
+            let result = await handler(text)
+            log?("minicpm tool name=insert_text_at_cursor finished done=\(result.contains("\"status\":\"done\""))")
+            return result
+
+        case MiniCPMDesktopTools.listFrontAppMenus:
+            guard let handler = atomic.listFrontAppMenus else {
+                return #"{"status":"unavailable","message":"list_front_app_menus is not enabled"}"#
+            }
+            let result = await handler()
+            log?("minicpm tool name=list_front_app_menus finished done=\(result.contains("\"status\":\"done\""))")
+            return result
+
+        case MiniCPMDesktopTools.pressFrontAppMenu:
+            guard let handler = atomic.pressFrontAppMenu else {
+                return #"{"status":"unavailable","message":"press_front_app_menu is not enabled"}"#
+            }
+            let titles = MiniCPMDesktopTools.menuTitles(from: call.argumentsJSON)
+            guard !titles.isEmpty else {
+                log?("minicpm tool name=press_front_app_menu missing title")
+                return #"{"status":"error","message":"missing menu title"}"#
+            }
+            if titles.contains(where: MiniCPMDesktopTools.isSensitiveMenuTitle) {
+                log?("minicpm tool name=press_front_app_menu blocked=sensitive_menu")
+                return #"{"status":"blocked","message":"sensitive menu requires safety confirmation; use perform_desktop_request instead"}"#
+            }
+            let result = await handler(titles)
+            log?("minicpm tool name=press_front_app_menu finished done=\(result.contains("\"status\":\"done\""))")
+            return result
+
+        default:
+            guard MiniCPMDesktopTools.isDesktopTool(call.name) else {
+                log?("minicpm tool unknown")
+                return #"{"status":"error","message":"unknown tool"}"#
+            }
+            guard let request = MiniCPMDesktopTools.requestText(from: call.argumentsJSON) else {
+                log?("minicpm tool request missing chars=\(call.argumentsJSON.count)")
+                return #"{"status":"error","message":"missing request"}"#
+            }
+            log?("minicpm tool request chars=\(request.count) nonempty=true")
+            let result = await runRequest(request)
+            let acted = result.contains("\"status\":\"done\"") || result.contains("\"status\":\"answered\"")
+            log?("minicpm tool finished acted=\(acted)")
+            return result
+        }
+    }
+}

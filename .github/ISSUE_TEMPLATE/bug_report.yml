@@ -1,0 +1,19 @@
+name: 问题反馈 / Bug Report
+description: 反馈 CPM DIVE 使用中遇到的异常或交互问题
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 说明你下达的指令、预期效果和实际表现（请勿粘贴密钥或个人敏感信息）。
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 环境信息
+      description: macOS 版本、芯片型号、CPM DIVE 版本及使用的模型提供方。
+      placeholder: "macOS 15 / Apple Silicon / CPM DIVE 0.1.0 / MiniCPM-o 5.5"
+    validations:
+      required: true

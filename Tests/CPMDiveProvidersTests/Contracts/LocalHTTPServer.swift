@@ -1,0 +1,322 @@
+import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
+/// A tiny loopback HTTP server used only by transport tests. It has no TLS, virtual hosts,
+/// or external network exposure; every listener is bound to 127.0.0.1 on an ephemeral port.
+final class LocalHTTPServer: @unchecked Sendable {
+    /// One received request: the path from the request line and its headers
+    /// keyed by lowercased name, so tests can prove what a redirect carried.
+    struct RecordedRequest: Sendable {
+        var path: String
+        var headers: [String: String]
+    }
+
+    /// A scripted response for one exact path (query excluded).
+    struct CannedResponse: Sendable {
+        var status: Int
+        var contentType: String
+        var body: String
+    }
+
+    private struct SocketError: Error, CustomStringConvertible {
+        var description: String
+    }
+
+    private static let streamType: Int32 = {
+        #if canImport(Darwin)
+        return SOCK_STREAM
+        #else
+        return Int32(SOCK_STREAM.rawValue)
+        #endif
+    }()
+
+    private let listenSocket: Int32
+    private let lock = NSLock()
+    private var stopping = false
+    private var requestLog: [RecordedRequest] = []
+    private var redirectLocationValue: String?
+    private var cannedResponses: [String: CannedResponse] = [:]
+    private var writeFailureCount = 0
+    private var acceptThread: Thread?
+    let port: UInt16
+
+    init() throws {
+        let socketFD = socket(AF_INET, Self.streamType, 0)
+        guard socketFD >= 0 else { throw SocketError(description: "socket() failed") }
+        listenSocket = socketFD
+
+        var yes: Int32 = 1
+        _ = setsockopt(socketFD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var address = sockaddr_in()
+        #if canImport(Darwin)
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        #endif
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr = in_addr(s_addr: UInt32(0x7f00_0001).bigEndian)
+
+        let bindResult = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                bind(socketFD, socketAddress, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            close(socketFD)
+            throw SocketError(description: "bind() failed")
+        }
+        guard listen(socketFD, 16) == 0 else {
+            close(socketFD)
+            throw SocketError(description: "listen() failed")
+        }
+
+        var boundAddress = sockaddr_in()
+        var boundLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &boundAddress) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                getsockname(socketFD, socketAddress, &boundLength)
+            }
+        }
+        guard nameResult == 0 else {
+            close(socketFD)
+            throw SocketError(description: "getsockname() failed")
+        }
+        port = UInt16(bigEndian: boundAddress.sin_port)
+
+        let thread = Thread { [self] in
+            self.acceptLoop()
+        }
+        acceptThread = thread
+        thread.start()
+    }
+
+    deinit {
+        stop()
+    }
+
+    func url(_ path: String) -> URL {
+        URL(string: "http://127.0.0.1:\(port)\(path)")!
+    }
+
+    var observedWriteFailures: Int {
+        locked { writeFailureCount }
+    }
+
+    var recordedRequests: [RecordedRequest] {
+        locked { requestLog }
+    }
+
+    /// Absolute Location used by the `/redirect-elsewhere` endpoint, so a test
+    /// can point one loopback server at another (a different origin).
+    var redirectLocation: String? {
+        get { locked { redirectLocationValue } }
+        set { locked { redirectLocationValue = newValue } }
+    }
+
+    /// Scripts the response for `path`; it wins over the built-in endpoints.
+    func setResponse(_ response: CannedResponse, for path: String) {
+        locked { cannedResponses[path] = response }
+    }
+
+    private func record(path: String, headers: [String: String]) {
+        locked { requestLog.append(RecordedRequest(path: path, headers: headers)) }
+    }
+
+    func stop() {
+        let alreadyStopping = locked { () -> Bool in
+            let current = stopping
+            stopping = true
+            return current
+        }
+        guard !alreadyStopping else { return }
+
+        wakeListener()
+        acceptThread?.cancel()
+        if let thread = acceptThread {
+            for _ in 0..<100 where thread.isExecuting {
+                Thread.sleep(forTimeInterval: 0.001)
+            }
+        }
+        close(listenSocket)
+    }
+
+
+    /// Connects once to the listener so a portable blocking `accept` can observe `stopping` and exit.
+    private func wakeListener() {
+        let wakeSocket = socket(AF_INET, Self.streamType, 0)
+        guard wakeSocket >= 0 else { return }
+        var address = sockaddr_in()
+        #if canImport(Darwin)
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        #endif
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr = in_addr(s_addr: UInt32(0x7f00_0001).bigEndian)
+        _ = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                connect(wakeSocket, socketAddress, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        close(wakeSocket)
+    }
+
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    private func isStopping() -> Bool {
+        locked { stopping }
+    }
+
+    private func recordWriteFailure() {
+        locked { writeFailureCount += 1 }
+    }
+
+    private func acceptLoop() {
+        while !isStopping() {
+            var clientAddress = sockaddr()
+            var clientLength = socklen_t(MemoryLayout<sockaddr>.size)
+            let client = accept(listenSocket, &clientAddress, &clientLength)
+            guard client >= 0 else {
+                if isStopping() { break }
+                continue
+            }
+            handle(client)
+            close(client)
+        }
+    }
+
+    private func handle(_ client: Int32) {
+        #if canImport(Darwin)
+        var yes: Int32 = 1
+        _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+        #endif
+        guard let request = receiveRequest(from: client),
+              let firstLine = request.components(separatedBy: "\r\n").first else { return }
+        let parts = firstLine.split(separator: " ")
+        let path = parts.count >= 2 ? String(parts[1]) : "/"
+        record(path: path, headers: Self.parseHeaders(request))
+
+        let plainPath = path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? path
+        if let canned = locked({ cannedResponses[plainPath] }) {
+            sendFixedResponse(
+                status: canned.status, reason: "Scripted", body: canned.body,
+                contentType: canned.contentType, to: client
+            )
+        } else if path.hasPrefix("/redirect-same") {
+            sendRedirect(location: "/ok", to: client)
+        } else if path.hasPrefix("/redirect-elsewhere") {
+            sendRedirect(location: redirectLocation ?? "/ok", to: client)
+        } else if path.hasPrefix("/redirect-https") {
+            sendRedirect(location: "https://127.0.0.1:\(port)/ok", to: client)
+        } else if path.hasPrefix("/stream-endless") {
+            sendEndlessStream(to: client)
+        } else if path.hasPrefix("/stream") {
+            sendFiniteStream(to: client)
+        } else if path.hasPrefix("/teapot") {
+            sendFixedResponse(status: 418, reason: "I'm a Teapot", body: "failure api_key=urlsessionsecretvalue123", to: client)
+        } else {
+            sendFixedResponse(status: 200, reason: "OK", body: "ok", to: client)
+        }
+    }
+
+    private func receiveRequest(from client: Int32) -> String? {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while data.count < 65_536 {
+            let received = recv(client, &buffer, buffer.count, 0)
+            guard received > 0 else { return nil }
+            data.append(contentsOf: buffer[..<received])
+            // Drain the body too: closing with unread bytes resets the connection.
+            if let end = data.range(of: Data("\r\n\r\n".utf8)) {
+                let head = String(data: data[..<end.lowerBound], encoding: .utf8) ?? ""
+                let length = Int(Self.parseHeaders(head)["content-length"] ?? "") ?? 0
+                if data.count - end.upperBound >= length { break }
+            }
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func parseHeaders(_ request: String) -> [String: String] {
+        var headers: [String: String] = [:]
+        for line in request.components(separatedBy: "\r\n").dropFirst() {
+            guard !line.isEmpty, let separator = line.firstIndex(of: ":") else { continue }
+            let name = String(line[..<separator]).trimmingCharacters(in: .whitespaces).lowercased()
+            let value = String(line[line.index(after: separator)...]).trimmingCharacters(in: .whitespaces)
+            headers[name] = value
+        }
+        return headers
+    }
+
+    private func sendRedirect(location: String, to client: Int32) {
+        sendFixedResponse(
+            status: 302,
+            reason: "Found",
+            body: "redirecting",
+            headers: ["Location": location],
+            to: client
+        )
+    }
+
+    private func sendFixedResponse(status: Int, reason: String, body: String, contentType: String = "text/plain", headers: [String: String] = [:], to client: Int32) {
+        let extraHeaders = headers.map { "\($0.key): \($0.value)\r\n" }.joined()
+        let response = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: \(contentType)\r\n\(extraHeaders)Content-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+        _ = sendAll(Data(response.utf8), to: client)
+    }
+
+    private func sendFiniteStream(to client: Int32) {
+        guard sendHeaders(to: client) else { return }
+        for text in ["data: one\n\n", "data: two\n\n"] {
+            guard sendChunk(text, to: client) else {
+                recordWriteFailure()
+                return
+            }
+        }
+        _ = sendAll(Data("0\r\n\r\n".utf8), to: client)
+    }
+
+    private func sendEndlessStream(to client: Int32) {
+        guard sendHeaders(to: client) else { return }
+        while !isStopping() {
+            guard sendChunk("data: tick\n\n", to: client) else {
+                recordWriteFailure()
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+    }
+
+    private func sendHeaders(to client: Int32) -> Bool {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        return sendAll(Data(headers.utf8), to: client)
+    }
+
+    private func sendChunk(_ text: String, to client: Int32) -> Bool {
+        let chunk = String(text.utf8.count, radix: 16) + "\r\n" + text + "\r\n"
+        return sendAll(Data(chunk.utf8), to: client)
+    }
+
+    private func sendAll(_ data: Data, to client: Int32) -> Bool {
+        data.withUnsafeBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else { return true }
+            var offset = 0
+            while offset < rawBuffer.count {
+                #if canImport(Darwin)
+                let flags: Int32 = 0
+                #else
+                let flags = Int32(MSG_NOSIGNAL)
+                #endif
+                let sent = send(client, baseAddress.advanced(by: offset), rawBuffer.count - offset, flags)
+                guard sent > 0 else { return false }
+                offset += sent
+            }
+            return true
+        }
+    }
+}
