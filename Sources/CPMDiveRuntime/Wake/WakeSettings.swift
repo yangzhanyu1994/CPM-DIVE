@@ -63,9 +63,9 @@ public struct WakeSettings: Hashable, Sendable {
     /// The phrases the list starts with, by language. The only place they are written.
     /// An unknown language gets the English list.
     static let suggestedPhrasesByLanguage: [String: [String]] = [
-        "zh": ["Versailles", "你好 Versailles"],
-        "pt": ["Versailles", "Oi Versailles"],
-        "en": ["Versailles", "Hey Versailles"],
+        "zh": ["CPM DIVE", "你好 CPM DIVE"],
+        "pt": ["CPM DIVE", "Oi CPM DIVE"],
+        "en": ["CPM DIVE", "Hey CPM DIVE"],
     ]
 
     /// The suggested phrases for the system language: the initial value of the list.

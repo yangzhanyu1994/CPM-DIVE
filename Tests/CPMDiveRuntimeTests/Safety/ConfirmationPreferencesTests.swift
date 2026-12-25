@@ -369,7 +369,7 @@ struct DeleteAndPaymentOnlyConfirmationTests {
         // Chinese wake phrases with >= 2 CJK characters are accepted.
         #expect(WakeSettings.problem(with: "凡尔赛") == nil)
         #expect(WakeSettings.problem(with: "小凡") == nil)
-        #expect(WakeSettings.suggestedPhrases(preferredLanguages: ["zh-Hans-CN"]).contains("你好 Versailles"))
+        #expect(WakeSettings.suggestedPhrases(preferredLanguages: ["zh-Hans-CN"]).contains("你好 CPM DIVE"))
 
         // Chinese small talk & clock questions work locally.
         let talk = SmallTalk.read("你好")

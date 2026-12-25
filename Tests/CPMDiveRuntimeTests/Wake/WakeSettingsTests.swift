@@ -33,12 +33,13 @@ struct WakeSettingsTests {
     }
 
     @Test func suggestedPhrasesFollowTheSystemLanguage() {
-        #expect(WakeSettings.suggestedPhrases(preferredLanguages: ["pt-BR", "en-US"]) == ["Versailles", "Oi Versailles"])
-        #expect(WakeSettings.suggestedPhrases(preferredLanguages: ["pt-PT"]) == ["Versailles", "Oi Versailles"])
-        #expect(WakeSettings.suggestedPhrases(preferredLanguages: ["en-GB"]) == ["Versailles", "Hey Versailles"])
-        #expect(WakeSettings.suggestedPhrases(preferredLanguages: ["fr-FR"]) == ["Versailles", "Hey Versailles"])
-        #expect(WakeSettings.suggestedPhrases(preferredLanguages: []) == ["Versailles", "Hey Versailles"])
-        #expect(WakeSettings(preferredLanguages: ["pt-BR"]).phrases == ["Versailles", "Oi Versailles"])
+        #expect(WakeSettings.suggestedPhrases(preferredLanguages: ["zh-Hans-CN"]) == ["CPM DIVE", "你好 CPM DIVE"])
+        #expect(WakeSettings.suggestedPhrases(preferredLanguages: ["pt-BR", "en-US"]) == ["CPM DIVE", "Oi CPM DIVE"])
+        #expect(WakeSettings.suggestedPhrases(preferredLanguages: ["pt-PT"]) == ["CPM DIVE", "Oi CPM DIVE"])
+        #expect(WakeSettings.suggestedPhrases(preferredLanguages: ["en-GB"]) == ["CPM DIVE", "Hey CPM DIVE"])
+        #expect(WakeSettings.suggestedPhrases(preferredLanguages: ["fr-FR"]) == ["CPM DIVE", "Hey CPM DIVE"])
+        #expect(WakeSettings.suggestedPhrases(preferredLanguages: []) == ["CPM DIVE", "Hey CPM DIVE"])
+        #expect(WakeSettings(preferredLanguages: ["pt-BR"]).phrases == ["CPM DIVE", "Oi CPM DIVE"])
     }
 
     @Test func recognizerLocaleFollowsTheSystemLanguage() {
@@ -83,7 +84,7 @@ struct WakeSettingsTests {
         scratch.defaults.set("loud", forKey: WakeSettings.sensitivityKey)
         let loaded = WakeSettings.load(from: scratch.defaults, preferredLanguages: ["pt-BR"])
         #expect(loaded.isEnabled == false)
-        #expect(loaded.phrases == ["Versailles", "Oi Versailles"])
+        #expect(loaded.phrases == ["CPM DIVE", "Oi CPM DIVE"])
         #expect(loaded.sensitivity == .balanced)
     }
 
