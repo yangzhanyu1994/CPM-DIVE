@@ -462,7 +462,7 @@ private actor RecordingTools: MiniCPMToolExecuting {
         final class SwitchableScreen: ScreenSource, @unchecked Sendable {
             private let lock = NSLock()
             var shouldFail = false
-            var appID = "com.google.Chrome"
+            var appID: String? = "com.google.Chrome"
             func displays() async throws -> [DisplayInfo] { [] }
             func capture(_ configuration: CaptureConfiguration) async throws -> ScreenFrame {
                 let fail = lock.withLock { shouldFail }
@@ -473,13 +473,13 @@ private actor RecordingTools: MiniCPMToolExecuting {
                 AsyncThrowingStream { $0.finish() }
             }
             func setActivity(_ level: CaptureActivity) async {}
-            func setState(fail: Bool, appID: String) {
+            func setState(fail: Bool, appID: String?) {
                 lock.withLock {
                     self.shouldFail = fail
                     self.appID = appID
                 }
             }
-            func currentApp() -> String { lock.withLock { appID } }
+            func currentApp() -> String? { lock.withLock { appID } }
         }
 
         let socket = SessionSocket()
@@ -514,14 +514,14 @@ private actor RecordingTools: MiniCPMToolExecuting {
         }
         #expect(await session.isVisualFrameStale == false)
 
-        // 同一应用内切换不同窗口（Notes#笔记A -> Notes#笔记B）且截图失败 -> 旧缓存立刻失效，
-        // 跳过发送旧图并阻断依赖视觉的桌面动作；且本地 stop() 依然可即时停止。
-        screen.setState(fail: false, appID: "com.apple.Notes#笔记A")
+        // 同一应用内同名窗口（Notes#未命名#win1 -> Notes#未命名#win2）且截图失败，
+        // 以及读取窗口身份失败返回 nil（fail-closed），均必须令旧缓存失效、阻断视觉动作，且本地 stop 立即生效。
+        screen.setState(fail: false, appID: "com.apple.Notes#未命名#win1")
         try await waitUntil {
             input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
             return await session.isVisualFrameStale == false
         }
-        screen.setState(fail: true, appID: "com.apple.Notes#笔记B")
+        screen.setState(fail: true, appID: "com.apple.Notes#未命名#win2")
         try await waitUntil {
             input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
             return await session.isVisualFrameStale == true
@@ -537,22 +537,112 @@ private actor RecordingTools: MiniCPMToolExecuting {
         }
         #expect(await tools.calls.isEmpty)
 
-        // 恢复抓帧后清除 visualStale 并恢复发送新帧，后续操作正常放行；最后验证本地 stop 立即收尾。
-        screen.setState(fail: false, appID: "com.apple.Notes#笔记B")
+        // 恢复抓帧后清除 visualStale，再测试窗口身份读取失败（nil）时 fail-closed 立即失效缓存。
+        screen.setState(fail: false, appID: "com.apple.Notes#未命名#win2")
+        try await waitUntil {
+            input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
+            return await session.isVisualFrameStale == false
+        }
+        screen.setState(fail: true, appID: nil)
+        try await waitUntil {
+            input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
+            return await session.isVisualFrameStale == true
+        }
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_nil_id","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"点删除\"}"}}"#)
+        try await waitUntil {
+            socket.sent().contains { $0.contains("tc_nil_id") && $0.contains("visual_stale") }
+        }
+        #expect(await tools.calls.isEmpty)
+
+        // 恢复后放行一次，最后验证在截图失败态下本地 stop() 立即收尾。
+        screen.setState(fail: false, appID: "com.apple.Notes#未命名#win2")
         try await waitUntil {
             input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
             return await session.isVisualFrameStale == false
         }
         socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_fresh","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"点保存\"}"}}"#)
         try await waitUntil { await tools.calls.count == 1 }
-        // 再次进入截图失败态，验证本地 stop() 不受阻、立即结束会话。
-        screen.setState(fail: true, appID: "com.apple.Notes#笔记C")
+        screen.setState(fail: true, appID: "com.apple.Notes#未命名#win3")
         try await waitUntil {
             input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
             return await session.isVisualFrameStale == true
         }
         await session.stop()
         #expect(await session.isVisualFrameStale == false)
+    }
+
+    @Test func stopOrTakeoverDuringOverlayShowPreventsToolDispatch() async throws {
+        // 第三轮 P1·02：用可暂停模拟浮层卡住 show(.acting)，分别测试 stop() 与 recordUserTakeover() 后释放浮层，
+        // 断言执行器调用次数严格为 0！
+        actor BlockingOverlay: Overlay {
+            private var actingStarted = false
+            private var releaseActing: CheckedContinuation<Void, Never>?
+            func show(state: AgentState, detail: String?) async {
+                if state == .acting {
+                    actingStarted = true
+                    await withCheckedContinuation { releaseActing = $0 }
+                }
+            }
+            func isActingBlocked() -> Bool { actingStarted }
+            func resumeActing() { releaseActing?.resume(); releaseActing = nil }
+            func highlight(_ rect: Rect, style: HighlightStyle) async {}
+            func showPointerIntent(at point: Point) async {}
+            func requestConfirmation(_ request: ConfirmationRequest) async -> Bool { false }
+            func hide() async {}
+        }
+
+        // 子场景 A：浮层 show(.acting) 卡住期间触发接管，再释放浮层 -> 执行器调用 0 次。
+        do {
+            let socket = SessionSocket()
+            socket.enqueue(#"{"type":"session.created","session_id":"sess_ov_takeover"}"#)
+            let overlay = BlockingOverlay()
+            let tools = RecordingTools()
+            var settings = MiniCPMRealtimeSettings()
+            settings.mode = .audio
+            settings.generateAudio = false
+            let session = MiniCPMRealtimeSession(
+                settings: settings,
+                apiKey: Secret("fixture-key"),
+                dependencies: .init(audioInput: FakeAudioInput(staysOpen: true), audioOutput: FakeAudioOutput(), tools: tools, overlay: overlay),
+                locale: "zh-CN",
+                paceUnits: false,
+                open: { _ in socket }
+            )
+            try await session.start()
+            socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_ov1","call":{"name":"insert_text_at_cursor","arguments":"{\"text\":\"绝不能写入\"}"}}"#)
+            try await waitUntil { await overlay.isActingBlocked() }
+            await session.recordUserTakeover()
+            await overlay.resumeActing()
+            for _ in 0..<40 { await Task.yield() }
+            #expect(await tools.calls.isEmpty)
+            await session.stop()
+        }
+
+        // 子场景 B：浮层 show(.acting) 卡住期间调用 stop()，再释放浮层 -> 执行器调用 0 次。
+        do {
+            let socket = SessionSocket()
+            socket.enqueue(#"{"type":"session.created","session_id":"sess_ov_stop"}"#)
+            let overlay = BlockingOverlay()
+            let tools = RecordingTools()
+            var settings = MiniCPMRealtimeSettings()
+            settings.mode = .audio
+            settings.generateAudio = false
+            let session = MiniCPMRealtimeSession(
+                settings: settings,
+                apiKey: Secret("fixture-key"),
+                dependencies: .init(audioInput: FakeAudioInput(staysOpen: true), audioOutput: FakeAudioOutput(), tools: tools, overlay: overlay),
+                locale: "zh-CN",
+                paceUnits: false,
+                open: { _ in socket }
+            )
+            try await session.start()
+            socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_ov2","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"打开计算器\"}"}}"#)
+            try await waitUntil { await overlay.isActingBlocked() }
+            await session.stop()
+            await overlay.resumeActing()
+            for _ in 0..<40 { await Task.yield() }
+            #expect(await tools.calls.isEmpty)
+        }
     }
 }
 

@@ -344,9 +344,12 @@ public actor MiniCPMRealtimeSession {
         guard let client else { return }
         var frame: Data?
         if settings.mode == .omni {
+            // 若处于截图失败/过期状态，不再积压旧音频，防止恢复抓帧后把断帧期间的旧语音事后重放。
+            if visualStale {
+                pendingSamples.removeAll(keepingCapacity: true)
+            }
             guard let freshFrame = try await nextJPEG() else {
-                // 全模态模式下若截图失败且缓存画面已过期或窗口已切换，跳过发送旧帧并保持会话在线，
-                // 同时 visualStale 置 true 阻断依赖视觉的桌面动作，等待恢复采集新帧。
+                pendingSamples.removeAll(keepingCapacity: true)
                 return
             }
             frame = freshFrame
@@ -369,6 +372,7 @@ public actor MiniCPMRealtimeSession {
         guard let screen = dependencies.screen else {
             throw CPMDiveError.invalidInput("Omni mode needs a screen source")
         }
+        let hasFrontIdentityProvider = (dependencies.frontAppID != nil)
         let currentAppID = await dependencies.frontAppID?()
         let configuration = CaptureConfiguration(
             display: nil,
@@ -383,6 +387,7 @@ public actor MiniCPMRealtimeSession {
         let now = ContinuousClock.now
         do {
             let captured = try await screen.capture(configuration)
+            guard running, !Task.isCancelled else { return nil }
             if captured.image.mimeType == "image/jpeg", !captured.image.data.isEmpty {
                 lastJPEG = (data: captured.image.data, capturedAt: now, appID: currentAppID)
                 visualStale = false
@@ -390,10 +395,15 @@ public actor MiniCPMRealtimeSession {
             }
         } catch {
             guard running, !Task.isCancelled else { return nil }
-            // 截图失败时仅允许在 TTL 内且前台应用未切换时短暂复用，否则立即失效并标记 visualStale。
+            // 截图失败时仅允许在 TTL 内且前台窗口身份明确一致时短暂复用；若身份读取失败（nil）则 fail-closed 立即失效。
             if let cached = lastJPEG {
                 let fresh = (now - cached.capturedAt) <= dependencies.frameMaxAge
-                let sameApp = (currentAppID == nil || cached.appID == nil || currentAppID == cached.appID)
+                let sameApp: Bool
+                if hasFrontIdentityProvider {
+                    sameApp = (currentAppID != nil && cached.appID != nil && currentAppID == cached.appID)
+                } else {
+                    sameApp = true
+                }
                 if fresh, sameApp {
                     return cached.data
                 }
@@ -408,7 +418,12 @@ public actor MiniCPMRealtimeSession {
         guard running, !Task.isCancelled else { return nil }
         if let cached = lastJPEG {
             let fresh = (now - cached.capturedAt) <= dependencies.frameMaxAge
-            let sameApp = (currentAppID == nil || cached.appID == nil || currentAppID == cached.appID)
+            let sameApp: Bool
+            if hasFrontIdentityProvider {
+                sameApp = (currentAppID != nil && cached.appID != nil && currentAppID == cached.appID)
+            } else {
+                sameApp = true
+            }
             if fresh, sameApp {
                 return cached.data
             }
@@ -564,6 +579,16 @@ public actor MiniCPMRealtimeSession {
             return
         }
         await dependencies.overlay?.show(state: .acting, detail: toolBadge(for: call))
+        // 关键修补（第三轮 P1·02）：await 浮层返回后、真正派发执行器前再次复检运行状态、取消标志、任务代次、接管与画面状态！
+        guard running, !Task.isCancelled else { return }
+        if isMutating, (pausedByUserTakeover || expectedGeneration != actionGeneration) {
+            await replyUserInterrupted(id: call.id)
+            return
+        }
+        if isMutating, settings.mode == .omni, visualStale {
+            await replyVisualStale(id: call.id)
+            return
+        }
         let result = await dependencies.tools.execute(call)
         if result.contains("\"user_interrupted\"") {
             await recordUserTakeover(exceptCallID: call.id)

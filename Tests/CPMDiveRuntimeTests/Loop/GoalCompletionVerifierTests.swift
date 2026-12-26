@@ -237,4 +237,44 @@ struct GoalCompletionVerifierTests {
         #expect(MiniCPMDesktopTools.taskID(from: #"{"request":"继续写入","task_id":"t05"}"#) == "t05")
         #expect(MiniCPMDesktopTools.taskID(from: #"{"request":"打开备忘录写另一条"}"#) == nil)
     }
+
+    @Test func taskRegistryRejectsExpiredAndReplaysCompletedWithoutReExecuting() async {
+        // 第三轮 P1·05：先验 task_id 再选路径；未知/过期拒绝，已完成跨两次调用幂等重放，不增加底层执行次数。
+        let registry = MiniCPMTaskRegistry()
+
+        // 1. 未知/过期 ID 直接拒绝，绝不创建新任务。
+        let unknown = await registry.begin(resumeTaskID: "expired_99")
+        #expect(unknown == .rejectedUnknown(taskID: "expired_99"))
+
+        // 2. 不带 ID 正常创建新任务；执行中重放返回 alreadyRunning。
+        let first = await registry.begin(resumeTaskID: nil)
+        guard case let .startNew(id1) = first else {
+            Issue.record("Expected startNew, got \(first)")
+            return
+        }
+        #expect(await registry.begin(resumeTaskID: id1) == .alreadyRunning(taskID: id1))
+
+        // 3. 标记暂停后再带同 ID 恢复，带回已完成步骤。
+        await registry.markPaused(taskID: id1, completedSteps: ["open Notes", "press cmd+n"])
+        #expect(await registry.begin(resumeTaskID: id1) == .resumePaused(taskID: id1, completedSteps: ["open Notes", "press cmd+n"]))
+
+        // 4. 完成后保留终态，即使换一个 tool_call_id 再次重放也幂等返回最近结果，绝不从头执行。
+        await registry.markTerminal(taskID: id1, payload: ["status": "done", "result": "wrote once"])
+        let replay = await registry.begin(resumeTaskID: id1)
+        #expect(replay == .replayTerminal(taskID: id1, payload: ["task_id": id1, "status": "done", "result": "wrote once"]))
+
+        // 5. 新请求不带 task_id 仍能正常开启全新任务。
+        let second = await registry.begin(resumeTaskID: nil)
+        guard case let .startNew(id2) = second else {
+            Issue.record("Expected second startNew, got \(second)")
+            return
+        }
+        #expect(id2 != id1)
+
+        // 第三轮 P2·01/04：快捷入口专用处理器返回失败/取消/未核实，终态分类必须与文案一致，绝不误标 completed。
+        #expect(SessionCoordinator.classifyTurnOutcome(detail: "failed", blockReason: "exit 1", unverifiedReason: nil) == .failed("exit 1"))
+        #expect(SessionCoordinator.classifyTurnOutcome(detail: "cancelled", blockReason: nil, unverifiedReason: nil) == .cancelled)
+        #expect(SessionCoordinator.classifyTurnOutcome(detail: "unverified", blockReason: nil, unverifiedReason: "partial") == .unverified("partial"))
+        #expect(SessionCoordinator.classifyTurnOutcome(detail: "web-research-done", blockReason: nil, unverifiedReason: nil) == .completed)
+    }
 }

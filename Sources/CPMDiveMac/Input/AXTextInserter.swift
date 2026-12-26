@@ -162,23 +162,87 @@ public final class AXTextInserter: TextInserter, Sendable {
     }
 
     /// Inserts or replaces text at the current focused element in the frontmost external app.
-    /// Never writes into password fields, password managers, or Versailles itself.
+    /// 多格式无损剪贴板快照：完整备份所有 `NSPasteboardItem` 的全部数据类型（含图片、富文本、文件 URL 或空剪贴板），
+    /// 避免粘贴辅助流程覆盖丢失非纯文本剪贴板内容。
+    public struct ClipboardSnapshot: Equatable, Sendable {
+        public struct ItemData: Equatable, Sendable {
+            public var representations: [(typeRawValue: String, data: Data)]
+
+            public init(representations: [(typeRawValue: String, data: Data)]) {
+                self.representations = representations
+            }
+
+            public static func == (lhs: ItemData, rhs: ItemData) -> Bool {
+                guard lhs.representations.count == rhs.representations.count else { return false }
+                for (a, b) in zip(lhs.representations, rhs.representations) {
+                    if a.typeRawValue != b.typeRawValue || a.data != b.data { return false }
+                }
+                return true
+            }
+        }
+
+        public var items: [ItemData]
+
+        public init(items: [ItemData]) {
+            self.items = items
+        }
+
+        @MainActor
+        public static func capture(from pasteboard: NSPasteboard) -> ClipboardSnapshot {
+            let captured: [ItemData] = (pasteboard.pasteboardItems ?? []).compactMap { item in
+                let reps: [(String, Data)] = item.types.compactMap { type in
+                    guard let data = item.data(forType: type) else { return nil }
+                    return (type.rawValue, data)
+                }
+                return reps.isEmpty ? nil : ItemData(representations: reps)
+            }
+            return ClipboardSnapshot(items: captured)
+        }
+
+        @MainActor
+        public func restore(to pasteboard: NSPasteboard) {
+            pasteboard.clearContents()
+            guard !items.isEmpty else { return }
+            let restoredItems: [NSPasteboardItem] = items.map { itemData in
+                let item = NSPasteboardItem()
+                for rep in itemData.representations {
+                    item.setData(rep.data, forType: NSPasteboard.PasteboardType(rep.typeRawValue))
+                }
+                return item
+            }
+            pasteboard.writeObjects(restoredItems)
+        }
+    }
+
+    /// 直接光标写入的详细结果：区分已核实写入、未核实（目标控件不支持回读）与失败。
+    public enum DirectInsertResult: Equatable, Sendable {
+        case inserted
+        case unverified
+        case failed
+    }
+
+    /// Never writes into password fields, password managers, or CPM DIVE itself.
     /// When `allowTerminal` is false, terminal emulators are also refused to avoid unintended command execution.
-    /// Prefers direct `AXSelectedText` insertion; falls back to pasteboard + ⌘V for Electron/web views.
+    /// Prefers direct `AXSelectedText` insertion; falls back to lossless-clipboard + ⌘V for Electron/web views.
     @MainActor
     public static func insertAtCurrentFocus(_ text: String, allowTerminal: Bool = true, expectedPID: pid_t? = nil) -> Bool {
-        guard !text.isEmpty, AXIsProcessTrusted() else { return false }
+        insertAtCurrentFocusDetailed(text, allowTerminal: allowTerminal, expectedPID: expectedPID) == .inserted
+    }
+
+    @MainActor
+    public static func insertAtCurrentFocusDetailed(_ text: String, allowTerminal: Bool = true, expectedPID: pid_t? = nil) -> DirectInsertResult {
+        guard !text.isEmpty, AXIsProcessTrusted() else { return .failed }
         guard let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
-            return false
+            return .failed
         }
         let targetPID = front.processIdentifier
         if let expectedPID, targetPID != expectedPID {
-            return false
+            return .failed
         }
         let bundleID = front.bundleIdentifier
-        if bundleID.map(KnownApplications.isPasswordManager) == true { return false }
-        if !allowTerminal, KnownApplications.isTerminal(bundleID) { return false }
+        if bundleID.map(KnownApplications.isPasswordManager) == true { return .failed }
+        if !allowTerminal, KnownApplications.isTerminal(bundleID) { return .failed }
         let appElement = AXUIElementCreateApplication(targetPID)
         AXUIElementSetMessagingTimeout(appElement, 0.15)
         var focusedWindowRef: CFTypeRef?
@@ -189,20 +253,20 @@ public final class AXTextInserter: TextInserter, Sendable {
             return string(win, kAXTitleAttribute)
         }()
         var focusedElement: AXUIElement?
-        var beforeValueLength: Int?
+        var beforeValue: String?
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
            let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
             let focused = unsafeDowncast(focusedRef as AnyObject, to: AXUIElement.self)
             focusedElement = focused
             AXUIElementSetMessagingTimeout(focused, 0.15)
-            beforeValueLength = string(focused, kAXValueAttribute)?.count
+            beforeValue = string(focused, kAXValueAttribute)
             let refusal = AXTextInsertionPolicy.refusal(
                 bundleID: bundleID,
                 role: string(focused, kAXRoleAttribute),
                 subrole: string(focused, kAXSubroleAttribute)
             )
-            if case .secureField = refusal { return false }
+            if case .secureField = refusal { return .failed }
             // 多行长文本写入备忘录等富文本编辑器时，AXSelectedText 容易丢换行或截断，改走下方剪贴板 ⌘V 一次性完整粘贴。
             let preferPasteboardForRichMultiline = (bundleID == "com.apple.Notes") && (text.contains("\n") || text.count > 300)
             if refusal == nil, !preferPasteboardForRichMultiline {
@@ -210,18 +274,16 @@ public final class AXTextInserter: TextInserter, Sendable {
                 if AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute as CFString, &settable) == .success,
                    settable.boolValue,
                    AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success {
-                    // 回读焦点元素确认内容确实落盘（若控件可读 AXValue 且写入前长度可读）。
-                    if let beforeLen = beforeValueLength,
-                       let afterLen = string(focused, kAXValueAttribute)?.count,
-                       afterLen == beforeLen {
-                        return false
+                    // 按完整正文变化比对（而非仅比长度），彻底解决等长替换误报失败。
+                    if let afterValue = string(focused, kAXValueAttribute) {
+                        return Self.verifyDirectValueChange(before: beforeValue, after: afterValue, insertedText: text)
                     }
-                    return true
+                    return .unverified
                 }
             }
         }
         // Fallback for web/Electron editors where AXSelectedText is not directly settable.
-        // 写入剪贴板与发送 ⌘V 前再次绑定前台进程、窗口标题与剪贴板版本，防止切窗/切笔记瞬间把文本粘进错误目标。
+        // 写入剪贴板与发送 ⌘V 前再次绑定前台进程、窗口标题与剪贴板版本，并做多格式无损备份（保留图片/文件/空剪贴板）。
         func matchesFrontTarget() -> Bool {
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else { return false }
             if let initialWindowTitle {
@@ -235,10 +297,10 @@ public final class AXTextInserter: TextInserter, Sendable {
             return true
         }
         guard matchesFrontTarget() else {
-            return false
+            return .failed
         }
         let pasteboard = NSPasteboard.general
-        let previousText = pasteboard.string(forType: .string)
+        let snapshot = ClipboardSnapshot.capture(from: pasteboard)
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         let ourChangeCount = pasteboard.changeCount
@@ -247,11 +309,10 @@ public final class AXTextInserter: TextInserter, Sendable {
               let source = CGEventSource(stateID: .combinedSessionState),
               let vDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
               let vUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false) else {
-            if let previousText, pasteboard.changeCount == ourChangeCount {
-                pasteboard.clearContents()
-                pasteboard.setString(previousText, forType: .string)
+            if pasteboard.changeCount == ourChangeCount {
+                snapshot.restore(to: pasteboard)
             }
-            return false
+            return .failed
         }
         vDown.flags = .maskCommand
         vUp.flags = .maskCommand
@@ -259,24 +320,37 @@ public final class AXTextInserter: TextInserter, Sendable {
         vUp.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
         vDown.post(tap: .cghidEventTap)
         vUp.post(tap: .cghidEventTap)
-        // 若焦点控件可读 AXValue，短等 80ms 回读确认长度确实增长，避免静默空粘贴误报成功。
-        var verified = true
-        if let focusedElement, let beforeLen = beforeValueLength {
+        // 若焦点控件可读 AXValue，短等 80ms 回读比对内容变化；不可读时诚实返回 .unverified 而非默认成功。
+        let outcome: DirectInsertResult
+        if let focusedElement, beforeValue != nil {
             usleep(80_000)
-            if let afterLen = string(focusedElement, kAXValueAttribute)?.count, afterLen <= beforeLen {
-                verified = false
+            if let afterValue = string(focusedElement, kAXValueAttribute) {
+                outcome = Self.verifyDirectValueChange(before: beforeValue, after: afterValue, insertedText: text)
+            } else {
+                outcome = .unverified
+            }
+        } else {
+            outcome = .unverified
+        }
+        // 延迟 250ms 后，仅当用户期间没有新复制内容（changeCount 未变）才无损还原原剪贴板。
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) {
+            let pb = NSPasteboard.general
+            if pb.changeCount == ourChangeCount {
+                snapshot.restore(to: pb)
             }
         }
-        // 延迟 250ms 后，仅当用户期间没有新复制内容（changeCount 未变）才恢复原剪贴板。
-        if let previousText {
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250)) {
-                let pb = NSPasteboard.general
-                if pb.changeCount == ourChangeCount {
-                    pb.clearContents()
-                    pb.setString(previousText, forType: .string)
-                }
-            }
+        return outcome
+    }
+
+    /// 核对直接写入/等长替换后的文本内容变化：不再只比长度，等长替换（如 "abc" -> "xyz"）可准确识别为成功。
+    public static func verifyDirectValueChange(before: String?, after: String, insertedText: String) -> DirectInsertResult {
+        if let before, after == before {
+            return .failed
         }
-        return verified
+        let sample = String(insertedText.prefix(min(24, insertedText.count)))
+        if !sample.isEmpty, after.contains(sample) {
+            return .inserted
+        }
+        return .unverified
     }
 }

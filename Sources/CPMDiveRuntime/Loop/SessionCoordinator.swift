@@ -145,8 +145,8 @@ public actor SessionCoordinator {
         /// What the microphone says of words heard while this Mac had an output open, by when each one was said
         /// (`Transcript.wordTimes`). Only asked of words nobody measured yet. Nil: nobody can tell.
         public var measureVoice: (@Sendable (_ words: String, _ times: [UInt64]) async -> MeasuredVoice?)?
-        /// 可选的端到端「网页调研采集 → 强模型整理 → 写入备忘录」处理回调；返回 nil 时回退常规规划器。
-        public var webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> String?)?
+        /// 可选的专用任务管道回调（网页调研写备忘录、受控终端等）；返回结构化状态与文案，仅未匹配时返回 nil。
+        public var webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> DedicatedTaskResult?)?
         /// 可选的第二级强模型完成验收回调（仅复杂多步任务触发，用于拦截视觉/状态未完成的假 `done`）。
         public var completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)?
 
@@ -168,7 +168,7 @@ public actor SessionCoordinator {
             mediaPlayback: (any MediaPlaybackProbing)? = nil,
             recentRequest: RecentRequest = RecentRequest(),
             measureVoice: (@Sendable (_ words: String, _ times: [UInt64]) async -> MeasuredVoice?)? = nil,
-            webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> String?)? = nil,
+            webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> DedicatedTaskResult?)? = nil,
             completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)? = nil
         ) {
             self.router = router
@@ -2347,7 +2347,8 @@ public actor SessionCoordinator {
             confidence: 1,
             startedAt: now,
             updatedAt: now,
-            providerID: "web-research-nav"
+            providerID: FastPathEngine.typedProviderID,
+            origin: .typed
         )
         let subTurnID = UUID()
         let subGen = activeTurnGeneration
@@ -2411,19 +2412,43 @@ public actor SessionCoordinator {
             return conversation
         }
         let answeredText = continuedQuestion == nil ? transcript.text : requestText + "\n" + transcript.text
-        // 若命中端到端「网页调研→整理→写入备忘录」管道，直接走高速闭环，避免规划器反复盲点或只写少量摘要。
+        // 若命中端到端专用管道（网页调研写备忘录 / 受控终端），按其真实状态落盘终态，绝不把失败/取消/未核实记成 completed。
         if continuedQuestion == nil, !pausesPlayer, !inWebResearchNavigation,
            let handler = dependencies.webResearchHandler {
             let locale = transcript.locale
             let navTranscriptLocale = locale
-            let resultMessage = await handler(transcript.text, locale) { [weak self] navGoal in
+            let result = await handler(transcript.text, locale) { [weak self] navGoal in
                 guard let self else { return }
                 await self.runWebResearchNavigation(navGoal, locale: navTranscriptLocale)
             }
-            if let resultMessage, !resultMessage.isEmpty {
+            if let result {
                 guard !Task.isCancelled, activeTurnGeneration == generation else { return }
-                await dependencies.overlay.showAnswer(resultMessage, isComplete: true)
-                await emitTiming(stage: .turnFinished, detail: "web-research-done")
+                let detail: String
+                switch result.outcome {
+                case .completed:
+                    detail = "web-research-done"
+                case .answered:
+                    detail = "answered"
+                case .stepLimitReached:
+                    detail = "limit"
+                case let .blocked(reason):
+                    lastTurnVerificationBlockReason = reason ?? result.message
+                    detail = "blocked"
+                case let .unverified(reason):
+                    lastTurnVerificationUnverifiedReason = reason ?? result.message
+                    detail = "unverified"
+                case .cancelled:
+                    detail = "cancelled"
+                case let .failed(reason):
+                    lastTurnVerificationBlockReason = reason ?? result.message
+                    detail = "failed"
+                case .noAction:
+                    detail = "nothing-done"
+                }
+                if !result.message.isEmpty {
+                    await dependencies.overlay.showAnswer(result.message, isComplete: true)
+                }
+                await emitTiming(stage: .turnFinished, detail: detail)
                 await transition(to: .idle, detail: nil, expectedGeneration: generation)
                 return
             }

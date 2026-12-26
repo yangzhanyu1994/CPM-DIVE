@@ -453,6 +453,106 @@ public enum SessionTurnOutcome: Equatable, Sendable {
     case noAction
 }
 
+/// 专用管道（网页调研写备忘录、受控终端等）返回给 `SessionCoordinator` 的结构化结果，
+/// 保证快捷入口的界面文案与协调器内部 `lastTurnOutcome` 终态 100% 一致，绝不把失败/取消/未核实记作完成。
+public struct DedicatedTaskResult: Equatable, Sendable {
+    public var outcome: SessionTurnOutcome
+    public var message: String
+
+    public init(outcome: SessionTurnOutcome, message: String) {
+        self.outcome = outcome
+        self.message = message
+    }
+}
+
+/// 实时多步与专用任务（网页写笔记 / 终端 / 普通规划）共用的幂等任务注册表：
+/// 1. 在路由到任何执行路径之前先核验 `resumeTaskID`；
+/// 2. 仅无 `task_id` 才分配新任务；
+/// 3. 未知/过期 `task_id` 明确拒绝；执行中返回 `in_progress`；已完成/终结的 `task_id` 保留最近结果并幂等重放，绝不从头重复执行。
+public actor MiniCPMTaskRegistry {
+    public enum DispatchDecision: Equatable, Sendable {
+        case startNew(taskID: String)
+        case resumePaused(taskID: String, completedSteps: [String])
+        case alreadyRunning(taskID: String)
+        case replayTerminal(taskID: String, payload: [String: String])
+        case rejectedUnknown(taskID: String)
+    }
+
+    private enum Entry {
+        case running(completedSteps: [String])
+        case paused(completedSteps: [String])
+        case terminal(payload: [String: String])
+    }
+
+    private var entries: [String: Entry] = [:]
+    private var order: [String] = []
+    private let maxEntries: Int
+
+    public init(maxEntries: Int = 64) {
+        self.maxEntries = max(8, maxEntries)
+    }
+
+    /// 路由前唯一准入检查：先校验 `resumeTaskID`，再决定是否允许进入下游执行路径。
+    public func begin(resumeTaskID: String?) -> DispatchDecision {
+        if let rawID = resumeTaskID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawID.isEmpty {
+            guard let existing = entries[rawID] else {
+                return .rejectedUnknown(taskID: rawID)
+            }
+            switch existing {
+            case .running:
+                return .alreadyRunning(taskID: rawID)
+            case let .paused(steps):
+                entries[rawID] = .running(completedSteps: steps)
+                return .resumePaused(taskID: rawID, completedSteps: steps)
+            case let .terminal(payload):
+                return .replayTerminal(taskID: rawID, payload: payload)
+            }
+        }
+        let newID = String(UUID().uuidString.prefix(8))
+        entries[newID] = .running(completedSteps: [])
+        order.append(newID)
+        evictIfNeeded()
+        return .startNew(taskID: newID)
+    }
+
+    /// 标记任务因保活让出而暂停，保留已完成步骤供下一次显式携带相同 `task_id` 时续跑。
+    public func markPaused(taskID: String, completedSteps: [String]) {
+        entries[taskID] = .paused(completedSteps: Array(completedSteps.suffix(12)))
+    }
+
+    /// 标记任务已到达终态（成功/失败/取消/阻塞/未核实），保留结果供重放时直接幂等返回而不重跑。
+    public func markTerminal(taskID: String, payload: [String: String]) {
+        var stored = payload
+        stored["task_id"] = taskID
+        entries[taskID] = .terminal(payload: stored)
+    }
+
+    /// 显式停止会话时仅把仍在执行中的任务记为已取消终态（保留记录防重放，不清空历史终态）。
+    public func cancelAllRunning() {
+        for (id, entry) in entries {
+            if case let .running(steps) = entry {
+                entries[id] = .terminal(payload: [
+                    "task_id": id,
+                    "status": "cancelled",
+                    "completed_steps": steps.joined(separator: "; "),
+                    "message": "Task was stopped by the user; do NOT restart automatically.",
+                ])
+            }
+        }
+    }
+
+    private func evictIfNeeded() {
+        while order.count > maxEntries {
+            let oldest = order.removeFirst()
+            if case .running = entries[oldest] {
+                order.append(oldest)
+                break
+            }
+            entries.removeValue(forKey: oldest)
+        }
+    }
+}
+
 /// 统一实时桌面工具回合的最终结果判定，确保界面、语音和工具返回对同一任务 ID 使用同一结论，
 /// 杜绝“前面步骤成功、末尾写入失败或达到步数上限却先报 done”以及“让出后无进度信息导致重复新建/写入”。
 public enum MiniCPMToolOutcomeEvaluator: Sendable {

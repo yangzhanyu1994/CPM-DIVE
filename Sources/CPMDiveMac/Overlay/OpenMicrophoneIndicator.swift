@@ -171,10 +171,16 @@ public final class OpenMicrophoneIndicator {
         let end: () -> Void
 
         var body: some View {
-            Button(action: end) { Color.clear.contentShape(Capsule()) }
-                .buttonStyle(.plain)
-                .onHover { pointer.over = $0 }
-                .accessibilityLabel(WakeSettingsText.followUpIndicator())
+            // macOS 透明非激活 NSPanel 中 Color.clear 会被 WindowServer 穿透忽略点击，
+            // 使用极低不透明度（0.001）确保视觉透明的同时 100% 接收点击立即关闭麦克风窗口。
+            Button(action: end) {
+                Color.white.opacity(0.001)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .onHover { pointer.over = $0 }
+            .accessibilityLabel(WakeSettingsText.followUpIndicator())
         }
     }
 

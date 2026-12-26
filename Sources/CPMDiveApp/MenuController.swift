@@ -15,6 +15,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let activate = NSMenuItem(title: appText("Ativar demonstração", "Start Demo", chinese: "开始演示"), action: #selector(toggle), keyEquivalent: "")
     private let listen = NSMenuItem(title: appText("Ativar escuta", "Start Listening", chinese: "开始聆听"), action: #selector(toggleListening), keyEquivalent: "")
     private let minicpmItem = NSMenuItem(title: appText("Conversa MiniCPM-o 5.5", "MiniCPM-o 5.5 Live", chinese: "MiniCPM-o 5.5 实时对话"), action: #selector(toggleMiniCPM), keyEquivalent: "")
+    private let resumeControlItem = NSMenuItem(title: appText("Retomar controle", "Resume Desktop Control", chinese: "恢复桌面操控"), action: #selector(resumeMiniCPMControl), keyEquivalent: "")
     /// Calling by voice is on and cannot work: what is missing. The click shows it in Ajustes.
     private let notListening = NSMenuItem(title: "", action: #selector(voiceSettings), keyEquivalent: "")
     private let notListeningLine = NSMenuItem.separator()
@@ -76,10 +77,13 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         listen.target = self
         minicpmItem.target = self
+        resumeControlItem.target = self
+        resumeControlItem.isHidden = true
         activate.target = self
         menu.addItem(listen)
         menu.addItem(withTitle: appText("Digitar comando…", "Type a Command…", chinese: "输入指令…"), action: #selector(typeCommand), keyEquivalent: "").target = self
         menu.addItem(minicpmItem)
+        menu.addItem(resumeControlItem)
         menu.addItem(.separator())
         menu.addItem(withTitle: appText("Ajustes…", "Settings…", chinese: "设置…"), action: #selector(preferences), keyEquivalent: ",").target = self
         menu.addItem(withTitle: FailureReportStrings.reportAction() + "…",
@@ -104,6 +108,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         app.retryRequested = { [weak self] in
             guard let self else { return }
+            if app.isMiniCPMLive, app.isMiniCPMPausedByTakeover {
+                Task { await self.app.resumeMiniCPMDesktopControl() }
+                return
+            }
             if demo != nil { start() } else { toggleListening() }
         }
         updateIcon(.idle)
@@ -304,6 +312,7 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         minicpmItem.title = app.isMiniCPMLive
             ? appText("Parar MiniCPM-o 5.5", "Stop MiniCPM-o 5.5", chinese: "停止 MiniCPM-o 5.5 对话")
             : appText("Conversa MiniCPM-o 5.5", "MiniCPM-o 5.5 Live", chinese: "MiniCPM-o 5.5 实时对话")
+        resumeControlItem.isHidden = !(app.isMiniCPMLive && app.isMiniCPMPausedByTakeover)
     }
 
     /// Said once. The click on it comes after the menu closes.
@@ -335,6 +344,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard configured else { preferences(); return }
         app.model.notice = nil
         app.toggleMiniCPMDirect()
+    }
+
+    @objc private func resumeMiniCPMControl() {
+        Task { await app.resumeMiniCPMDesktopControl() }
     }
 
     private func updateIcon(_ state: AgentState) {

@@ -493,7 +493,7 @@ public struct SessionAssembly: Sendable {
             names: { WakePhraseDetector(settings: .load()) }, diagnostics: { ShortcutTrace.log($0) },
             hostTime: { EngineAudioInput.hostTimeNanos() }, onCommand: { [tail] in tail.begin() })
         let researchOverlay = overlay
-        let webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> String?)?
+        let webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> DedicatedTaskResult?)?
         let completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)?
         if let generator = (router as? TextGeneratorProviding)?.textGenerator {
             webResearchHandler = { @Sendable request, locale, navigate in
@@ -507,8 +507,15 @@ public struct SessionAssembly: Sendable {
                         },
                         navigateToTargetPage: navigate
                     )
-                    // 已由专用管道接管处理（无论成功、取消、未核实或失败），均直接返回结论，绝不穿透重跑导致重复写入。
-                    return outcome.message
+                    // 返回精确状态与文案，避免取消/未核实/失败被协调器记作 completed。
+                    let turnOutcome: SessionTurnOutcome
+                    switch outcome.status {
+                    case .succeeded: turnOutcome = .completed
+                    case .cancelled: turnOutcome = .cancelled
+                    case .unverified: turnOutcome = .unverified(outcome.message)
+                    case .failed: turnOutcome = .failed(outcome.message)
+                    }
+                    return DedicatedTaskResult(outcome: turnOutcome, message: outcome.message)
                 }
                 if ShellTaskPipeline.matches(request) {
                     let outcome = await ShellTaskPipeline.run(
@@ -517,8 +524,19 @@ public struct SessionAssembly: Sendable {
                         overlay: researchOverlay,
                         locale: locale
                     )
-                    // 仅当真正未匹配时才交给下一条路径；已启动执行后即使超时/非零退出/取消也必须原地结束，严禁重复执行。
-                    return outcome.status == .unmatched ? nil : outcome.message
+                    // 仅当真正未匹配时才返回 nil 交给下一路径；其余状态均原样上报终态，严禁重跑或误标完成。
+                    switch outcome.status {
+                    case .unmatched:
+                        return nil
+                    case .succeeded:
+                        return DedicatedTaskResult(outcome: .completed, message: outcome.message)
+                    case .blocked:
+                        return DedicatedTaskResult(outcome: .blocked(outcome.message), message: outcome.message)
+                    case .cancelled:
+                        return DedicatedTaskResult(outcome: .cancelled, message: outcome.message)
+                    case .timedOut, .failed, .planFailed:
+                        return DedicatedTaskResult(outcome: .failed(outcome.message), message: outcome.message)
+                    }
                 }
                 return nil
             }

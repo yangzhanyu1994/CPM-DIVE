@@ -61,8 +61,10 @@ final class AppComposition {
     private var minicpmReconnectTask: Task<Void, Never>?
     private var minicpmPipelineTask: Task<WebResearchToNotesPipeline.Outcome, Never>?
     private var minicpmShellTask: Task<ShellTaskPipeline.Outcome, Never>?
-    /// 仅按显式 `task_id` 索引尚未结束的桌面任务进度（绝不靠相似请求文本模糊继承旧进度）。
-    private var minicpmInFlightTasks: [String: [String]] = [:]
+    /// 幂等任务注册表：先校验 `task_id` 再路由到网页写笔记 / 终端 / 常规规划，杜绝过期或已完成 ID 重复执行。
+    private let minicpmTaskRegistry = MiniCPMTaskRegistry()
+    /// 供菜单栏与浮窗展示“恢复桌面操控”明确入口的状态镜像。
+    var isMiniCPMPausedByTakeover = false
     private var minicpmLive = false
     private var minicpmWakeClaimed = false
     private var minicpmUserStopped = false
@@ -483,6 +485,12 @@ final class AppComposition {
                 settled()
                 return
             }
+            // 主任务/实时会话/状态浮窗活跃期间绝不叠出第二个「请讲」语音窗口，保持单浮窗清爽体验。
+            if overlay.isPresenting || invoking || running || minicpmLive || session != nil {
+                openMicrophone.hide()
+                wake?.endWindow()
+                return
+            }
             openMicrophone.windowOpened(until: until, total: WakeSettings.load().followUpSeconds, overlay: overlay,
                                         window: invocationWindow)
         }
@@ -542,6 +550,9 @@ final class AppComposition {
     /// `practice`: the setup's spoken test. The same pill, microphone and voice, and only Calculator can open.
     func toggleInvocation(textOnly: Bool = false, holdToTalk: Bool = false, wake activation: WakeActivation? = nil,
                           said: String? = nil, practice: Bool = false) {
+        // 开始新指令/打开输入框时立即收起唤醒追问小窗，防止同时出现两个浮窗。
+        openMicrophone.hide()
+        wake?.endWindow()
         if minicpmLive {
             ShortcutTrace.log("minicpm: shortcut while open, closing")
             Task { await stopMiniCPM() }
@@ -1170,11 +1181,24 @@ final class AppComposition {
     }
 
     func stop() {
+        openMicrophone.hide()
+        wake?.endWindow()
         invocation?.cancel()
-        if minicpmLive { Task { await stopMiniCPM() } }
-        guard running, !stopping else { return }
-        stopping = true
-        if let session { interruption = Task { await session.interrupt(source: .ui) } }
+        minicpmPipelineTask?.cancel()
+        minicpmPipelineTask = nil
+        minicpmShellTask?.cancel()
+        minicpmShellTask = nil
+        if minicpmLive {
+            Task { await stopMiniCPM(userInitiated: true) }
+        }
+        // 不再依赖 `running` 布尔值（快捷键/文字框调用启动的任务 `running` 为 false）：
+        // 只要存在活动会话，点击停止按钮必须立刻中断 session 并隐藏浮窗。
+        if let session {
+            if running { stopping = true }
+            interruption = Task { await session.interrupt(source: .ui) }
+        } else if !minicpmLive {
+            Task { await overlay.hide() }
+        }
     }
 
     @discardableResult
@@ -1325,6 +1349,18 @@ final class AppComposition {
         makeAppleTextToSpeech: { AppleTextToSpeechProvider(id: $0.id) })
 
     /// Explicitly toggles MiniCPM-o 5.5 full-duplex mode from the menu bar, independent of the default shortcut path.
+    /// 由用户明确点击菜单栏「恢复桌面操控」或浮窗恢复按钮调用，仅解除接管暂停，旧队列保持作废。
+    func resumeMiniCPMDesktopControl() async {
+        guard minicpmLive, let realtime = minicpmSession else { return }
+        await realtime.resumeDesktopControl()
+        isMiniCPMPausedByTakeover = false
+        await assembly.overlay.show(
+            state: .listening,
+            detail: "MiniCPM-o 5.5 · 已恢复桌面操控"
+        )
+        ShortcutTrace.log("minicpm desktop control explicitly resumed by user")
+    }
+
     func toggleMiniCPMDirect() {
         if minicpmLive {
             Task { await stopMiniCPM() }
@@ -1338,6 +1374,8 @@ final class AppComposition {
 
     /// Opens a MiniCPM-o 5.5 full-duplex session. Desktop work still runs on the local coordinator.
     private func startMiniCPM(settings: MiniCPMRealtimeSettings, holdToTalk: Bool, isReconnect: Bool = false) {
+        openMicrophone.hide()
+        wake?.endWindow()
         guard let ticket = invocationGate.begin() else {
             if holdToTalk { hold.closed() }
             return
@@ -1574,6 +1612,9 @@ final class AppComposition {
                         ])
                     },
                     insertTextAtCursor: { [weak self] text in
+                        guard !Task.isCancelled else {
+                            return MiniCPMDesktopTools.encodeJSON(["status": "cancelled", "user_interrupted": "true", "message": "cancelled before writing"])
+                        }
                         guard let front = await Self.frontExternalApp() else {
                             return MiniCPMDesktopTools.encodeJSON(["status": "failed", "message": "no frontmost external app"])
                         }
@@ -1581,14 +1622,22 @@ final class AppComposition {
                             || KnownApplications.isTerminal(front.bundleID) {
                             return MiniCPMDesktopTools.encodeJSON(["status": "blocked", "app": front.name, "message": "refused to write into a password manager or terminal"])
                         }
-                        let inserted = await MainActor.run {
-                            AXTextInserter.insertAtCurrentFocus(text, allowTerminal: false, expectedPID: front.pid)
+                        guard !Task.isCancelled else {
+                            return MiniCPMDesktopTools.encodeJSON(["status": "cancelled", "user_interrupted": "true", "message": "cancelled before writing"])
                         }
-                        if inserted {
+                        let insertResult = await MainActor.run {
+                            AXTextInserter.insertAtCurrentFocusDetailed(text, allowTerminal: false, expectedPID: front.pid)
+                        }
+                        switch insertResult {
+                        case .inserted:
                             await MainActor.run { self?.requestMade = true }
                             return MiniCPMDesktopTools.encodeJSON(["status": "done", "app": front.name, "inserted": true])
+                        case .unverified:
+                            await MainActor.run { self?.requestMade = true }
+                            return MiniCPMDesktopTools.encodeJSON(["status": "unverified", "app": front.name, "message": "paste sent but target editor could not be read back to confirm"])
+                        case .failed:
+                            return MiniCPMDesktopTools.encodeJSON(["status": "failed", "app": front.name, "message": "could not insert text at current focus"])
                         }
-                        return MiniCPMDesktopTools.encodeJSON(["status": "failed", "app": front.name, "message": "could not insert text at current focus"])
                     },
                     listFrontAppMenus: {
                         guard let front = await Self.frontExternalApp() else {
@@ -1627,12 +1676,40 @@ final class AppComposition {
                     }
                 )
                 let researchGenerator = (router as? TextGeneratorProviding)?.textGenerator
+                let taskRegistry = self.minicpmTaskRegistry
                 let tools = MiniCPMDesktopToolExecutor(
                     log: { ShortcutTrace.log($0) },
                     atomic: atomicHandlers,
                     runRequestWithTaskID: { [assembly, weak self] request, resumeTaskID in
+                    // 第一关（第三轮 P1·05）：在路由到网页写笔记 / 终端 / 规划器之前，先经任务注册表核验 task_id！
+                    let dispatch = await taskRegistry.begin(resumeTaskID: resumeTaskID)
+                    let taskID: String
+                    let priorSteps: [String]?
+                    switch dispatch {
+                    case let .rejectedUnknown(unknownID):
+                        return Self.miniCPMToolJSON([
+                            "task_id": unknownID,
+                            "status": "rejected",
+                            "message": "Unknown or expired task_id '\(unknownID)'. Do NOT replay expired tasks; omit task_id only for a genuinely new user request.",
+                        ])
+                    case let .alreadyRunning(runningID):
+                        return Self.miniCPMToolJSON([
+                            "task_id": runningID,
+                            "status": "in_progress",
+                            "message": "Task '\(runningID)' is already running.",
+                        ])
+                    case let .replayTerminal(_, payload):
+                        return Self.miniCPMToolJSON(payload)
+                    case let .startNew(newID):
+                        taskID = newID
+                        priorSteps = nil
+                    case let .resumePaused(existingID, steps):
+                        taskID = existingID
+                        priorSteps = steps
+                    }
+
                     // 优先识别「网页/官网产品列表调研整理 → 写入备忘录」类跨应用闭环任务，直接用强模型端到端完成，
-                    // 放入独立非托管 Task 避免面壁服务端瞬时重连误杀正在整理的笔记，且不再回退触发双重执行与 12 秒截断。
+                    // 放入独立非托管 Task 避免面壁服务端瞬时重连误杀正在整理的笔记，且不再回退触发双重执行与截断。
                     if WebResearchToNotesPipeline.matches(request), let generator = researchGenerator {
                         let pipelineTask = Task.detached(priority: .userInitiated) {
                             await WebResearchToNotesPipeline.run(
@@ -1658,22 +1735,44 @@ final class AppComposition {
                         await MainActor.run { self?.minicpmPipelineTask = pipelineTask }
                         let outcome = await pipelineTask.value
                         await MainActor.run { self?.minicpmPipelineTask = nil }
-                        if outcome.succeeded {
+                        let payload: [String: String]
+                        switch outcome.status {
+                        case .succeeded:
                             await MainActor.run { self?.requestMade = true }
                             await assembly.overlay.showAnswer(outcome.message, isComplete: true)
-                            return Self.miniCPMToolJSON([
+                            payload = [
+                                "task_id": taskID,
                                 "status": "done",
                                 "result": outcome.message,
                                 "page_title": outcome.pageTitle,
                                 "written_chars": "\(outcome.writtenChars)",
-                            ])
+                            ]
+                        case .cancelled:
+                            await assembly.overlay.showAnswer(outcome.message, isComplete: true)
+                            payload = [
+                                "task_id": taskID,
+                                "status": "cancelled",
+                                "message": outcome.message,
+                            ]
+                        case .unverified:
+                            await assembly.overlay.showAnswer(outcome.message, isComplete: true)
+                            payload = [
+                                "task_id": taskID,
+                                "status": "unverified",
+                                "written_chars": "\(outcome.writtenChars)",
+                                "message": outcome.message + " Do NOT retry pasting automatically.",
+                            ]
+                        case .failed:
+                            ShortcutTrace.log("minicpm web-pipeline did not finish reason=\(outcome.message)", level: .warning)
+                            await assembly.overlay.showAnswer(outcome.message, isComplete: true)
+                            payload = [
+                                "task_id": taskID,
+                                "status": "failed",
+                                "message": outcome.message + " Do NOT retry automatically; tell the user directly.",
+                            ]
                         }
-                        ShortcutTrace.log("minicpm web-pipeline did not finish reason=\(outcome.message)", level: .warning)
-                        await assembly.overlay.showAnswer(outcome.message, isComplete: true)
-                        return Self.miniCPMToolJSON([
-                            "status": "blocked",
-                            "message": outcome.message + " Do NOT retry automatically; tell the user directly.",
-                        ])
+                        await taskRegistry.markTerminal(taskID: taskID, payload: payload)
+                        return Self.miniCPMToolJSON(payload)
                     }
                     // 分级受控终端执行器：单入口负责执行，只要命中即原地返回明确状态，绝不穿透到 runTurn 导致重复执行。
                     if ShellTaskPipeline.matches(request), let generator = researchGenerator {
@@ -1688,44 +1787,25 @@ final class AppComposition {
                         await MainActor.run { self?.minicpmShellTask = shellTask }
                         let outcome = await shellTask.value
                         await MainActor.run { self?.minicpmShellTask = nil }
-                        switch outcome.status {
-                        case .succeeded:
-                            await MainActor.run { self?.requestMade = true }
-                            return Self.miniCPMToolJSON([
-                                "status": "done",
-                                "result": outcome.message,
-                            ])
-                        case .blocked:
-                            return Self.miniCPMToolJSON([
-                                "status": "blocked",
-                                "message": outcome.message + " Do NOT retry automatically.",
-                            ])
-                        case .cancelled:
-                            return Self.miniCPMToolJSON([
-                                "status": "cancelled",
-                                "message": outcome.message + " Do NOT retry automatically.",
-                            ])
-                        case .timedOut:
-                            return Self.miniCPMToolJSON([
-                                "status": "failed",
-                                "timed_out": "true",
-                                "message": outcome.message + " Do NOT retry automatically because partial side effects may exist.",
-                            ])
-                        case .failed, .planFailed:
-                            return Self.miniCPMToolJSON([
-                                "status": "failed",
-                                "message": outcome.message + " Do NOT retry automatically.",
-                            ])
-                        case .unmatched:
-                            break
+                        if outcome.status != .unmatched {
+                            let payload: [String: String]
+                            switch outcome.status {
+                            case .succeeded:
+                                await MainActor.run { self?.requestMade = true }
+                                payload = ["task_id": taskID, "status": "done", "result": outcome.message]
+                            case .blocked:
+                                payload = ["task_id": taskID, "status": "blocked", "message": outcome.message + " Do NOT retry automatically."]
+                            case .cancelled:
+                                payload = ["task_id": taskID, "status": "cancelled", "message": outcome.message + " Do NOT retry automatically."]
+                            case .timedOut:
+                                payload = ["task_id": taskID, "status": "failed", "timed_out": "true", "message": outcome.message + " Do NOT retry automatically because partial side effects may exist."]
+                            case .failed, .planFailed, .unmatched:
+                                payload = ["task_id": taskID, "status": "failed", "message": outcome.message + " Do NOT retry automatically."]
+                            }
+                            await taskRegistry.markTerminal(taskID: taskID, payload: payload)
+                            return Self.miniCPMToolJSON(payload)
                         }
                     }
-                    // 仅当显式传入已存在的 task_id 时才恢复该任务进度；相似的新指令一律开启新 task_id，绝不串任务。
-                    let priorSteps: [String]? = await MainActor.run { () -> [String]? in
-                        guard let resumeTaskID, !resumeTaskID.isEmpty else { return nil }
-                        return self?.minicpmInFlightTasks[resumeTaskID]
-                    }
-                    let taskID = (priorSteps != nil ? resumeTaskID : nil) ?? String(UUID().uuidString.prefix(8))
                     let effectiveRequest: String
                     if let priorSteps, !priorSteps.isEmpty {
                         let doneText = priorSteps.suffix(8).joined(separator: "、")
@@ -1785,15 +1865,8 @@ final class AppComposition {
                     if evaluation.countsAsRequestMade {
                         await MainActor.run { self?.requestMade = true }
                     }
-                    if evaluation.status == "in_progress" {
-                        let mergedSteps = (priorSteps ?? []) + succeeded.map(\.redactedSummary)
-                        await MainActor.run {
-                            self?.minicpmInFlightTasks[taskID] = Array(mergedSteps.suffix(12))
-                        }
-                    } else {
-                        await MainActor.run {
-                            _ = self?.minicpmInFlightTasks.removeValue(forKey: taskID)
-                        }
+                    if evaluation.payload["user_interrupted"] == "true" {
+                        await MainActor.run { self?.isMiniCPMPausedByTakeover = true }
                     }
                     var payload = evaluation.payload
                     if evaluation.status == "done",
@@ -1808,6 +1881,12 @@ final class AppComposition {
                         payload["page_title"] = pageSnap.title
                         if let url = pageSnap.url { payload["page_url"] = url }
                         payload["page_excerpt"] = pageSnap.text
+                    }
+                    if evaluation.status == "in_progress" {
+                        let mergedSteps = (priorSteps ?? []) + succeeded.map(\.redactedSummary)
+                        await taskRegistry.markPaused(taskID: taskID, completedSteps: mergedSteps)
+                    } else {
+                        await taskRegistry.markTerminal(taskID: taskID, payload: payload)
                     }
                     return Self.miniCPMToolJSON(payload)
                 })
@@ -1829,20 +1908,32 @@ final class AppComposition {
                             await MainActor.run {
                                 guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
                                 let appKey = front.bundleIdentifier ?? front.localizedName ?? "pid:\(front.processIdentifier)"
-                                // 连同前台聚焦窗口标题一起作为上下文标识，同一应用内切窗时也能立即令旧缓存截屏失效。
+                                // 连同前台聚焦窗口标题 + 窗口元素哈希/几何坐标，区分同一应用下的同名窗口；读取失败时返回 nil（fail-closed）。
                                 let axApp = AXUIElementCreateApplication(front.processIdentifier)
                                 AXUIElementSetMessagingTimeout(axApp, 0.08)
                                 var winRef: CFTypeRef?
-                                var winTitle = ""
-                                if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
-                                   let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() {
-                                    var titleRef: CFTypeRef?
-                                    if AXUIElementCopyAttributeValue(unsafeDowncast(winRef, to: AXUIElement.self), kAXTitleAttribute as CFString, &titleRef) == .success,
-                                       let title = titleRef as? String {
-                                        winTitle = title
+                                guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+                                      let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else {
+                                    return nil
+                                }
+                                let win = unsafeDowncast(winRef, to: AXUIElement.self)
+                                var titleRef: CFTypeRef?
+                                let winTitle = (AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef) == .success ? titleRef as? String : nil) ?? ""
+                                var posRef: CFTypeRef?
+                                var sizeRef: CFTypeRef?
+                                var geom = ""
+                                if AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posRef) == .success,
+                                   AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &sizeRef) == .success,
+                                   let posRef, let sizeRef,
+                                   CFGetTypeID(posRef) == AXValueGetTypeID(), CFGetTypeID(sizeRef) == AXValueGetTypeID() {
+                                    var origin = CGPoint.zero
+                                    var size = CGSize.zero
+                                    if AXValueGetValue(unsafeDowncast(posRef, to: AXValue.self), .cgPoint, &origin),
+                                       AXValueGetValue(unsafeDowncast(sizeRef, to: AXValue.self), .cgSize, &size) {
+                                        geom = "\(Int(origin.x)),\(Int(origin.y)),\(Int(size.width))x\(Int(size.height))"
                                     }
                                 }
-                                return "\(appKey)#\(winTitle)"
+                                return "\(appKey)#\(winTitle)#\(CFHash(win))#\(geom)"
                             }
                         }
                     ),
@@ -1983,7 +2074,8 @@ final class AppComposition {
             minicpmPipelineTask = nil
             minicpmShellTask?.cancel()
             minicpmShellTask = nil
-            minicpmInFlightTasks.removeAll()
+            isMiniCPMPausedByTakeover = false
+            Task { await minicpmTaskRegistry.cancelAllRunning() }
         }
         minicpmMonitorTask?.cancel()
         minicpmMonitorTask = nil
