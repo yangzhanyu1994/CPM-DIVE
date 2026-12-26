@@ -959,6 +959,53 @@ private actor RecordingTools: MiniCPMToolExecuting {
         try await waitUntil { await overlay.answerCount == 1 }
         await session.stop()
     }
+
+    @Test func serialRepeatOfJustCompletedDesktopRequestIsBlockedUntilUserSpeaksAgain() async throws {
+        actor CountingTools: MiniCPMToolExecuting {
+            private(set) var count = 0
+            func execute(_ call: MiniCPMToolCall) async -> String {
+                count += 1
+                return #"{"status":"done"}"#
+            }
+        }
+        let socket = SessionSocket()
+        socket.enqueue(#"{"type":"session.created","session_id":"sess_dedupe"}"#)
+
+        let tools = CountingTools()
+        let audioInput = FakeAudioInput(staysOpen: true)
+        var settings = MiniCPMRealtimeSettings()
+        settings.mode = .audio
+        settings.generateAudio = false
+        let session = MiniCPMRealtimeSession(
+            settings: settings,
+            apiKey: Secret("fixture-key"),
+            dependencies: .init(audioInput: audioInput, audioOutput: FakeAudioOutput(), tools: tools),
+            locale: "zh-CN",
+            paceUnits: false,
+            open: { _ in socket }
+        )
+        try await session.start()
+
+        // 1. 首次执行完成（status=done）
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_done_1","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"整理当前网页写进备忘录\"}"}}"#)
+        try await waitUntil { socket.sent().contains { $0.contains("tc_done_1") && $0.contains("done") } }
+
+        // 2. 用户未再开口，模型紧接着串行复读同一请求：必须直接拦截返回 already_completed，不执行第二次！
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_done_2","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"整理当前网页写进备忘录\"}"}}"#)
+        try await waitUntil { socket.sent().contains { $0.contains("tc_done_2") && $0.contains("already_completed") } }
+        #expect(await tools.count == 1)
+
+        // 3. 用户重新开口说话后，再次发相同请求应正常放行执行。
+        for _ in 0..<4 {
+            audioInput.deliver(pcmChunk(samples: 1_600, amplitude: 0.35))
+        }
+        try await Task.sleep(for: .milliseconds(60))
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_done_3","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"整理当前网页写进备忘录\"}"}}"#)
+        try await waitUntil { socket.sent().contains { $0.contains("tc_done_3") && $0.contains("done") } }
+        #expect(await tools.count == 2)
+
+        await session.stop()
+    }
 }
 
 private func pcmChunk(samples: Int, amplitude: Float) -> AudioChunk {
