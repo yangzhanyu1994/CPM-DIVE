@@ -5,27 +5,36 @@ import CPMDivePlatform
 
 /// Shows the Azougue cursor going to the point where the real mouse is about to click.
 ///
-/// It only calls the public API of ``AzougueCursor``. The cursor is a picture in click-through windows: the
-/// real cursor is moved by the input driver, after ``travel(to:)`` has returned.
-///
-/// ``finish()`` closes those windows. The safety check treats any point covered by a window of ours as our own
-/// interface, so the executor calls it at the end of every step, before the next check.
+/// Reuse the session overlay for foreground movement, with Azougue as the standalone fallback.
+/// Only the input driver moves the real pointer. finish() releases step-local graphics and the
+/// session overlay parks around system-wide hit tests.
 @MainActor
 public final class AzougueCursorGuide: PointerGuide {
     private let cursor = AzougueCursor()
     private var position: CGPoint?
+    private var pause: CometPause?
     private var reducedMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
 
-    public init() {}
+    private weak var overlay: NotchOverlay?
+    private var usingComet = false
+
+    public init(overlay: NotchOverlay? = nil) { self.overlay = overlay }
 
     public func travel(to point: Point) async {
         let target = CGPoint(x: point.x, y: point.y)
         let start = position ?? Self.realCursorLocation()
-        if position == nil { cursor.show(at: start) }
-
         let duration = PointerTravel.duration(distance: Double(hypot(target.x - start.x, target.y - start.y)))
         let milliseconds = reducedMotion ? 0 : Int(duration / .milliseconds(1))
-        cursor.move(to: target, milliseconds: milliseconds)
+        if pause == nil, overlay?.guidePointer(to: point, milliseconds: milliseconds) == true {
+            usingComet = true
+        } else {
+            usingComet = false
+            if pause == nil {
+                pause = CometPause()
+                cursor.show(at: start)
+            }
+            cursor.move(to: target, milliseconds: milliseconds)
+        }
         position = target
         // One frame past the animation, so the cursor has been drawn at the point when the click goes out.
         if milliseconds > 0 { try? await Task.sleep(for: duration + .milliseconds(16)) }
@@ -33,13 +42,14 @@ public final class AzougueCursorGuide: PointerGuide {
 
     public func click() async {
         guard position != nil else { return }
-        cursor.click()
+        if usingComet { overlay?.pulsePointer() } else { cursor.click() }
     }
 
     public func beginTyping(near point: Point?) async {
-        if position == nil {
-            guard let point else { return }
-            let target = CGPoint(x: point.x, y: point.y)
+        guard let target = position ?? point.map({ CGPoint(x: $0.x, y: $0.y) }) else { return }
+        if pause == nil {
+            usingComet = false
+            pause = CometPause()
             cursor.show(at: target)
             position = target
         }
@@ -48,8 +58,10 @@ public final class AzougueCursorGuide: PointerGuide {
 
     public func finish() async {
         guard position != nil else { return }
-        cursor.hide()
+        if !usingComet { cursor.hide() }
+        usingComet = false
         position = nil
+        pause = nil
     }
 
     /// The real cursor in the top-left, y-down coordinates `AzougueCursor` uses.

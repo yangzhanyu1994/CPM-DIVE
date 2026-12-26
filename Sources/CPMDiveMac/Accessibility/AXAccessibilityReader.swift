@@ -532,6 +532,9 @@ public final class AXAccessibilityReader: AccessibilityReader, @unchecked Sendab
     /// such race.
     public func element(at point: Point) async throws -> ScreenElement? {
         try validateHitTestPoint(point)
+        // Park the animation before listing windows and keep it parked through the AX request.
+        let pause = await CometPause()
+        defer { withExtendedLifetime(pause) {} }
         if let ownWindow = OwnProcessAccessibility.ownWindow(
             at: point,
             in: await environment.windows(),
@@ -985,6 +988,9 @@ public final class AXAccessibilityReader: AccessibilityReader, @unchecked Sendab
     public func pin(_ approved: ScreenElement, at point: Point) async throws -> ScreenElement {
         try validateHitTestPoint(point)
         let live = try await pin(approved)
+        // Park the animation before listing windows and keep it parked through the AX request.
+        let pause = await CometPause()
+        defer { withExtendedLifetime(pause) {} }
         let covered = ApprovedElementError.covered(approved.id)
         if let ownClickable = (await environment.clickableOwnWindows()).first(where: { $0.frame.contains(point) }) {
             ShortcutTrace.log("pin covered id=\(approved.id.rawValue) branch=clickableOwn ownFrame=\(Int(ownClickable.frame.minX)),\(Int(ownClickable.frame.minY)),\(Int(ownClickable.frame.size.width))x\(Int(ownClickable.frame.size.height)) pt=\(Int(point.x)),\(Int(point.y))", level: .warning)

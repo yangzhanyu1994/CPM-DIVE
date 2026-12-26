@@ -120,7 +120,8 @@ struct DobraPanelTests {
         for state in AgentState.allCases where state != .awaitingConfirmation {
             await overlay.show(state: state, detail: "token=example")
             try await waitFor { pill?.signals.settled == true }
-            checkPanels(state == .idle ? 1 : 2, interactive: state == .idle ? 0 : 1)
+            let count = state == .idle ? 1 : (state == .acting ? 3 : 2)
+            checkPanels(count, interactive: state == .idle ? 0 : 1)
             #expect(pill?.detail == "token=<redacted>")
             #expect(pill?.needsTimeline == false)
             if state == .listening {
@@ -132,6 +133,8 @@ struct DobraPanelTests {
                 await overlay.highlight(rect, style: .pulse)
                 await overlay.showPointerIntent(at: rect.center)
                 checkPanels(4, interactive: 1)
+                await overlay.show(state: .idle, detail: nil)
+                try await waitFor { panels.count == 1 }
             }
         }
         await overlay.hide()
@@ -148,7 +151,41 @@ struct DobraPanelTests {
         await overlay.showPointerIntent(at: Point(x: 150, y: 150))
         let pointer = try #require(panels.first { $0.contentView is NSHostingView<DobraPointer> })
         let top = try #require(NSScreen.screens.first?.frame.maxY)
-        #expect(pointer.frame.origin == CGPoint(x: 140, y: top - 194))
+        #expect(pointer.frame.origin == CGPoint(x: 136, y: top - 200))
+        await overlay.hide()
+        try await waitFor { panels.isEmpty }
+    }
+
+    @Test func cometSurvivesThinkingAndStopsOnInterrupt() async throws {
+        let overlay = NotchOverlay(reduceMotion: { false })
+        await overlay.show(state: .acting, detail: nil)
+        await overlay.showPointerIntent(at: Point(x: 150, y: 150))
+        let comet = try #require(panels.first { $0.frame.size == CGSize(width: 420, height: 420) })
+        #expect(comet.ignoresMouseEvents)
+        await overlay.show(state: .thinking, detail: nil)
+        try await Task.sleep(for: .milliseconds(1100))
+        #expect(comet.isVisible)
+        do {
+            let first = CometPause()
+            let second = CometPause()
+            #expect(!comet.isVisible)
+            withExtendedLifetime((first, second)) {}
+        }
+        try await waitFor { comet.isVisible }
+        await overlay.show(state: .acting, detail: nil)
+        let guide = AzougueCursorGuide(overlay: overlay)
+        let target = Point(x: 250, y: 250)
+        await guide.travel(to: target)
+        await guide.click()
+        await guide.finish()
+        await overlay.showPointerIntent(at: target)
+        #expect(comet.isVisible)
+        try await waitFor { interactive != nil }
+        checkPanels(3, interactive: 1)
+        await overlay.show(state: .interrupted, detail: nil)
+        #expect(!comet.isVisible)
+        await overlay.showPointerIntent(at: Point(x: 300, y: 300))
+        #expect(!comet.isVisible)
         await overlay.hide()
         try await waitFor { panels.isEmpty }
     }
