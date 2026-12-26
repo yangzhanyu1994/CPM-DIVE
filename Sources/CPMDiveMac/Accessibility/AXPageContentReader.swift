@@ -11,19 +11,23 @@ public struct PageContentSnapshot: Equatable, Sendable {
     public var text: String
     /// 稳定页面身份（由进程、窗口/文档元素哈希与规范化 URL 组成），用于防滚动期间同浏览器切标签页混入异源正文。
     public var pageIdentity: String?
+    /// 可信的可见文本区屏幕坐标（左上角 y 向下全局坐标系）；无法可靠读出时为 `nil`，绝不伪造坐标。
+    public var visibleRegionCenter: Point?
 
     public init(
         app: String,
         title: String,
         url: String? = nil,
         text: String,
-        pageIdentity: String? = nil
+        pageIdentity: String? = nil,
+        visibleRegionCenter: Point? = nil
     ) {
         self.app = app
         self.title = title
         self.url = url
         self.text = text
         self.pageIdentity = pageIdentity
+        self.visibleRegionCenter = visibleRegionCenter
     }
 }
 
@@ -151,7 +155,8 @@ public enum AXPageContentReader: Sendable {
             title: base.title.isEmpty ? fetched.title : base.title,
             url: fetched.url ?? baseURL,
             text: fetched.text,
-            pageIdentity: base.pageIdentity
+            pageIdentity: base.pageIdentity,
+            visibleRegionCenter: base.visibleRegionCenter
         )
         return (merged, true)
     }
@@ -232,17 +237,20 @@ public enum AXPageContentReader: Sendable {
             title: initial.title,
             url: initial.url,
             text: mergedLines.joined(separator: "\n"),
-            pageIdentity: initial.pageIdentity
+            pageIdentity: initial.pageIdentity,
+            visibleRegionCenter: initial.visibleRegionCenter
         )
     }
 
     /// 针对动态/懒加载长网页，在前台正文区域自动平滑向下翻屏多屏并去重拼接正文文本。
     /// 若提供 `expectedPage`，在发出任何滚轮事件前先核实前台仍为该锚点页，不匹配立即返回 `nil`（0 次滚动）。
+    /// 若提供 `onScrollPoint`，每次真正发送滚轮前汇报实际滚动屏幕坐标以驱动可见光标跟随。
     public static func readFrontPageWithScrolling(
         maxCharacters: Int = 14_000,
         maxScrollSteps: Int = 4,
         stepWaitMilliseconds: Int = 380,
-        expectedPage: PageContentSnapshot? = nil
+        expectedPage: PageContentSnapshot? = nil,
+        onScrollPoint: (@Sendable (Point) async -> Void)? = nil
     ) async -> PageContentSnapshot? {
         guard AXIsProcessTrusted() else { return nil }
         guard let front = NSWorkspace.shared.frontmostApplication,
@@ -280,6 +288,9 @@ public enum AXPageContentReader: Sendable {
             guard let preScroll = readPage(from: front, maxCharacters: 400, timeoutSeconds: 0.4),
                   samePageIdentity(anchor, preScroll) else {
                 return nil
+            }
+            if let onScrollPoint {
+                await onScrollPoint(Point(x: Double(scrollPoint.x), y: Double(scrollPoint.y)))
             }
             postSmoothDownScroll(at: scrollPoint, totalDeltaY: -720)
             try? await Task.sleep(for: .milliseconds(stepWaitMilliseconds))
@@ -447,12 +458,18 @@ public enum AXPageContentReader: Sendable {
         let docHash = webArea.map { CFHash($0) } ?? 0
         let winHash = CFHash(focusedWindow)
         let identity = "pid:\(app.processIdentifier)#win:\(winHash)#doc:\(docHash)#url:\(normURL)#title:\(redactedTitle)"
+        let regionCenter: Point? = frameAttribute(root).flatMap { rect -> Point? in
+            guard rect.width > 40, rect.height > 40,
+                  rect.origin.x.isFinite, rect.origin.y.isFinite else { return nil }
+            return Point(x: Double(rect.midX), y: Double(rect.minY + min(rect.height * 0.35, 220)))
+        }
         return PageContentSnapshot(
             app: appName,
             title: redactedTitle,
             url: pageURL,
             text: redactedText,
-            pageIdentity: identity
+            pageIdentity: identity,
+            visibleRegionCenter: regionCenter
         )
     }
 

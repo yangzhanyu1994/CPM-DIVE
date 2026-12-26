@@ -184,8 +184,56 @@ struct DobraPanelTests {
         checkPanels(3, interactive: 1)
         await overlay.show(state: .interrupted, detail: nil)
         #expect(!comet.isVisible)
+        #expect(!overlay.hasActivePointerAnimationForTesting)
         await overlay.showPointerIntent(at: Point(x: 300, y: 300))
         #expect(!comet.isVisible)
+        await overlay.hide()
+        try await waitFor { panels.isEmpty }
+    }
+
+    @Test func typingAndReadingReuseSingleCometAndIdleReturnsHomeWithoutTimerLeak() async throws {
+        let overlay = NotchOverlay(actionHoldDuration: .zero, reduceMotion: { false })
+        await overlay.show(state: .acting, detail: nil)
+        let guide = AzougueCursorGuide(overlay: overlay)
+
+        // 1. 点击 -> 输入 -> 阅读全程复用同一支 SessionComet，绝不冒出第二个 AzougueCursor 窗口。
+        await guide.travel(to: Point(x: 240, y: 240))
+        let comet = try #require(panels.first { $0.frame.size == CGSize(width: 420, height: 420) })
+        #expect(comet.isVisible)
+        let beforeTypingCount = panels.count
+        await guide.beginTyping(near: Point(x: 260, y: 280))
+        #expect(panels.count == beforeTypingCount)
+        #expect(comet.isVisible)
+        await guide.finish()
+        #expect(comet.isVisible)
+
+        overlay.showReadingIntent(at: Point(x: 320, y: 320))
+        #expect(panels.count == beforeTypingCount)
+        #expect(comet.isVisible)
+
+        // 2. 并发两个 CometPause：释放第一个时仍隐藏，释放第二个后恢复可见。
+        let pauseA = CometPause()
+        let pauseB = CometPause()
+        #expect(!comet.isVisible)
+        #expect(!overlay.hasActivePointerAnimationForTesting)
+        pauseA.release()
+        #expect(!comet.isVisible)
+        pauseB.release()
+        #expect(comet.isVisible)
+
+        // 3. 正常完成（acting -> idle -> hide）：允许完成平滑回顶动画，同时拒绝迟到坐标，动画结束后自动收起并释放定时器。
+        await overlay.show(state: .idle, detail: nil)
+        await overlay.hide()
+        #expect(comet.isVisible)
+        await overlay.showPointerIntent(at: Point(x: 400, y: 400))
+        try await waitFor { !comet.isVisible && !overlay.hasActivePointerAnimationForTesting }
+        #expect(!comet.isVisible)
+        #expect(!overlay.hasActivePointerAnimationForTesting)
+
+        // 4. 切回纯监听状态同样零动画定时任务、无光标残留。
+        await overlay.show(state: .listening, detail: nil)
+        #expect(!comet.isVisible)
+        #expect(!overlay.hasActivePointerAnimationForTesting)
         await overlay.hide()
         try await waitFor { panels.isEmpty }
     }

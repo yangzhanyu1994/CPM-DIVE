@@ -496,6 +496,7 @@ public struct SessionAssembly: Sendable {
             names: { WakePhraseDetector(settings: .load()) }, diagnostics: { ShortcutTrace.log($0) },
             hostTime: { EngineAudioInput.hostTimeNanos() }, onCommand: { [tail] in tail.begin() })
         let researchOverlay = overlay
+        let researchPointerOverlay = pointerOverlay
         let webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> WebNavigationOutcome) async -> DedicatedTaskResult?)?
         let completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)?
         if let generator = (router as? TextGeneratorProviding)?.textGenerator {
@@ -507,6 +508,15 @@ public struct SessionAssembly: Sendable {
                         locale: locale,
                         onStatus: { @Sendable status in
                             await researchOverlay.show(state: .acting, detail: status)
+                        },
+                        onPointerActivity: { @Sendable point, isReading in
+                            await MainActor.run {
+                                if isReading {
+                                    researchPointerOverlay?.showReadingIntent(at: point)
+                                } else {
+                                    _ = researchPointerOverlay?.guidePointer(to: point, milliseconds: nil)
+                                }
+                            }
                         },
                         navigateToTargetPage: navigate
                     )

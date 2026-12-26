@@ -558,11 +558,12 @@ public actor MiniCPMRealtimeSession {
                 await play(audio: audio, sampleRate: sampleRate)
             }
         case .spokenEnd(let reason, let fullText):
+            let hasActiveTools = (activeToolTask != nil || !toolTasks.isEmpty)
             if dropInterruptedSpeech {
                 dropInterruptedSpeech = false
                 spokenText = ""
                 finishPlaybackStream()
-                if reason == "listen" {
+                if reason == "listen", !hasActiveTools {
                     await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
                 }
                 break
@@ -572,7 +573,7 @@ public actor MiniCPMRealtimeSession {
             let finalAnswer = spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !finalAnswer.isEmpty {
                 await dependencies.overlay?.showAnswer(finalAnswer, isComplete: true)
-            } else if reason == "listen" {
+            } else if reason == "listen", !hasActiveTools {
                 await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
             }
             if reason == "listen" {
@@ -707,7 +708,14 @@ public actor MiniCPMRealtimeSession {
             await fail("tool result failed")
             return
         }
-        await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
+        // 连续调用工具或任务仍在继续时保持 thinking 避免光标闪断；用户接管或真正回到纯监听时立即切回 listening 收起光标。
+        let hasQueuedTools = toolTasks.keys.contains(where: { $0 != call.id })
+        let stillInProgress = result.contains("\"status\":\"in_progress\"")
+        if !pausedByUserTakeover && (hasQueuedTools || stillInProgress) {
+            await dependencies.overlay?.show(state: .thinking, detail: nil)
+        } else {
+            await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
+        }
     }
 
     private func listeningBadge() -> String {

@@ -3,11 +3,10 @@ import Foundation
 import CPMDiveCore
 import CPMDivePlatform
 
-/// Shows the Azougue cursor going to the point where the real mouse is about to click.
+/// 驱动可见 AI 光标前往即将操作的屏幕目标。
 ///
-/// Reuse the session overlay for foreground movement, with Azougue as the standalone fallback.
-/// Only the input driver moves the real pointer. finish() releases step-local graphics and the
-/// session overlay parks around system-wide hit tests.
+/// 优先复用 `NotchOverlay` 持有的唯一 `SessionComet`（覆盖点击、拖拽、滚动与输入全部阶段，绝不弹出双箭头），
+/// 仅在无 `NotchOverlay` 的独立回退场景下使用 `AzougueCursor`。
 @MainActor
 public final class AzougueCursorGuide: PointerGuide {
     private let cursor = AzougueCursor()
@@ -25,7 +24,7 @@ public final class AzougueCursorGuide: PointerGuide {
         let start = position ?? Self.realCursorLocation()
         let duration = PointerTravel.duration(distance: Double(hypot(target.x - start.x, target.y - start.y)))
         let milliseconds = reducedMotion ? 0 : Int(duration / .milliseconds(1))
-        if pause == nil, overlay?.guidePointer(to: point, milliseconds: milliseconds) == true {
+        if pause == nil, overlay?.guidePointer(to: point, milliseconds: milliseconds, mode: .pointing) == true {
             usingComet = true
         } else {
             usingComet = false
@@ -36,7 +35,7 @@ public final class AzougueCursorGuide: PointerGuide {
             cursor.move(to: target, milliseconds: milliseconds)
         }
         position = target
-        // One frame past the animation, so the cursor has been drawn at the point when the click goes out.
+        // 多等一帧，确保真实鼠标事件发出前光标已经绘制到落点。
         if milliseconds > 0 { try? await Task.sleep(for: duration + .milliseconds(16)) }
     }
 
@@ -46,7 +45,15 @@ public final class AzougueCursorGuide: PointerGuide {
     }
 
     public func beginTyping(near point: Point?) async {
-        guard let target = position ?? point.map({ CGPoint(x: $0.x, y: $0.y) }) else { return }
+        let resolvedPoint: Point? = point ?? position.map { Point(x: Double($0.x), y: Double($0.y)) }
+        guard let resolvedPoint else { return }
+        // 优先直接把同一支 `SessionComet` 切为输入态闪烁竖条，杜绝在输入时弹出第二支 `AzougueCursor`！
+        if pause == nil, overlay?.showTypingIntent(at: resolvedPoint) == true {
+            usingComet = true
+            position = CGPoint(x: resolvedPoint.x, y: resolvedPoint.y)
+            return
+        }
+        let target = CGPoint(x: resolvedPoint.x, y: resolvedPoint.y)
         if pause == nil {
             usingComet = false
             pause = CometPause()
@@ -57,14 +64,16 @@ public final class AzougueCursorGuide: PointerGuide {
     }
 
     public func finish() async {
-        guard position != nil else { return }
-        if !usingComet { cursor.hide() }
+        if !usingComet {
+            cursor.hide()
+        }
         usingComet = false
         position = nil
+        pause?.release()
         pause = nil
     }
 
-    /// The real cursor in the top-left, y-down coordinates `AzougueCursor` uses.
+    /// 真实鼠标在左上角、y 向下的全局坐标系中的位置（与 `AzougueCursor` 一致）。
     private static func realCursorLocation() -> CGPoint {
         let mouse = NSEvent.mouseLocation
         let top = NSScreen.screens.first?.frame.maxY ?? 0

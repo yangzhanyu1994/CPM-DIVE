@@ -874,6 +874,82 @@ private actor RecordingTools: MiniCPMToolExecuting {
             monitor.cancel()
         }
     }
+
+    @Test func consecutiveRealtimeToolsStayContinuousWithoutFlashingBackToListening() async throws {
+        // 交接重点：同一实时任务连续调用两个工具（且中途穿插 spokenEnd listen），
+        // 期间不应闪断回 .listening 砍掉光标；全部工具结束后真正回到监听态再发 .listening 收起光标。
+        actor StateRecorderOverlay: Overlay {
+            private(set) var states: [AgentState] = []
+            func show(state: AgentState, detail: String?) async { states.append(state) }
+            func highlight(_ rect: Rect, style: HighlightStyle) async {}
+            func showPointerIntent(at point: Point) async {}
+            func requestConfirmation(_ request: ConfirmationRequest) async -> Bool { false }
+            func hide() async {}
+        }
+        actor GatedTools: MiniCPMToolExecuting {
+            private var firstStarted = false
+            private var firstRelease: CheckedContinuation<Void, Never>?
+            private(set) var executedIDs: [String] = []
+            func execute(_ call: MiniCPMToolCall) async -> String {
+                executedIDs.append(call.id)
+                if call.id == "tc_chain_1" {
+                    firstStarted = true
+                    await withCheckedContinuation { firstRelease = $0 }
+                }
+                return #"{"status":"done"}"#
+            }
+            func isFirstStarted() -> Bool { firstStarted }
+            func releaseFirst() { firstRelease?.resume(); firstRelease = nil }
+        }
+
+        let socket = SessionSocket()
+        socket.enqueue(#"{"type":"session.created","session_id":"sess_chain"}"#)
+        let overlay = StateRecorderOverlay()
+        let tools = GatedTools()
+        var settings = MiniCPMRealtimeSettings()
+        settings.mode = .audio
+        settings.generateAudio = false
+        let session = MiniCPMRealtimeSession(
+            settings: settings,
+            apiKey: Secret("fixture-key"),
+            dependencies: .init(
+                audioInput: FakeAudioInput(staysOpen: true),
+                audioOutput: FakeAudioOutput(),
+                tools: tools,
+                overlay: overlay
+            ),
+            locale: "zh-CN",
+            paceUnits: false,
+            open: { _ in socket }
+        )
+        try await session.start()
+        try await waitUntil { await overlay.states.contains(.listening) }
+
+        // 下发第一个工具并等待进入执行态，此时再下发第二个排队工具（如输入文字）以及一个中途 spokenEnd(listen)。
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_chain_1","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"打开浏览器\"}"}}"#)
+        try await waitUntil { await tools.isFirstStarted() }
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_chain_2","call":{"name":"insert_text_at_cursor","arguments":"{\"text\":\"Aqara 官网\"}"}}"#)
+        socket.enqueue(#"{"type":"response.spoken.end","reason":"listen"}"#)
+        for _ in 0..<40 { await Task.yield() }
+
+        // 放行第一个工具，等待两个工具全部跑完并真正回到监听态。
+        await tools.releaseFirst()
+        try await waitUntil {
+            let ids = await tools.executedIDs
+            let states = await overlay.states
+            return ids == ["tc_chain_1", "tc_chain_2"] && states.last == .listening
+        }
+
+        let recorded = await overlay.states
+        // 跳过初始连接时的第一个 .listening，检查两个 .acting 之间绝不能出现 .listening 闪断！
+        let firstActingIdx = try #require(recorded.firstIndex(of: .acting))
+        let lastActingIdx = try #require(recorded.lastIndex(of: .acting))
+        #expect(lastActingIdx > firstActingIdx)
+        let betweenTools = recorded[firstActingIdx...lastActingIdx]
+        #expect(!betweenTools.contains(.listening))
+        #expect(recorded.last == .listening)
+        await session.stop()
+    }
 }
 
 private func pcmChunk(samples: Int, amplitude: Float) -> AudioChunk {

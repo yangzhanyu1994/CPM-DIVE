@@ -52,4 +52,25 @@ struct CometPathTests {
             #expect(screen.contains(tip))
         }
     }
+
+    @MainActor
+    @Test func concurrentPauseLeasesStayHiddenUntilLastReleaseAndAreIdempotent() {
+        let initial = SessionComet.pauseCountForTesting
+        let p1 = CometPause()
+        let p2 = CometPause()
+        let p3 = CometPause()
+        #expect(SessionComet.pauseCountForTesting == initial + 3)
+
+        p1.release()
+        #expect(SessionComet.pauseCountForTesting == initial + 2)
+        // 重复 release 必须幂等，绝不导致引用计数下溢。
+        p1.release()
+        #expect(SessionComet.pauseCountForTesting == initial + 2)
+
+        p2.release()
+        #expect(SessionComet.pauseCountForTesting == initial + 1)
+
+        p3.release()
+        #expect(SessionComet.pauseCountForTesting == initial)
+    }
 }

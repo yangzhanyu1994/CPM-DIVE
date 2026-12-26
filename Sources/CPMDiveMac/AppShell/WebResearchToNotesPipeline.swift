@@ -308,6 +308,7 @@ public enum WebResearchToNotesPipeline: Sendable {
         generator: any GeneratorProvider,
         locale: String,
         onStatus: (@Sendable (String) async -> Void)? = nil,
+        onPointerActivity: (@Sendable (Point, Bool) async -> Void)? = nil,
         navigateToTargetPage: (@Sendable (String) async -> WebNavigationOutcome)? = nil,
         readActiveBrowser: (@Sendable () async -> PageContentSnapshot?)? = nil,
         scrollCollectPage: (@Sendable (PageContentSnapshot) async -> PageContentSnapshot?)? = nil,
@@ -452,10 +453,14 @@ public enum WebResearchToNotesPipeline: Sendable {
                 AXPageContentReader.isBrowserBundleID(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
             }
             if frontIsBrowser {
+                if let regionPoint = anchoredPage?.visibleRegionCenter {
+                    await onPointerActivity?(regionPoint, true)
+                }
                 if let scrolled = await AXPageContentReader.readFrontPageWithScrolling(
                     maxCharacters: 14_000,
                     maxScrollSteps: 5,
-                    expectedPage: anchoredPage
+                    expectedPage: anchoredPage,
+                    onScrollPoint: { pt in await onPointerActivity?(pt, false) }
                 ) {
                     axSnapshot = scrolled
                     // 若页面刚点击跳转尚未渲染完全，再等 1.5 秒补采一次（同样强锚定原页身份）。
@@ -465,7 +470,8 @@ public enum WebResearchToNotesPipeline: Sendable {
                         if let retrySnap = await AXPageContentReader.readFrontPageWithScrolling(
                             maxCharacters: 14_000,
                             maxScrollSteps: 5,
-                            expectedPage: anchorForRetry
+                            expectedPage: anchorForRetry,
+                            onScrollPoint: { pt in await onPointerActivity?(pt, false) }
                         ) {
                             if AXPageContentReader.samePageIdentity(anchorForRetry, retrySnap),
                                retrySnap.text.count > scrolled.text.count {

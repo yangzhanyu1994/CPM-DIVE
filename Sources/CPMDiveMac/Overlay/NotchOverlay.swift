@@ -124,6 +124,12 @@ public final class NotchOverlay: Overlay {
             for await _ in changes {
                 guard let self else { return }
                 if name == NSWorkspace.didActivateApplicationNotification {
+                    // 切换前台应用后，旧目标坐标已属于上一个窗口：先收回顶部状态条停靠，等待新窗口给出可信目标。
+                    if self.acceptsPointer, self.comet.isRunning, self.pill.isVisible, let screen = self.pill.screen {
+                        let home = CGPoint(x: self.pill.frame.midX, y: self.pill.frame.minY + 12)
+                        self.comet.parkAtStatusBar(home: home, screen: screen.frame,
+                                                   badge: self.pointerBadge, reduced: self.reduceMotion())
+                    }
                     if self.lastAnchor == DobraLayout.current?.anchor { continue }
                 } else {
                     self.stopPointer()
@@ -150,7 +156,11 @@ public final class NotchOverlay: Overlay {
         if state == .acting || state == .thinking {
             acceptsPointer = true
             comet.setThinking(state == .thinking)
+        } else if state == .idle, self.state == .acting || self.state == .thinking {
+            // 正常完成任务时：先禁止迟到坐标再激活，然后平滑飞回顶部状态条收起（减少动态效果时直接收起）。
+            retirePointerSmoothly()
         } else {
+            // 用户停止、中断、人工接管、回到纯监听、错误或确认均立即直接消失，绝不拖延。
             stopPointer()
         }
         // SessionCoordinator.stop sends idle followed by hide immediately after a failure.
@@ -364,7 +374,14 @@ public final class NotchOverlay: Overlay {
     }
 
     public func hide() async {
-        stopPointer()
+        // 如果正在正常完成后的平滑回顶动画中且未遇到中断/错误，保持收尾回飞直到到达顶部自动释放；
+        // 其余任何直接 hide 均立即消失。
+        if !comet.isReturningHome {
+            stopPointer()
+        } else {
+            acceptsPointer = false
+            signals.pointing = false
+        }
         // After the session's end (its idle) came during the hold, every hide waits for the words to be readable: a
         // second stop of the same session finds it already idle and sends only a hide, which dropped the refusal
         // (field test 7.1, 21/12/2026). A hide with no idle before it still closes at once (the menu's `--demo`).
@@ -381,7 +398,7 @@ public final class NotchOverlay: Overlay {
         }
         gate.cancel()
         presentedToken = nil
-        dismiss()
+        dismiss(preserveReturnHome: comet.isReturningHome)
     }
 
     /// The request was sent and the listening pill is about to leave: "Pensando" starts from its size, in the same
@@ -427,8 +444,13 @@ public final class NotchOverlay: Overlay {
         if answer != nil { answerStepsAside() } else { dismiss() }
     }
 
-    private func dismiss() {
-        stopPointer()
+    private func dismiss(preserveReturnHome: Bool = false) {
+        if preserveReturnHome && comet.isReturningHome {
+            acceptsPointer = false
+            signals.pointing = false
+        } else {
+            stopPointer()
+        }
         cancelActionHold()
         cancelErrorExpiry()
         clearMarks()
@@ -761,8 +783,29 @@ public final class NotchOverlay: Overlay {
         target.display(TargetMark(style: style, reduced: reduceMotion()), in: panel)
     }
 
+    /// 正常完成任务时的平滑回顶：立即关闭坐标接收（迟到坐标无法再次唤醒），并让光标平滑飞回顶部后自行释放。
+    private func retirePointerSmoothly() {
+        acceptsPointer = false
+        signals.pointing = false
+        guard !reduceMotion(), comet.isRunning, pill.isVisible, let screen = pill.screen else {
+            comet.stop()
+            return
+        }
+        let home = CGPoint(x: pill.frame.midX, y: pill.frame.minY + 12)
+        comet.returnHomeAndStop(to: home, screen: screen.frame, badge: pointerBadge)
+    }
+
     public func showPointerIntent(at point: Point) async {
         _ = guidePointer(to: point, milliseconds: nil)
+    }
+
+    /// 供阅读网页正文、滚屏与光标直接输入等可见动作调用，复用唯一 `SessionComet` 并切换对应视觉态。
+    public func showReadingIntent(at point: Point) {
+        _ = guidePointer(to: point, milliseconds: nil, mode: .reading)
+    }
+
+    public func showTypingIntent(at point: Point) -> Bool {
+        guidePointer(to: point, milliseconds: nil, mode: .typing)
     }
 
     func pulsePointer() {
@@ -770,7 +813,11 @@ public final class NotchOverlay: Overlay {
         comet.pulse()
     }
 
-    func guidePointer(to point: Point, milliseconds: Int?) -> Bool {
+    func guidePointer(
+        to point: Point,
+        milliseconds: Int?,
+        mode: SessionComet.ActivityMode = .pointing
+    ) -> Bool {
         guard acceptsPointer, !Task.isCancelled, presentedToken == nil, answer == nil,
               motion?.closing == false, state == .acting || state == .thinking,
               point.x.isFinite, point.y.isFinite, let top = NSScreen.screens.first?.frame.maxY else { return false }
@@ -779,9 +826,12 @@ public final class NotchOverlay: Overlay {
         let start = pill.isVisible ? CGPoint(x: pill.frame.midX, y: pill.frame.minY) : NSEvent.mouseLocation
         signals.pointing = true
         comet.move(to: end, from: start, screen: screen.frame, badge: pointerBadge,
-                   reduced: reduceMotion(), milliseconds: milliseconds)
+                   reduced: reduceMotion(), mode: mode, milliseconds: milliseconds)
         return true
     }
+
+    /// 暴露给图形单元测试校验空闲/停止状态下无残留动画定时器。
+    var hasActivePointerAnimationForTesting: Bool { comet.hasActiveAnimationTimer }
 
     private func stopPointer() {
         acceptsPointer = false

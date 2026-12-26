@@ -143,6 +143,71 @@ public final class AXTextInserter: TextInserter, Sendable {
         return NSRange(location: cfRange.location, length: cfRange.length)
     }
 
+    /// 读取前台外部应用当前聚焦文本输入框的真实可信插入点坐标（左上角 y 向下全局坐标系）：
+    /// 优先用 `kAXBoundsForRangeParameterizedAttribute` 读当前光标位置，退化读聚焦输入框中心；
+    /// 自动跳过密码框、密码管理器与自身进程，无法可靠读取时返回 `nil`（绝不伪造坐标）。
+    @MainActor
+    public static func focusedInsertionPoint(expectedPID: pid_t? = nil) -> Point? {
+        guard AXIsProcessTrusted() else { return nil }
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            return nil
+        }
+        if let expectedPID, front.processIdentifier != expectedPID { return nil }
+        if front.bundleIdentifier.map(KnownApplications.isPasswordManager) == true { return nil }
+        let appElement = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, 0.08)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        let focused = unsafeDowncast(focusedRef as AnyObject, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(focused, 0.08)
+        if string(focused, kAXSubroleAttribute) == (kAXSecureTextFieldSubrole as String) { return nil }
+
+        // 1. 优先读取精确选区/光标的屏幕矩形（kAXBoundsForRangeParameterizedAttribute）。
+        var rangeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+           let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() {
+            var boundsRef: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(
+                focused,
+                kAXBoundsForRangeParameterizedAttribute as CFString,
+                rangeRef,
+                &boundsRef
+            ) == .success,
+               let boundsRef, CFGetTypeID(boundsRef) == AXValueGetTypeID() {
+                var rect = CGRect.zero
+                if AXValueGetValue(unsafeDowncast(boundsRef, to: AXValue.self), .cgRect, &rect),
+                   rect.origin.x.isFinite, rect.origin.y.isFinite,
+                   rect.height > 2, rect.width >= 0 {
+                    return Point(x: Double(rect.midX), y: Double(rect.midY))
+                }
+            }
+        }
+
+        // 2. 退化读取聚焦输入框本身的可见区域中心。
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focused, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(focused, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posRef, let sizeRef,
+              CFGetTypeID(posRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
+            return nil
+        }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(unsafeDowncast(posRef, to: AXValue.self), .cgPoint, &origin),
+              AXValueGetValue(unsafeDowncast(sizeRef, to: AXValue.self), .cgSize, &size),
+              origin.x.isFinite, origin.y.isFinite,
+              size.width > 10, size.height > 10 else {
+            return nil
+        }
+        return Point(x: Double(origin.x + min(size.width * 0.5, 160)), y: Double(origin.y + min(size.height * 0.5, 60)))
+    }
+
     /// Reads the currently selected text in the frontmost external application, if any.
     /// Never reads password fields, password managers, or Versailles itself, and caps length for prompt safety.
     public static func readSelectedTextInFrontApp(maxCharacters: Int = 4_000) -> String? {

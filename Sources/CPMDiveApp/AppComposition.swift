@@ -1551,6 +1551,9 @@ final class AppComposition {
                                 snapshot = merged.snapshot
                                 if merged.usedHTML { source = "browser+html" }
                             }
+                            if let regionPoint = snapshot.visibleRegionCenter {
+                                await MainActor.run { self.overlay.showReadingIntent(at: regionPoint) }
+                            }
                             ShortcutTrace.log("minicpm browser read chars=\(snapshot.text.count) hasURL=\(snapshot.url != nil) src=\(source)")
                             return MiniCPMDesktopTools.encodeJSON([
                                 "status": "done",
@@ -1562,7 +1565,13 @@ final class AppComposition {
                             ])
                         }
                         if lower == "scroll_read" || lower == "full_page" {
-                            guard var snapshot = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 4) else {
+                            guard var snapshot = await AXPageContentReader.readFrontPageWithScrolling(
+                                maxCharacters: 14_000,
+                                maxScrollSteps: 4,
+                                onScrollPoint: { [weak self] point in
+                                    await self?.overlay.showPointerIntent(at: point)
+                                }
+                            ) else {
                                 return MiniCPMDesktopTools.encodeJSON(["status": "empty", "message": "no scrollable front page found"])
                             }
                             var source = "scroll_read"
@@ -1620,6 +1629,9 @@ final class AppComposition {
                         guard let snapshot, !snapshot.text.isEmpty || snapshot.url != nil else {
                             return MiniCPMDesktopTools.encodeJSON(["status": "empty", "app": front.name, "message": "no readable page text found"])
                         }
+                        if let regionPoint = snapshot.visibleRegionCenter {
+                            await MainActor.run { self.overlay.showReadingIntent(at: regionPoint) }
+                        }
                         ShortcutTrace.log("minicpm page read chars=\(snapshot.text.count) hasURL=\(snapshot.url != nil) src=\(source)")
                         return MiniCPMDesktopTools.encodeJSON([
                             "status": "done",
@@ -1644,8 +1656,11 @@ final class AppComposition {
                         guard !Task.isCancelled else {
                             return MiniCPMDesktopTools.encodeJSON(["status": "cancelled", "user_interrupted": "true", "message": "cancelled before writing"])
                         }
-                        let insertResult = await MainActor.run {
-                            AXTextInserter.insertAtCurrentFocusDetailed(text, allowTerminal: false, expectedPID: front.pid)
+                        let insertResult = await MainActor.run { () -> AXTextInserter.DirectInsertResult in
+                            if let caretPoint = AXTextInserter.focusedInsertionPoint(expectedPID: front.pid) {
+                                _ = self?.overlay.showTypingIntent(at: caretPoint)
+                            }
+                            return AXTextInserter.insertAtCurrentFocusDetailed(text, allowTerminal: false, expectedPID: front.pid)
                         }
                         switch insertResult {
                         case .inserted:
@@ -1756,6 +1771,16 @@ final class AppComposition {
                                 onStatus: { status in
                                     guard await taskRegistry.isActive(taskID: taskID, executionToken: executionToken) else { return }
                                     await assembly.overlay.show(state: .acting, detail: "CPM DIVE · \(status)")
+                                },
+                                onPointerActivity: { [weak self] point, isReading in
+                                    guard await taskRegistry.isActive(taskID: taskID, executionToken: executionToken) else { return }
+                                    await MainActor.run {
+                                        if isReading {
+                                            self?.overlay.showReadingIntent(at: point)
+                                        } else {
+                                            Task { await self?.overlay.showPointerIntent(at: point) }
+                                        }
+                                    }
                                 },
                                 navigateToTargetPage: { navGoal in
                                     final class NavTimeoutBox: @unchecked Sendable {
