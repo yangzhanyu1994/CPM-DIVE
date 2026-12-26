@@ -36,8 +36,19 @@ jobs:
       - name: Build
         run: swift build -Xswiftc -warnings-as-errors
       # Which tests stay out of the runner, and why, is in the script.
+      # These two suites measure wall-clock deadlines. Under full-suite load the
+      # confirmation can expire before its state is read, or task cancellation
+      # can miss its 12s budget. Run both first, with their original assertions.
       - name: Test
-        run: ./scripts/test.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          deadlines='SpokenApprovalTests|ShellTaskPipelineTests'
+          log="$RUNNER_TEMP/deadline-tests.log"
+          ./scripts/test.sh --filter "$deadlines" 2>&1 | tee "$log"
+          grep -F 'A spoken yes counts only from the person' "$log"
+          grep -F 'Suite ShellTaskPipelineTests' "$log"
+          ./scripts/test.sh --skip-build --skip "$deadlines"
 
   linux-portable:
     name: Linux portable build and tests
