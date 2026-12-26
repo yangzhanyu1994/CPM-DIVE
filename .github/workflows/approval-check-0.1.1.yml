@@ -1,0 +1,25 @@
+name: Recheck spoken approval on the v0.1.1 source
+on:
+  push:
+    branches: [release/v0.1.1]
+    paths: [.github/workflows/approval-check-0.1.1.yml]
+permissions:
+  contents: read
+jobs:
+  spoken:
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1715673ff88bd5190c99892e48958185cf0a0ced
+          persist-credentials: false
+      - name: Run SpokenApprovalTests three times independently
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_27.3.app
+          for trial in 1 2 3; do
+            echo "Run $trial"
+            ./scripts/test.sh --filter SpokenApprovalTests 2>&1 | tee "$RUNNER_TEMP/test-$trial.log"
+            grep -E 'Test run with [1-9][0-9]* tests?.* passed' "$RUNNER_TEMP/test-$trial.log"
+          done
