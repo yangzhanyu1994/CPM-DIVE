@@ -334,6 +334,9 @@ public actor MiniCPMRealtimeSession {
             cancelledCount += 1
         }
         onLog?("minicpm user takeover gen=\(actionGeneration) cancelled=\(cancelledCount)")
+        if running, exceptCallID == nil {
+            await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
+        }
     }
 
     /// 用户发出新的明确控制指令后解除接管暂停，恢复桌面操作派发。
@@ -552,13 +555,17 @@ public actor MiniCPMRealtimeSession {
             guard !dropInterruptedSpeech else { break }
             if !text.isEmpty {
                 spokenText += text
-                await dependencies.overlay?.showAnswer(spokenText, isComplete: false)
+                // Progress speech may overlap desktop work. Keep playing audio without
+                // replacing the live action overlay with a response card.
+                if activeToolTask == nil {
+                    await dependencies.overlay?.showAnswer(spokenText, isComplete: false)
+                }
             }
             if settings.generateAudio, !muted, let audio, !audio.isEmpty {
                 await play(audio: audio, sampleRate: sampleRate)
             }
         case .spokenEnd(let reason, let fullText):
-            let hasActiveTools = (activeToolTask != nil || !toolTasks.isEmpty)
+            let hasActiveTools = activeToolTask != nil
             if dropInterruptedSpeech {
                 dropInterruptedSpeech = false
                 spokenText = ""
@@ -571,12 +578,12 @@ public actor MiniCPMRealtimeSession {
             if let fullText, !fullText.isEmpty { spokenText = fullText }
             finishPlaybackStream()
             let finalAnswer = spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !finalAnswer.isEmpty {
+            if !hasActiveTools, !finalAnswer.isEmpty {
                 await dependencies.overlay?.showAnswer(finalAnswer, isComplete: true)
             } else if reason == "listen", !hasActiveTools {
                 await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
             }
-            if reason == "listen" {
+            if reason == "listen" || hasActiveTools {
                 spokenText = ""
             }
         case .toolCallDone(let call):
@@ -697,6 +704,7 @@ public actor MiniCPMRealtimeSession {
             return
         }
         let result = await dependencies.tools.execute(call)
+        guard running, !Task.isCancelled else { return }
         if result.contains("\"user_interrupted\"") {
             await recordUserTakeover(exceptCallID: call.id)
         }
@@ -709,8 +717,11 @@ public actor MiniCPMRealtimeSession {
             return
         }
         // 连续调用工具或任务仍在继续时保持 thinking 避免光标闪断；用户接管或真正回到纯监听时立即切回 listening 收起光标。
-        let hasQueuedTools = toolTasks.keys.contains(where: { $0 != call.id })
-        let stillInProgress = result.contains("\"status\":\"in_progress\"")
+        guard running, !Task.isCancelled else { return }
+        // Only queued executions own the overlay. Duplicate-call replies do not.
+        let hasQueuedTools = activeToolID != nil && activeToolID != call.id
+        let response = try? JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any]
+        let stillInProgress = response?["status"] as? String == "in_progress"
         if !pausedByUserTakeover && (hasQueuedTools || stillInProgress) {
             await dependencies.overlay?.show(state: .thinking, detail: nil)
         } else {
@@ -759,7 +770,7 @@ public actor MiniCPMRealtimeSession {
             playbackGeneration &+= 1
             let generation = playbackGeneration
             eventsContinuation.yield(.speaking)
-            if spokenText.isEmpty {
+            if spokenText.isEmpty, activeToolTask == nil {
                 await dependencies.overlay?.show(state: .thinking, detail: nil)
             }
             playbackTask = Task { [weak self] in

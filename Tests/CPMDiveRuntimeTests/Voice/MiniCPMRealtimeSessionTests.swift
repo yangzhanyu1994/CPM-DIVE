@@ -879,6 +879,8 @@ private actor RecordingTools: MiniCPMToolExecuting {
         // 交接重点：同一实时任务连续调用两个工具（且中途穿插 spokenEnd listen），
         // 期间不应闪断回 .listening 砍掉光标；全部工具结束后真正回到监听态再发 .listening 收起光标。
         actor StateRecorderOverlay: Overlay {
+            private(set) var answerCount = 0
+            func showAnswer(_ text: String, isComplete: Bool) async { answerCount += 1 }
             private(set) var states: [AgentState] = []
             func show(state: AgentState, detail: String?) async { states.append(state) }
             func highlight(_ rect: Rect, style: HighlightStyle) async {}
@@ -929,8 +931,13 @@ private actor RecordingTools: MiniCPMToolExecuting {
         socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_chain_1","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"打开浏览器\"}"}}"#)
         try await waitUntil { await tools.isFirstStarted() }
         socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_chain_2","call":{"name":"insert_text_at_cursor","arguments":"{\"text\":\"Aqara 官网\"}"}}"#)
+        socket.enqueue(#"{"type":"response.spoken.delta","steps":[{"kind":"text","text":"正在执行"}]}"#)
+        socket.enqueue(#"{"type":"response.spoken.end","reason":"listen","full_text":"正在执行"}"#)
         socket.enqueue(#"{"type":"response.spoken.end","reason":"listen"}"#)
-        for _ in 0..<40 { await Task.yield() }
+        // A duplicate reply proves the event loop has consumed both speech events.
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_sync","call":{"name":"insert_text_at_cursor","arguments":"{\"text\":\"Aqara 官网\"}"}}"#)
+        try await waitUntil { socket.sent().contains { $0.contains("tc_sync") && $0.contains("in_progress") } }
+        #expect(await overlay.answerCount == 0)
 
         // 放行第一个工具，等待两个工具全部跑完并真正回到监听态。
         await tools.releaseFirst()
@@ -948,6 +955,8 @@ private actor RecordingTools: MiniCPMToolExecuting {
         let betweenTools = recorded[firstActingIdx...lastActingIdx]
         #expect(!betweenTools.contains(.listening))
         #expect(recorded.last == .listening)
+        socket.enqueue(#"{"type":"response.spoken.end","reason":"listen","full_text":"完成"}"#)
+        try await waitUntil { await overlay.answerCount == 1 }
         await session.stop()
     }
 }

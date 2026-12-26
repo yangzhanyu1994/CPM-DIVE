@@ -309,6 +309,7 @@ public enum WebResearchToNotesPipeline: Sendable {
         locale: String,
         onStatus: (@Sendable (String) async -> Void)? = nil,
         onPointerActivity: (@Sendable (Point, Bool) async -> Void)? = nil,
+        onTypingPoint: (@MainActor @Sendable (Point) -> Void)? = nil,
         navigateToTargetPage: (@Sendable (String) async -> WebNavigationOutcome)? = nil,
         readActiveBrowser: (@Sendable () async -> PageContentSnapshot?)? = nil,
         scrollCollectPage: (@Sendable (PageContentSnapshot) async -> PageContentSnapshot?)? = nil,
@@ -453,13 +454,12 @@ public enum WebResearchToNotesPipeline: Sendable {
                 AXPageContentReader.isBrowserBundleID(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
             }
             if frontIsBrowser {
-                if let regionPoint = anchoredPage?.visibleRegionCenter {
-                    await onPointerActivity?(regionPoint, true)
-                }
                 if let scrolled = await AXPageContentReader.readFrontPageWithScrolling(
                     maxCharacters: 14_000,
                     maxScrollSteps: 5,
                     expectedPage: anchoredPage,
+                    onReadingPoint: { pt in await onPointerActivity?(pt, true) },
+                    isAuthorized: isExecutionStillAuthorized,
                     onScrollPoint: { pt in await onPointerActivity?(pt, false) }
                 ) {
                     axSnapshot = scrolled
@@ -471,6 +471,8 @@ public enum WebResearchToNotesPipeline: Sendable {
                             maxCharacters: 14_000,
                             maxScrollSteps: 5,
                             expectedPage: anchorForRetry,
+                            onReadingPoint: { pt in await onPointerActivity?(pt, true) },
+                            isAuthorized: isExecutionStillAuthorized,
                             onScrollPoint: { pt in await onPointerActivity?(pt, false) }
                         ) {
                             if AXPageContentReader.samePageIdentity(anchorForRetry, retrySnap),
@@ -498,6 +500,12 @@ public enum WebResearchToNotesPipeline: Sendable {
             }
         }
         if scrollAbortedByPageChange {
+            guard await isStillAuthorized() else {
+                return Outcome(
+                    status: .cancelled, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: 0, writtenChars: 0,
+                    message: zh ? "已取消本次整理任务。" : "Cancelled."
+                )
+            }
             return Outcome(
                 status: .unverified, succeeded: false, pageTitle: anchoredPage?.title ?? "", pageURL: anchoredPage?.url,
                 sourceChars: 0, writtenChars: 0,
@@ -609,7 +617,7 @@ public enum WebResearchToNotesPipeline: Sendable {
         if let writeNotes {
             writeResult = await writeNotes(organizedNote)
         } else {
-            writeResult = await writeToAppleNotes(organizedNote)
+            writeResult = await writeToAppleNotes(organizedNote, onTypingPoint: onTypingPoint)
         }
         switch writeResult {
         case let .written(actualChars):
@@ -776,7 +784,9 @@ public enum WebResearchToNotesPipeline: Sendable {
 
     /// 激活 Apple 备忘录（若主窗口已关闭则通过 openApplication + ⌘0 重建主窗口），新建一条笔记、
     /// 绑定目标窗口与编辑框身份、校验剪贴板版本后单次粘贴，并按真实净增量回读验收。
-    public static func writeToAppleNotes(_ text: String) async -> WriteResult {
+    public static func writeToAppleNotes(
+        _ text: String, onTypingPoint: (@MainActor @Sendable (Point) -> Void)? = nil
+    ) async -> WriteResult {
         guard !text.isEmpty, AXIsProcessTrusted() else { return .failed(reason: "无辅助功能权限或内容为空") }
         if Task.isCancelled { return .cancelled }
         let notesBundleID = "com.apple.Notes"
@@ -882,27 +892,32 @@ public enum WebResearchToNotesPipeline: Sendable {
 
         // 2. 写剪贴板前使用共用保护逻辑：若原剪贴板含不可完整备份的格式则绝不清空改写，并原子确认未取消、目标正文聚焦可读。
         let pastePrep = await MainActor.run { () -> (ok: Bool, incompleteClipboard: Bool, snapshot: AXTextInserter.ClipboardSnapshot?, ourChangeCount: Int) in
-            let currentIdentity = readNotesBodyIdentity(pid: pid)
-            let focusedHash = readFocusedElementHash(pid: pid)
-            guard canSendPasteToNotes(
-                isCancelled: Task.isCancelled,
-                expectedPID: pid,
-                frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
-                expectedChangeCount: 0,
-                currentChangeCount: 0,
-                expectedTarget: target,
-                currentIdentity: currentIdentity,
-                actualFocusedElementHash: focusedHash
-            ) else {
-                return (false, false, nil, 0)
+            @MainActor func stillFocused() -> Bool {
+                let current = readNotesBodyIdentity(pid: pid)
+                let focused = readFocusedElementHash(pid: pid)
+                return canSendPasteToNotes(
+                    isCancelled: Task.isCancelled, expectedPID: pid,
+                    frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                    expectedChangeCount: 0, currentChangeCount: 0, expectedTarget: target,
+                    currentIdentity: current, actualFocusedElementHash: focused
+                )
+            }
+            guard stillFocused() else { return (false, false, nil, 0) }
+            if let onTypingPoint, target.elementHash != 0,
+               let point = AXTextInserter.focusedInsertionPoint(expectedPID: pid, expectedElementHash: target.elementHash) {
+                guard stillFocused() else { return (false, false, nil, 0) }
+                onTypingPoint(point)
             }
             let pb = NSPasteboard.general
-            guard let prepared = AXTextInserter.ClipboardSnapshot.prepareTemporaryWrite(text, on: pb) else {
-                return (false, true, nil, 0)
+            guard let prepared = AXTextInserter.ClipboardSnapshot.prepareTemporaryWrite(
+                text, on: pb, validate: stillFocused
+            ) else {
+                return (false, stillFocused(), nil, 0)
             }
             return (true, false, prepared.snapshot, prepared.changeCount)
         }
         guard pastePrep.ok else {
+            if Task.isCancelled { return .cancelled }
             if pastePrep.incompleteClipboard {
                 ShortcutTrace.log("web-pipeline notes abort before clipboard: incomplete clipboard snapshot protected")
                 return .failed(reason: "当前剪贴板含不可完整备份的格式，已保护原剪贴板未执行粘贴")

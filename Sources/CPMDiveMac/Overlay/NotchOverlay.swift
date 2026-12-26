@@ -153,6 +153,7 @@ public final class NotchOverlay: Overlay {
 
     /// Ignores .awaitingConfirmation. Only requestConfirmation(_:) can present a prompt.
     public func show(state: AgentState, detail: String?) async {
+        let restarting = (state == .acting || state == .thinking) && comet.isReturningHome
         if state == .acting || state == .thinking {
             acceptsPointer = true
             comet.setThinking(state == .thinking)
@@ -193,7 +194,7 @@ public final class NotchOverlay: Overlay {
         }
         let detail = detail.map(Redactor.redact)
         if state != .acting { clearMarks() }
-        if state != .error, presentedToken == nil, pendingAfterAction == nil,
+        if !restarting, state != .error, presentedToken == nil, pendingAfterAction == nil,
            motion?.closing == false, self.state == state, self.detail == detail { return }
         gate.cancel()
         presentedToken = nil
@@ -206,7 +207,11 @@ public final class NotchOverlay: Overlay {
         cancelErrorExpiry()
         render()
         // Park at the status pill until a step supplies its destination.
-        if state == .acting, acceptsPointer, !comet.isRunning, !reduceMotion(), pill.isVisible,
+        // A new task may arrive during the previous task's fade. Replace its path in
+        // the same window before the next frame can stop the animation.
+        if restarting && (reduceMotion() || !pill.isVisible || pill.screen == nil) { comet.stop() }
+        if (state == .acting && !comet.isRunning) || restarting,
+           acceptsPointer, !reduceMotion(), pill.isVisible,
            let screen = pill.screen {
             let home = CGPoint(x: pill.frame.midX, y: pill.frame.minY + 12)
             signals.pointing = true

@@ -518,6 +518,9 @@ public struct SessionAssembly: Sendable {
                                 }
                             }
                         },
+                        onTypingPoint: { point in
+                            _ = researchPointerOverlay?.showTypingIntent(at: point)
+                        },
                         navigateToTargetPage: navigate
                     )
                     // 返回精确状态与文案，避免取消/未核实/失败被协调器记作 completed。

@@ -191,6 +191,26 @@ struct DobraPanelTests {
         try await waitFor { panels.isEmpty }
     }
 
+    @Test func nextActionReplacesReturnFlightWithoutWaitingForNewCoordinates() async throws {
+        let overlay = NotchOverlay(actionHoldDuration: .zero, reduceMotion: { false })
+        await overlay.show(state: .acting, detail: nil)
+        try #require(overlay.guidePointer(to: Point(x: 240, y: 240), milliseconds: 0))
+        let comet = try #require(panels.first { $0.frame.size == CGSize(width: 420, height: 420) })
+        await overlay.show(state: .idle, detail: nil)
+        await overlay.hide()
+        #expect(comet.isVisible)
+        await overlay.show(state: .acting, detail: nil)
+        // The old return flight would have finished after at most 260 ms.
+        try await Task.sleep(for: .milliseconds(340))
+        #expect(comet.isVisible)
+        #expect(overlay.hasActivePointerAnimationForTesting)
+        await overlay.show(state: .interrupted, detail: nil)
+        #expect(!comet.isVisible)
+        #expect(!overlay.hasActivePointerAnimationForTesting)
+        await overlay.hide()
+        try await waitFor { panels.isEmpty }
+    }
+
     @Test func typingAndReadingReuseSingleCometAndIdleReturnsHomeWithoutTimerLeak() async throws {
         let overlay = NotchOverlay(actionHoldDuration: .zero, reduceMotion: { false })
         await overlay.show(state: .acting, detail: nil)

@@ -367,7 +367,7 @@ private final class CometDrawing: NSView {
             NSColor.systemCyan.withAlphaComponent(0.95 * caretBlink * alphaScale).setFill()
             NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
         case .reading:
-            let sweep = sin(phase) * 26
+            // The actual AX text node supplies the location. Pulse in place until it changes.
             let scanLine = NSBezierPath()
             scanLine.move(to: CGPoint(x: c.x - 28, y: c.y - 2))
             scanLine.line(to: CGPoint(x: c.x + 28, y: c.y - 2))
@@ -375,8 +375,8 @@ private final class CometDrawing: NSView {
             scanLine.lineWidth = 3
             NSColor(calibratedRed: 0.35, green: 0.52, blue: 1, alpha: 0.28 * alphaScale).setStroke()
             scanLine.stroke()
-            let dot = CGPoint(x: c.x + sweep, y: c.y - 2)
-            NSColor.systemCyan.withAlphaComponent(0.92 * alphaScale).setFill()
+            let dot = CGPoint(x: c.x, y: c.y - 2)
+            NSColor.systemCyan.withAlphaComponent((0.65 + 0.3 * sin(phase)) * alphaScale).setFill()
             NSBezierPath(ovalIn: CGRect(x: dot.x - 3.5, y: dot.y - 3.5, width: 7, height: 7)).fill()
         case .pointing, .returningHome:
             for step in 0...12 {
