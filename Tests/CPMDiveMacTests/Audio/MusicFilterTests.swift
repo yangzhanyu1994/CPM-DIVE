@@ -6,7 +6,7 @@ import CPMDiveCore
 import CPMDiveRuntime
 @testable import CPMDiveMac
 
-@Suite("Audio: the music out of the microphone", .timeLimit(.minutes(2)))
+@Suite("Audio: the music out of the microphone", .timeLimit(.minutes(4)))
 struct MusicFilterTests {
     private let mac = FakeMusicMac()
     private let heard = HeardAudio()

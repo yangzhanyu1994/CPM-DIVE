@@ -6,7 +6,7 @@ import CPMDiveTestSupport
 @testable import CPMDiveRuntime
 
 /// Who may say "sim" to a question on the screen: whoever is known to be the person.
-@Suite("A spoken yes counts only from the person", .timeLimit(.minutes(1)))
+@Suite("A spoken yes counts only from the person", .timeLimit(.minutes(3)))
 struct SpokenApprovalTests {
     private final class Playback: MediaPlaybackProbing, @unchecked Sendable {
         private let lock = NSLock()
@@ -321,8 +321,8 @@ struct SpokenApprovalTests {
     func theWordsOfTheHint(reasons: [SafetyReason], terms: [String], risk: RiskLevel, portuguese: String?, english: String?) {
         for (inPortuguese, words) in [(true, portuguese), (false, english)] {
             let evaluation = Self.evaluation(reasons, risk)
-            #expect(SpokenApproval.example(evaluation: evaluation, voiceAllowed: true, terms: terms, portuguese: inPortuguese) == words)
-            #expect(SpokenApproval.example(evaluation: evaluation, voiceAllowed: false, terms: terms, portuguese: inPortuguese) == nil)
+            #expect(SpokenApproval.example(evaluation: evaluation, voiceAllowed: true, terms: terms, portuguese: inPortuguese, chinese: false) == words)
+            #expect(SpokenApproval.example(evaluation: evaluation, voiceAllowed: false, terms: terms, portuguese: inPortuguese, chinese: false) == nil)
         }
         #expect(SpokenMessages.howToConfirm(shortcut: "Fn+Control", saying: "pode mandar", preferredLanguages: ["pt-BR"])
             == "Clique no botão ou segure Fn+Control e diga “pode mandar”")

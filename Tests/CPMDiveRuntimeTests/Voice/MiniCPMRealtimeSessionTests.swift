@@ -66,7 +66,7 @@ private actor RecordingTools: MiniCPMToolExecuting {
     }
 }
 
-@Suite struct MiniCPMRealtimeSessionTests {
+@Suite(.serialized) struct MiniCPMRealtimeSessionTests {
     @Test func omniSessionSendsAudioAndOneJPEGThenReturnsToolResult() async throws {
         let socket = SessionSocket()
         socket.enqueue(#"{"type":"session.created","session_id":"sess_omni"}"#)
@@ -748,15 +748,18 @@ private actor RecordingTools: MiniCPMToolExecuting {
             }
         }
         try await session.start()
-        // 仅送静音音频，不应重置活跃计时器；按真实时间轮询等待自动挂断事件。
+        // 仅送静音音频，不应重置活跃计时器；保留最小轮询次数，避免 CI 全并发短暂抢占导致尚未调度即跳出循环。
         input.deliver(pcmChunk(samples: 1_600, amplitude: 0))
         let deadline = ContinuousClock.now.advanced(by: .seconds(6))
-        while ContinuousClock.now < deadline {
+        var attempts = 0
+        while attempts < 80 || ContinuousClock.now < deadline {
             if await log.timedOut, await log.closed { break }
+            attempts += 1
             try await Task.sleep(for: .milliseconds(25))
         }
         #expect(await log.timedOut == true)
         #expect(await log.closed == true)
+        await session.stop()
         monitor.cancel()
     }
 
@@ -804,13 +807,16 @@ private actor RecordingTools: MiniCPMToolExecuting {
                 }
             }
             let deadline = ContinuousClock.now.advanced(by: .seconds(6))
-            while ContinuousClock.now < deadline {
+            var attempts = 0
+            while attempts < 80 || ContinuousClock.now < deadline {
                 if await log.timedOut, await log.closed { break }
+                attempts += 1
                 try await Task.sleep(for: .milliseconds(20))
             }
             feeder.cancel()
             #expect(await log.timedOut == true)
             #expect(await log.closed == true)
+            await session.stop()
             monitor.cancel()
         }
 
@@ -866,11 +872,14 @@ private actor RecordingTools: MiniCPMToolExecuting {
             // 放行工具后重新起算空闲 80ms，随后准时自动挂断。
             await slowTool.finish()
             let deadline = ContinuousClock.now.advanced(by: .seconds(6))
-            while ContinuousClock.now < deadline {
+            var attempts = 0
+            while attempts < 80 || ContinuousClock.now < deadline {
                 if await log.timedOut { break }
+                attempts += 1
                 try await Task.sleep(for: .milliseconds(20))
             }
             #expect(await log.timedOut == true)
+            await session.stop()
             monitor.cancel()
         }
     }
