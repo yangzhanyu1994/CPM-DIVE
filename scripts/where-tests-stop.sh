@@ -6,7 +6,7 @@
 set -u
 
 runner=$1
-quiet_limit=90 # seconds with less than 1 s of CPU time
+quiet_limit=180 # seconds with less than 1 s of CPU time (avoids killing legitimate real-time sleep suites like DraftAtPause)
 
 # CPU seconds used so far by process $1; ps prints it as [[h:]m:]s.
 cpu_seconds() {
