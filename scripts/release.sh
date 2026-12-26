@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds a notarized Versailles-<version>.dmg that opens without a security
+# Builds a notarized CPM-DIVE-<version>.dmg that opens without a security
 # warning on Apple Silicon Macs. It publishes nothing.
 #
 # Usage:
@@ -19,7 +19,7 @@ set +x
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-APP_NAME="Versailles.app"
+APP_NAME="CPM DIVE.app"
 RELEASE_DIR="${VERSAILLES_RELEASE_DIR:-${HOME}/.versailles-build/release}"
 NOTARY_PROFILE="${VERSAILLES_NOTARY_PROFILE:-versailles-notary}"
 SIGNING_ENV="${HOME}/.config/versailles/signing.env"
@@ -53,7 +53,12 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$CHECK" -eq 0 ]; then
-    if ! printf '%s' "$VERSION" | awk 'NR == 1 && /^[0-9]+\.[0-9]+\.[0-9]+$/ { ok = 1 } END { exit !(ok && NR == 1) }'; then
+    # AppVersionNumber accepts up to six digits per component and prints no leading zeros.
+    # Keep the tag and asset paths identical to the updater's canonical version.
+    if ! printf '%s\n' "$VERSION" | awk -F '[.]' '
+        NR != 1 || NF != 3 { exit 1 }
+        { for (i = 1; i <= NF; i++) if ($i !~ /^(0|[1-9][0-9]*)$/ || length($i) > 6) exit 1 }
+    '; then
         echo "release: --version X.Y.Z is required" >&2
         usage >&2
         exit 2
@@ -203,7 +208,7 @@ check_prerequisites() {
         esac
     fi
     report "$found" "Developer ID Application signing identity" \
-        "Set VERSAILLES_SIGN_IDENTITY to one that is installed in the keychain (see docs/publicar-versao.md)."
+        "Set VERSAILLES_SIGN_IDENTITY to one that is installed in the keychain."
 
     if [ -n "${VERSAILLES_PROVISION_PROFILE:-}" ]; then
         if profile_names_no_device "$VERSAILLES_PROVISION_PROFILE"; then found=0; else found=1; fi
@@ -254,8 +259,11 @@ assess() {
 
 verify_bundle() {
     app=$1
-    bin="$app/Contents/MacOS/Versailles"
     plist="$app/Contents/Info.plist"
+    executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")
+    [ "$executable" = "CPMDive" ] || fail "unexpected CFBundleExecutable in $APP_NAME"
+    bin="$app/Contents/MacOS/$executable"
+    [ -f "$bin" ] && [ -x "$bin" ] || fail "missing executable in $APP_NAME"
 
     for document in LICENSE NOTICE; do
         cmp -s "$ROOT/$document" "$app/Contents/Resources/$document" || fail "$document is missing from the app"
@@ -330,7 +338,8 @@ main() {
     else
         out="$RELEASE_DIR/dist"
     fi
-    name="Versailles-$VERSION"
+    # UpdateFeed matches the asset and its optional checksum by exact name.
+    name="CPM-DIVE-$VERSION"
     WORK="$RELEASE_DIR/work"
     rm -rf "$WORK"
     mkdir -p "$WORK" "$out"
@@ -384,7 +393,7 @@ main() {
     else
         step "Nothing was published. To create the GitHub release as a draft:"
     fi
-    printf '  gh release create v%s "%s" "%s" --title "Versailles %s" --generate-notes --draft\n' \
+    printf '  gh release create v%s "%s" "%s" --title "CPM DIVE %s" --generate-notes --draft\n' \
         "$VERSION" "$RELEASE_DIR/dist/$name.dmg" "$RELEASE_DIR/dist/$name.dmg.sha256" "$VERSION"
 }
 

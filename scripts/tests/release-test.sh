@@ -235,17 +235,20 @@ run_script() {
 run_release() { run_script "$RELEASE_SCRIPT" "$@"; }
 
 submissions() { grep -c '^xcrun: notarytool submit' "$TRACE" || true; }
-no_release_file() { [ ! -e "$OUT/dist/Versailles-0.1.0.dmg" ] && [ ! -e "$OUT/dist/Versailles-0.1.0.dmg.sha256" ]; }
+no_release_file() { [ ! -e "$OUT/dist/CPM-DIVE-0.1.0.dmg" ] && [ ! -e "$OUT/dist/CPM-DIVE-0.1.0.dmg.sha256" ]; }
 
 echo "Test 1: a real run"
 setup_case real
 run_release --version 0.1.0
 assert_eq "exit code" "0" "$RC"
-assert_true "disk image exists" test -f "$OUT/dist/Versailles-0.1.0.dmg"
-assert_true "checksum verifies" sh -c 'cd "$1" && shasum -a 256 -c Versailles-0.1.0.dmg.sha256 >/dev/null' _ "$OUT/dist"
+assert_true "disk image exists" test -f "$OUT/dist/CPM-DIVE-0.1.0.dmg"
+assert_true "checksum verifies" sh -c 'cd "$1" && shasum -a 256 -c CPM-DIVE-0.1.0.dmg.sha256 >/dev/null' _ "$OUT/dist"
 assert_eq "app and disk image submitted" "2" "$(submissions)"
 assert_eq "app and disk image stapled" "2" "$(grep -c '^xcrun: stapler staple' "$TRACE")"
 assert_true "disk image assessed" has "spctl: --assess --verbose=4 --type open" "$TRACE"
+assert_true "app in the image" has "CPM DIVE.app" "$TRACE.dmg-contents"
+assert_true "executable packaged" test -x "$OUT/build/CPM DIVE.app/Contents/MacOS/CPMDive"
+assert_true "checks the packaged executable" has "xcrun: lipo -archs $OUT/build/CPM DIVE.app/Contents/MacOS/CPMDive" "$TRACE"
 assert_true "Applications shortcut in the image" has "Applications" "$TRACE.dmg-contents"
 assert_true "disk icon in the image" has ".VolumeIcon.icns" "$TRACE.dmg-contents"
 assert_true "window layout in the image" cmp -s "$ROOT/Resources/DiskImage/DS_Store" "$TRACE.ds-store"
@@ -254,29 +257,32 @@ assert_true "disk icon switched on" has "xattr: -wx com.apple.FinderInfo 0000000
 assert_true "mounted without opening a window" has "-nobrowse -noautoopen" "$TRACE"
 assert_true "unmounted at the end" test ! -e "$TRACE.mounted"
 assert_true "still HFS+ and compressed" sh -c 'grep -q "create .*-fs HFS+" "$1" && grep -q "convert .*-format UDZO" "$1"' _ "$TRACE"
-assert_true "LICENSE in the app" cmp -s "$ROOT/LICENSE" "$OUT/build/Versailles.app/Contents/Resources/LICENSE"
-assert_true "NOTICE in the app" cmp -s "$ROOT/NOTICE" "$OUT/build/Versailles.app/Contents/Resources/NOTICE"
-assert_true "sound of the name in the app" cmp -s "$ROOT/Resources/NameSound/wake-name.f16" "$OUT/build/Versailles.app/Contents/Resources/wake-name.f16"
+assert_true "LICENSE in the app" cmp -s "$ROOT/LICENSE" "$OUT/build/CPM DIVE.app/Contents/Resources/LICENSE"
+assert_true "NOTICE in the app" cmp -s "$ROOT/NOTICE" "$OUT/build/CPM DIVE.app/Contents/Resources/NOTICE"
+assert_true "sound of the name in the app" cmp -s "$ROOT/Resources/NameSound/wake-name.f16" "$OUT/build/CPM DIVE.app/Contents/Resources/wake-name.f16"
 assert_true "debug paths stripped" has "xcrun: strip -S" "$TRACE"
 assert_true "build folder rpath removed" has "install_name_tool -delete_rpath /Users/someone/build/Frameworks" "$TRACE"
 assert_true "system rpath kept" lacks "-delete_rpath /usr/lib/swift" "$TRACE"
-assert_true "shows the GitHub command" has 'gh release create v0.1.0 "' "$LOG"
+assert_true "draft uses the updater filenames and product name" has \
+    "gh release create v0.1.0 \"$OUT/dist/CPM-DIVE-0.1.0.dmg\" \"$OUT/dist/CPM-DIVE-0.1.0.dmg.sha256\" --title \"CPM DIVE 0.1.0\" --generate-notes --draft" "$LOG"
 assert_true "says nothing was published" has "Nothing was published" "$LOG"
 
 echo "Test 2: the requested version reaches Info.plist"
 setup_case version
 run_release --version 2.3.4
 assert_eq "exit code" "0" "$RC"
+assert_true "versioned image exists" test -f "$OUT/dist/CPM-DIVE-2.3.4.dmg"
+assert_true "versioned checksum verifies" sh -c 'cd "$1" && shasum -a 256 -c CPM-DIVE-2.3.4.dmg.sha256 >/dev/null' _ "$OUT/dist"
 assert_eq "Info.plist version" "2.3.4" \
-    "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$OUT/build/Versailles.app/Contents/Info.plist")"
-assert_true "no report address by default" lacks "VersaillesReportURL" "$OUT/build/Versailles.app/Contents/Info.plist"
+    "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$OUT/build/CPM DIVE.app/Contents/Info.plist")"
+assert_true "no report address by default" lacks "VersaillesReportURL" "$OUT/build/CPM DIVE.app/Contents/Info.plist"
 setup_case report_address
 export VERSAILLES_REPORT_URL="https://reports.example.com/a&b"
 run_release --version 2.3.4
 unset VERSAILLES_REPORT_URL
 assert_eq "exit code with a report address" "0" "$RC"
 assert_eq "Info.plist report address" "https://reports.example.com/a&b" \
-    "$(/usr/libexec/PlistBuddy -c 'Print :VersaillesReportURL' "$OUT/build/Versailles.app/Contents/Info.plist")"
+    "$(/usr/libexec/PlistBuddy -c 'Print :VersaillesReportURL' "$OUT/build/CPM DIVE.app/Contents/Info.plist")"
 
 echo "Test 3: --dry-run sends nothing"
 setup_case dry
@@ -284,7 +290,8 @@ run_release --version 0.1.0 --dry-run
 assert_eq "exit code" "0" "$RC"
 assert_eq "no submission" "0" "$(submissions)"
 assert_true "no stapling" lacks "xcrun: stapler" "$TRACE"
-assert_true "image kept apart" test -f "$OUT/dist/dry-run/Versailles-0.1.0.dmg"
+assert_true "image kept apart" test -f "$OUT/dist/dry-run/CPM-DIVE-0.1.0.dmg"
+assert_true "dry-run checksum verifies" sh -c 'cd "$1" && shasum -a 256 -c CPM-DIVE-0.1.0.dmg.sha256 >/dev/null' _ "$OUT/dist/dry-run"
 assert_true "no file where a real release goes" no_release_file
 assert_true "warns it is not notarized" has "NOT notarized" "$LOG"
 
@@ -352,7 +359,7 @@ setup_case refuse_app
 export STUB_REFUSE=zip
 run_release --version 0.1.0
 assert_eq "exit code" "1" "$RC"
-assert_true "says it was refused" has "Apple did not accept Versailles-0.1.0.zip" "$LOG"
+assert_true "says it was refused" has "Apple did not accept CPM-DIVE-0.1.0.zip" "$LOG"
 assert_true "prints Apple's log" has '"issue":"not signed"' "$LOG"
 assert_true "nothing stapled" lacks "xcrun: stapler" "$TRACE"
 assert_true "no release file" no_release_file
@@ -360,7 +367,7 @@ assert_true "no release file" no_release_file
 echo "Test 8: Apple refuses the disk image; an older file does not survive"
 setup_case refuse_dmg
 mkdir -p "$OUT/dist"
-echo old > "$OUT/dist/Versailles-0.1.0.dmg"
+echo old > "$OUT/dist/CPM-DIVE-0.1.0.dmg"
 export STUB_REFUSE=dmg
 run_release --version 0.1.0
 assert_eq "exit code" "1" "$RC"
@@ -398,7 +405,7 @@ assert_true "background up to 500 KB" test "$(wc -c < "$TIFF")" -le 512000
 
 echo "Test 9: wrong version"
 setup_case bad_version
-for bad in "" "0.1" "v0.1.0" "0.1.0-beta" '0.1.0; touch x'; do
+for bad in "" "0.1" "0.01.0" "1.0.1234567" "v0.1.0" "0.1.0-beta" '0.1.0; touch x'; do
     run_release --version "$bad"
     assert_eq "rejects '$bad'" "2" "$RC"
 done
@@ -414,6 +421,24 @@ run_script "$FAKE_ROOT/scripts/release.sh" --version 0.1.0
 assert_eq "exit code" "1" "$RC"
 assert_true "names both versions" has "Info.plist has version '9.9.9', expected '0.1.0'" "$LOG"
 assert_eq "no submission" "0" "$(submissions)"
+
+echo "Test 9b: the executable name or file no longer matches the package"
+for failure in wrong_name missing_binary; do
+    setup_case "$failure"
+    cp "$ROOT/scripts/package-app.sh" "$FAKE_ROOT/scripts/package-app.sh"
+    if [ "$failure" = wrong_name ]; then
+        echo '/usr/libexec/PlistBuddy -c "Set :CFBundleExecutable Wrong" "$APP_DEST/Contents/Info.plist"' >> "$FAKE_ROOT/scripts/package-app.sh"
+        reason="unexpected CFBundleExecutable"
+    else
+        echo 'rm "$APP_DEST/Contents/MacOS/CPMDive"' >> "$FAKE_ROOT/scripts/package-app.sh"
+        reason="missing executable"
+    fi
+    run_script "$FAKE_ROOT/scripts/release.sh" --version 0.1.0
+    assert_eq "exit code" "1" "$RC"
+    assert_true "explains $failure" has "$reason" "$LOG"
+    assert_eq "no submission" "0" "$(submissions)"
+    assert_true "no release file" no_release_file
+done
 
 echo "Test 10: a library or a system version that friends do not have"
 setup_case outside_library
@@ -459,7 +484,7 @@ export VERSAILLES_PROVISION_PROFILE="$CASE_DIR/distribution.provisionprofile"
 profile "<key>ProvisionsAllDevices</key><true/>" > "$VERSAILLES_PROVISION_PROFILE"
 run_release --version 0.1.0
 assert_eq "one for every Mac: exit code" "0" "$RC"
-assert_true "it is in the app" cmp -s "$VERSAILLES_PROVISION_PROFILE" "$OUT/build/Versailles.app/Contents/embedded.provisionprofile"
+assert_true "it is in the app" cmp -s "$VERSAILLES_PROVISION_PROFILE" "$OUT/build/CPM DIVE.app/Contents/embedded.provisionprofile"
 
 echo "Test 11: secrets that try to reach the log"
 setup_case unknown_argument
