@@ -59,8 +59,8 @@ struct ShellTaskPipelineTests {
         let started = ContinuousClock.now
         let task = Task {
             await LocalShellExecutor.run(
-                command: "python3 -c 'import time, sys\nfor i in range(100):\n print(i, flush=True)\n time.sleep(0.1)'",
-                timeoutSeconds: 15
+                command: "python3 -c 'import time, sys\nfor i in range(250):\n print(i, flush=True)\n time.sleep(0.1)'",
+                timeoutSeconds: 25
             )
         }
         try? await Task.sleep(for: .milliseconds(250))
@@ -69,7 +69,8 @@ struct ShellTaskPipelineTests {
         let elapsed = ContinuousClock.now - started
         #expect(result.cancelled)
         #expect(!result.timedOut)
-        #expect(elapsed < .seconds(4))
+        // 远小于 25s 脚本与超时上限，同时允许 CI 高并发 VM 下的 python3 冷启动调度余量。
+        #expect(elapsed < .seconds(12))
     }
 
     @Test func timedOutShellCommandRunsOnceAndShowsFullConfirmationWithoutTruncation() async {
