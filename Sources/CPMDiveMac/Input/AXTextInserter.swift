@@ -143,6 +143,77 @@ public final class AXTextInserter: TextInserter, Sendable {
         return NSRange(location: cfRange.location, length: cfRange.length)
     }
 
+    /// 读取前台外部应用当前聚焦文本输入框的真实可信插入点坐标（左上角 y 向下全局坐标系）：
+    /// 优先用 `kAXBoundsForRangeParameterizedAttribute` 读当前光标位置，退化读聚焦输入框中心；
+    /// 自动跳过密码框、密码管理器与自身进程，无法可靠读取时返回 `nil`（绝不伪造坐标）。
+    @MainActor
+    public static func focusedInsertionPoint(expectedPID: pid_t? = nil, expectedElementHash: UInt? = nil) -> Point? {
+        guard AXIsProcessTrusted() else { return nil }
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            return nil
+        }
+        if let expectedPID, front.processIdentifier != expectedPID { return nil }
+        if front.bundleIdentifier.map(KnownApplications.isPasswordManager) == true { return nil }
+        let appElement = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, 0.08)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        let focused = unsafeDowncast(focusedRef as AnyObject, to: AXUIElement.self)
+        if let expectedElementHash, CFHash(focused) != expectedElementHash { return nil }
+        AXUIElementSetMessagingTimeout(focused, 0.08)
+        return insertionPoint(in: focused)
+    }
+
+    private static func insertionPoint(in focused: AXUIElement) -> Point? {
+        guard !Task.isCancelled,
+              string(focused, kAXSubroleAttribute) != (kAXSecureTextFieldSubrole as String) else { return nil }
+
+        // 1. 优先读取精确选区/光标的屏幕矩形（kAXBoundsForRangeParameterizedAttribute）。
+        var rangeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+           let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() {
+            var boundsRef: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(
+                focused,
+                kAXBoundsForRangeParameterizedAttribute as CFString,
+                rangeRef,
+                &boundsRef
+            ) == .success,
+               let boundsRef, CFGetTypeID(boundsRef) == AXValueGetTypeID() {
+                var rect = CGRect.zero
+                if AXValueGetValue(unsafeDowncast(boundsRef, to: AXValue.self), .cgRect, &rect),
+                   rect.origin.x.isFinite, rect.origin.y.isFinite,
+                   rect.height > 2, rect.width >= 0 {
+                    return Point(x: Double(rect.midX), y: Double(rect.midY))
+                }
+            }
+        }
+
+        // 2. 退化读取聚焦输入框本身的可见区域中心。
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focused, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(focused, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posRef, let sizeRef,
+              CFGetTypeID(posRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
+            return nil
+        }
+        var origin = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(unsafeDowncast(posRef, to: AXValue.self), .cgPoint, &origin),
+              AXValueGetValue(unsafeDowncast(sizeRef, to: AXValue.self), .cgSize, &size),
+              origin.x.isFinite, origin.y.isFinite,
+              size.width > 10, size.height > 10 else {
+            return nil
+        }
+        return Point(x: Double(origin.x + min(size.width * 0.5, 160)), y: Double(origin.y + min(size.height * 0.5, 60)))
+    }
+
     /// Reads the currently selected text in the frontmost external application, if any.
     /// Never reads password fields, password managers, or Versailles itself, and caps length for prompt safety.
     public static func readSelectedTextInFrontApp(maxCharacters: Int = 4_000) -> String? {
@@ -243,13 +314,17 @@ public final class AXTextInserter: TextInserter, Sendable {
         public static func prepareTemporaryWrite(
             _ text: String,
             on pasteboard: NSPasteboard,
-            overrideSnapshot: ClipboardSnapshot? = nil
+            overrideSnapshot: ClipboardSnapshot? = nil,
+            validate: @MainActor () -> Bool = { true }
         ) -> (snapshot: ClipboardSnapshot, changeCount: Int)? {
+            let originalCount = pasteboard.changeCount
             let snapshot = overrideSnapshot ?? capture(from: pasteboard)
             let hasExistingItems = !(pasteboard.pasteboardItems ?? []).isEmpty
             if !snapshot.isComplete && hasExistingItems {
                 return nil
             }
+            // Reading lazy pasteboard data can block. Never replace a newer copy.
+            guard validate(), !Task.isCancelled, pasteboard.changeCount == originalCount else { return nil }
             pasteboard.clearContents()
             guard pasteboard.setString(text, forType: .string) else {
                 snapshot.restore(to: pasteboard)
@@ -274,98 +349,87 @@ public final class AXTextInserter: TextInserter, Sendable {
         insertAtCurrentFocusDetailed(text, allowTerminal: allowTerminal, expectedPID: expectedPID) == .inserted
     }
 
+    private static func focusedAXElement(_ app: AXUIElement, _ attribute: String) -> AXUIElement? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, attribute as CFString, &ref) == .success,
+              let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+        return unsafeDowncast(ref, to: AXUIElement.self)
+    }
+
+    static func acceptsFocus(isCancelled: Bool, sameApp: Bool, sameWindow: Bool,
+                             sameField: Bool, sameSelection: Bool, secure: Bool) -> Bool {
+        !isCancelled && sameApp && sameWindow && sameField && sameSelection && !secure
+    }
+
     @MainActor
-    public static func insertAtCurrentFocusDetailed(_ text: String, allowTerminal: Bool = true, expectedPID: pid_t? = nil) -> DirectInsertResult {
-        guard !text.isEmpty, AXIsProcessTrusted() else { return .failed }
-        guard let front = NSWorkspace.shared.frontmostApplication,
-              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
-            return .failed
-        }
+    public static func insertAtCurrentFocusDetailed(
+        _ text: String, allowTerminal: Bool = true, expectedPID: pid_t? = nil,
+        onInsertionPoint: (@MainActor (Point) -> Void)? = nil
+    ) -> DirectInsertResult {
+        guard !Task.isCancelled, !text.isEmpty, AXIsProcessTrusted(),
+              let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return .failed }
         let targetPID = front.processIdentifier
-        if let expectedPID, targetPID != expectedPID {
-            return .failed
-        }
+        if let expectedPID, targetPID != expectedPID { return .failed }
         let bundleID = front.bundleIdentifier
-        if bundleID.map(KnownApplications.isPasswordManager) == true { return .failed }
+        if KnownApplications.isPasswordManager(bundleID, name: front.localizedName ?? "") { return .failed }
         if !allowTerminal, KnownApplications.isTerminal(bundleID) { return .failed }
-        let appElement = AXUIElementCreateApplication(targetPID)
-        AXUIElementSetMessagingTimeout(appElement, 0.15)
-        var focusedWindowRef: CFTypeRef?
-        let initialWindowTitle: String? = {
-            guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWindowRef) == .success,
-                  let focusedWindowRef, CFGetTypeID(focusedWindowRef) == AXUIElementGetTypeID() else { return nil }
-            let win = unsafeDowncast(focusedWindowRef as AnyObject, to: AXUIElement.self)
-            return string(win, kAXTitleAttribute)
-        }()
-        var focusedElement: AXUIElement?
-        var beforeValue: String?
-        var beforeSelectedText: String?
-        var beforeSelectedRange: NSRange?
-        var focusedRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-           let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
-            let focused = unsafeDowncast(focusedRef as AnyObject, to: AXUIElement.self)
-            focusedElement = focused
-            AXUIElementSetMessagingTimeout(focused, 0.15)
-            beforeValue = string(focused, kAXValueAttribute)
-            beforeSelectedText = string(focused, kAXSelectedTextAttribute)
-            beforeSelectedRange = Self.selectedRange(focused)
-            let refusal = AXTextInsertionPolicy.refusal(
-                bundleID: bundleID,
-                role: string(focused, kAXRoleAttribute),
-                subrole: string(focused, kAXSubroleAttribute)
-            )
-            if case .secureField = refusal { return .failed }
-            // 多行长文本写入备忘录等富文本编辑器时，AXSelectedText 容易丢换行或截断，改走下方剪贴板 ⌘V 一次性完整粘贴。
-            let preferPasteboardForRichMultiline = (bundleID == "com.apple.Notes") && (text.contains("\n") || text.count > 300)
-            if refusal == nil, !preferPasteboardForRichMultiline {
-                var settable: DarwinBoolean = false
-                if AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute as CFString, &settable) == .success,
-                   settable.boolValue,
-                   AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success {
-                    // 按精确选区位置与完整预期正文核验，防止错位替换被误判成功。
-                    if let afterValue = string(focused, kAXValueAttribute) {
-                        return Self.verifyDirectValueChange(
-                            before: beforeValue,
-                            selectedRange: beforeSelectedRange,
-                            selectedText: beforeSelectedText,
-                            after: afterValue,
-                            insertedText: text
-                        )
-                    }
-                    return .unverified
+        let app = AXUIElementCreateApplication(targetPID)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        guard let window = focusedAXElement(app, kAXFocusedWindowAttribute),
+              let focused = focusedAXElement(app, kAXFocusedUIElementAttribute) else { return .failed }
+        AXUIElementSetMessagingTimeout(focused, 0.15)
+        AXUIElementSetMessagingTimeout(window, 0.15)
+        let title = string(window, kAXTitleAttribute)
+        let refusal = AXTextInsertionPolicy.refusal(bundleID: bundleID, role: string(focused, kAXRoleAttribute),
+                                                    subrole: string(focused, kAXSubroleAttribute))
+        if case .secureField = refusal { return .failed }
+        let beforeSelectedRange = selectedRange(focused)
+        // Keep the AX handles, not just the PID. A different field may share both PID and title.
+        @MainActor func matchesFrontTarget() -> Bool {
+            guard !Task.isCancelled,
+                  title == nil || string(window, kAXTitleAttribute) == title else { return false }
+            let secure = string(focused, kAXSubroleAttribute) == (kAXSecureTextFieldSubrole as String)
+            let sameSelection = selectedRange(focused) == beforeSelectedRange
+            guard let finalWindow = focusedAXElement(app, kAXFocusedWindowAttribute),
+                  let finalField = focusedAXElement(app, kAXFocusedUIElementAttribute) else { return false }
+            return acceptsFocus(isCancelled: Task.isCancelled,
+                                sameApp: NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
+                                sameWindow: CFEqual(window, finalWindow), sameField: CFEqual(focused, finalField),
+                                sameSelection: sameSelection, secure: secure)
+        }
+        if let onInsertionPoint, let point = insertionPoint(in: focused) {
+            guard matchesFrontTarget() else { return .failed }
+            onInsertionPoint(point)
+        }
+        guard matchesFrontTarget() else { return .failed }
+        let beforeValue = string(focused, kAXValueAttribute)
+        let beforeSelectedText = string(focused, kAXSelectedTextAttribute)
+        let preferPaste = bundleID == "com.apple.Notes" && (text.contains("\n") || text.count > 300)
+        if refusal == nil, !preferPaste {
+            var settable: DarwinBoolean = false
+            if AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute as CFString, &settable) == .success,
+               settable.boolValue {
+                guard matchesFrontTarget(), !Task.isCancelled else { return .failed }
+                if AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success {
+                    guard let afterValue = string(focused, kAXValueAttribute) else { return .unverified }
+                    return verifyDirectValueChange(before: beforeValue, selectedRange: beforeSelectedRange,
+                                                   selectedText: beforeSelectedText, after: afterValue, insertedText: text)
                 }
             }
         }
-        // Fallback for web/Electron editors where AXSelectedText is not directly settable.
-        // 写入剪贴板与发送 ⌘V 前再次绑定前台进程、窗口标题与剪贴板版本，并做多格式无损备份（保留图片/文件/空剪贴板）。
-        func matchesFrontTarget() -> Bool {
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else { return false }
-            if let initialWindowTitle {
-                var winRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
-                   let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() {
-                    let currentTitle = string(unsafeDowncast(winRef as AnyObject, to: AXUIElement.self), kAXTitleAttribute)
-                    if currentTitle != initialWindowTitle { return false }
-                }
-            }
-            return true
-        }
-        guard matchesFrontTarget() else {
-            return .failed
-        }
+        guard matchesFrontTarget() else { return .failed }
         let pasteboard = NSPasteboard.general
-        guard let prepared = ClipboardSnapshot.prepareTemporaryWrite(text, on: pasteboard) else {
+        guard let prepared = ClipboardSnapshot.prepareTemporaryWrite(text, on: pasteboard, validate: matchesFrontTarget) else {
             // 原剪贴板包含不可无损备份的格式或写入失败，拒绝覆盖用户剪贴板。
             return .failed
         }
         let snapshot = prepared.snapshot
         let ourChangeCount = prepared.changeCount
-        guard matchesFrontTarget(),
-              pasteboard.changeCount == ourChangeCount,
-              let source = CGEventSource(stateID: .combinedSessionState),
+        guard let source = CGEventSource(stateID: .combinedSessionState),
               let vDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
-              let vUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false) else {
+              let vUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false),
+              matchesFrontTarget(), pasteboard.changeCount == ourChangeCount, !Task.isCancelled else {
             if pasteboard.changeCount == ourChangeCount {
                 snapshot.restore(to: pasteboard)
             }
@@ -379,9 +443,9 @@ public final class AXTextInserter: TextInserter, Sendable {
         vUp.post(tap: .cghidEventTap)
         // 若焦点控件可读 AXValue，短等 80ms 回读比对内容变化；不可读时诚实返回 .unverified 而非默认成功。
         let outcome: DirectInsertResult
-        if let focusedElement, beforeValue != nil {
+        if beforeValue != nil {
             usleep(80_000)
-            if let afterValue = string(focusedElement, kAXValueAttribute) {
+            if let afterValue = string(focused, kAXValueAttribute) {
                 outcome = Self.verifyDirectValueChange(
                     before: beforeValue,
                     selectedRange: beforeSelectedRange,

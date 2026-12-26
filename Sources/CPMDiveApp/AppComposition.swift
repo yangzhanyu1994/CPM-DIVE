@@ -165,6 +165,7 @@ final class AppComposition {
         microphone: microphone, speakers: EngineAudioOutput(), overlay: HumanOverlay(base: HeldSpeechOverlay(base: overlay,
             answerTakesThePlace: { [weak self] in self?.invocation?.answerTakesThePlace() ?? false },
             absorb: { [weak self] state, detail in self?.invocation?.absorbSessionState(state, detail: detail) ?? false })),
+        pointerOverlay: overlay,
         installedApplications: installedApplications,
         acceptsInput: { [weak overlay] event, point in
             overlay?.shouldInterrupt(for: event, mouseDown: point) ?? true
@@ -1496,6 +1497,7 @@ final class AppComposition {
                 case .en: locale = "en-US"
                 }
                 let menuCommand = AXMenuCommand()
+                let actionPointer = overlay
                 let atomicHandlers = MiniCPMDesktopToolExecutor.AtomicHandlers(
                     readSelectedText: {
                         guard let front = await Self.frontExternalApp() else {
@@ -1543,6 +1545,9 @@ final class AppComposition {
                             guard var snapshot else {
                                 return MiniCPMDesktopTools.encodeJSON(["status": "empty", "message": "no active browser page found"])
                             }
+                            if let point = snapshot.visibleRegionCenter {
+                                await actionPointer.showReadingIntent(at: point)
+                            }
                             var source = "browser"
                             if let currentURL = snapshot.url {
                                 let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: currentURL, maxCharacters: 14_000)
@@ -1561,7 +1566,16 @@ final class AppComposition {
                             ])
                         }
                         if lower == "scroll_read" || lower == "full_page" {
-                            guard var snapshot = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 4) else {
+                            guard var snapshot = await AXPageContentReader.readFrontPageWithScrolling(
+                                maxCharacters: 14_000,
+                                maxScrollSteps: 4,
+                                onReadingPoint: { point in
+                                    await actionPointer.showReadingIntent(at: point)
+                                },
+                                onScrollPoint: { point in
+                                    await actionPointer.showPointerIntent(at: point)
+                                }
+                            ) else {
                                 return MiniCPMDesktopTools.encodeJSON(["status": "empty", "message": "no scrollable front page found"])
                             }
                             var source = "scroll_read"
@@ -1609,6 +1623,9 @@ final class AppComposition {
                             snapshot = browserSnap
                             source = "background_browser"
                         }
+                        if let point = snapshot?.visibleRegionCenter {
+                            await actionPointer.showReadingIntent(at: point)
+                        }
                         // 共用同源补采校验：跨站重定向绝不把异源正文张冠李戴为原网址。
                         if let baseSnap = snapshot, let currentURL = baseSnap.url {
                             let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: currentURL, maxCharacters: 14_000)
@@ -1643,8 +1660,13 @@ final class AppComposition {
                         guard !Task.isCancelled else {
                             return MiniCPMDesktopTools.encodeJSON(["status": "cancelled", "user_interrupted": "true", "message": "cancelled before writing"])
                         }
-                        let insertResult = await MainActor.run {
-                            AXTextInserter.insertAtCurrentFocusDetailed(text, allowTerminal: false, expectedPID: front.pid)
+                        let insertResult = await MainActor.run { () -> AXTextInserter.DirectInsertResult in
+                            guard !Task.isCancelled else { return .failed }
+                            return AXTextInserter.insertAtCurrentFocusDetailed(
+                                text, allowTerminal: false, expectedPID: front.pid
+                            ) { point in
+                                _ = actionPointer.showTypingIntent(at: point)
+                            }
                         }
                         switch insertResult {
                         case .inserted:
@@ -1654,6 +1676,9 @@ final class AppComposition {
                             await MainActor.run { self?.requestMade = true }
                             return MiniCPMDesktopTools.encodeJSON(["status": "unverified", "app": front.name, "message": "paste sent but target editor could not be read back to confirm"])
                         case .failed:
+                            if Task.isCancelled {
+                                return MiniCPMDesktopTools.encodeJSON(["status": "cancelled", "user_interrupted": "true", "message": "cancelled while writing"])
+                            }
                             return MiniCPMDesktopTools.encodeJSON(["status": "failed", "app": front.name, "message": "could not insert text at current focus"])
                         }
                     },
@@ -1756,6 +1781,19 @@ final class AppComposition {
                                     guard await taskRegistry.isActive(taskID: taskID, executionToken: executionToken) else { return }
                                     await assembly.overlay.show(state: .acting, detail: "CPM DIVE · \(status)")
                                 },
+                                onPointerActivity: { point, isReading in
+                                    guard await taskRegistry.isActive(taskID: taskID, executionToken: executionToken),
+                                          !Task.isCancelled else { return }
+                                    if isReading {
+                                        await actionPointer.showReadingIntent(at: point)
+                                    } else {
+                                        await actionPointer.showPointerIntent(at: point)
+                                    }
+                                },
+                                onTypingPoint: { point in
+                                    guard !Task.isCancelled else { return }
+                                    _ = actionPointer.showTypingIntent(at: point)
+                                },
                                 navigateToTargetPage: { navGoal in
                                     final class NavTimeoutBox: @unchecked Sendable {
                                         private let lock = NSLock()
@@ -1767,7 +1805,7 @@ final class AppComposition {
                                     let navTranscript = MiniCPMDesktopTools.addressedTranscript(request: navGoal, locale: locale)
                                     let navTask = Task { await current.runTurn(transcript: navTranscript) }
                                     let navGuard = Task {
-                                        try? await Task.sleep(for: .seconds(25))
+                                        try? await Task.sleep(for: .seconds(45))
                                         guard !Task.isCancelled else { return }
                                         timedOut.mark()
                                         await current.interrupt(source: .ui)

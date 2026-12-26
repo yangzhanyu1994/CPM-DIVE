@@ -83,6 +83,10 @@ public actor MiniCPMRealtimeSession {
     private var activeToolTask: Task<Void, Never>?
     private var activeToolID: String?
     private var activeToolRequest: String?
+    /// 当前语音轮次内刚刚返回 `status=done` 的变更类工具去重记录，防止模型收到 done 后串行复读同一任务；
+    /// 一旦用户重新开口说话（`observeMicrophoneActivity`）或超过冷却窗口即自动清空。
+    private var completedToolRequestsInVoiceTurn: [String: ContinuousClock.Instant] = [:]
+    private static let completedToolDedupeWindow: Duration = .seconds(30)
     /// 单调递增的桌面操作代次：每次用户接管即递增，令所有已排队或滞后到达的旧桌面动作立刻失效。
     private var actionGeneration: UInt64 = 0
     /// 用户主动接管鼠标/键盘后保持暂停一切会改变界面或滚动的动作，仅允许继续语音聊天或纯只读查询，
@@ -199,6 +203,7 @@ public actor MiniCPMRealtimeSession {
         voiceActivityChunks = 0
         voiceActivitySamples = 0
         wasBusyWithPlaybackOrTool = false
+        completedToolRequestsInVoiceTurn.removeAll(keepingCapacity: false)
         if let idleTimeout {
             let checkInterval = idleCheckInterval
             idleWatchdogTask = Task { [weak self] in
@@ -255,6 +260,8 @@ public actor MiniCPMRealtimeSession {
                     lastActivityAt = ContinuousClock.now
                     voiceActivityChunks = 0
                     voiceActivitySamples = 0
+                    // 用户再次开口发新指令，解除上一轮的已完成工具防复读记录。
+                    completedToolRequestsInVoiceTurn.removeAll(keepingCapacity: true)
                 }
             } else {
                 voiceActivityChunks = 0
@@ -287,6 +294,7 @@ public actor MiniCPMRealtimeSession {
         activeToolTask = nil
         activeToolID = nil
         activeToolRequest = nil
+        completedToolRequestsInVoiceTurn.removeAll(keepingCapacity: false)
         actionGeneration &+= 1
         pausedByUserTakeover = false
         lastJPEG = nil
@@ -328,12 +336,16 @@ public actor MiniCPMRealtimeSession {
         activeToolTask = nil
         activeToolID = nil
         activeToolRequest = nil
+        completedToolRequestsInVoiceTurn.removeAll(keepingCapacity: false)
         var cancelledCount = 0
         for (id, task) in pending where id != exceptCallID {
             task.cancel()
             cancelledCount += 1
         }
         onLog?("minicpm user takeover gen=\(actionGeneration) cancelled=\(cancelledCount)")
+        if running, exceptCallID == nil {
+            await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
+        }
     }
 
     /// 用户发出新的明确控制指令后解除接管暂停，恢复桌面操作派发。
@@ -552,17 +564,22 @@ public actor MiniCPMRealtimeSession {
             guard !dropInterruptedSpeech else { break }
             if !text.isEmpty {
                 spokenText += text
-                await dependencies.overlay?.showAnswer(spokenText, isComplete: false)
+                // Progress speech may overlap desktop work. Keep playing audio without
+                // replacing the live action overlay with a response card.
+                if activeToolTask == nil {
+                    await dependencies.overlay?.showAnswer(spokenText, isComplete: false)
+                }
             }
             if settings.generateAudio, !muted, let audio, !audio.isEmpty {
                 await play(audio: audio, sampleRate: sampleRate)
             }
         case .spokenEnd(let reason, let fullText):
+            let hasActiveTools = activeToolTask != nil
             if dropInterruptedSpeech {
                 dropInterruptedSpeech = false
                 spokenText = ""
                 finishPlaybackStream()
-                if reason == "listen" {
+                if reason == "listen", !hasActiveTools {
                     await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
                 }
                 break
@@ -570,12 +587,12 @@ public actor MiniCPMRealtimeSession {
             if let fullText, !fullText.isEmpty { spokenText = fullText }
             finishPlaybackStream()
             let finalAnswer = spokenText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !finalAnswer.isEmpty {
+            if !hasActiveTools, !finalAnswer.isEmpty {
                 await dependencies.overlay?.showAnswer(finalAnswer, isComplete: true)
-            } else if reason == "listen" {
+            } else if reason == "listen", !hasActiveTools {
                 await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
             }
-            if reason == "listen" {
+            if reason == "listen" || hasActiveTools {
                 spokenText = ""
             }
         case .toolCallDone(let call):
@@ -623,6 +640,20 @@ public actor MiniCPMRealtimeSession {
                 return
             }
         }
+        // 拦截同一语音轮次内刚刚完成的相同桌面/写入工具串行复读（如重复写两篇备忘录或连点多次）。
+        if isMutating, let dedupeKey,
+           let completedAt = completedToolRequestsInVoiceTurn[dedupeKey] {
+            if (ContinuousClock.now - completedAt) <= Self.completedToolDedupeWindow {
+                let callID = call.id
+                let toolName = call.name
+                onLog?("minicpm deduplicated completed tool name=\(toolName)")
+                toolTasks[callID] = Task { [weak self] in
+                    await self?.replyAlreadyCompleted(id: callID)
+                }
+                return
+            }
+            completedToolRequestsInVoiceTurn.removeValue(forKey: dedupeKey)
+        }
         let previous = activeToolTask
         let callID = call.id
         let capturedGeneration = actionGeneration
@@ -642,6 +673,15 @@ public actor MiniCPMRealtimeSession {
         try? await client?.sendToolResult(
             id: id,
             content: #"{"status":"in_progress","message":"previous request is still running"}"#
+        )
+    }
+
+    private func replyAlreadyCompleted(id: String) async {
+        defer { toolTasks.removeValue(forKey: id) }
+        guard running, !Task.isCancelled else { return }
+        try? await client?.sendToolResult(
+            id: id,
+            content: #"{"status":"already_completed","message":"This exact request was just completed. Do NOT call it again; briefly tell the user it is done and wait for their next voice command."}"#
         )
     }
 
@@ -696,10 +736,17 @@ public actor MiniCPMRealtimeSession {
             return
         }
         let result = await dependencies.tools.execute(call)
+        guard running, !Task.isCancelled else { return }
         if result.contains("\"user_interrupted\"") {
             await recordUserTakeover(exceptCallID: call.id)
         }
         guard running, !Task.isCancelled else { return }
+        let response = try? JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any]
+        let status = response?["status"] as? String
+        // 在向服务端回传 done 结果之前先记入本轮防复读表，消除服务端立即复读派发带来的竞态窗口。
+        if isMutating, status == "done", let requestKey {
+            completedToolRequestsInVoiceTurn[requestKey] = .now
+        }
         do {
             try await client?.sendToolResult(id: call.id, content: result)
             eventsContinuation.yield(.toolFinished)
@@ -707,7 +754,16 @@ public actor MiniCPMRealtimeSession {
             await fail("tool result failed")
             return
         }
-        await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
+        // 连续调用工具或任务仍在继续时保持 thinking 避免光标闪断；用户接管或真正回到纯监听时立即切回 listening 收起光标。
+        guard running, !Task.isCancelled else { return }
+        // Only queued executions own the overlay. Duplicate-call replies do not.
+        let hasQueuedTools = activeToolID != nil && activeToolID != call.id
+        let stillInProgress = status == "in_progress"
+        if !pausedByUserTakeover && (hasQueuedTools || stillInProgress) {
+            await dependencies.overlay?.show(state: .thinking, detail: nil)
+        } else {
+            await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
+        }
     }
 
     private func listeningBadge() -> String {
@@ -751,7 +807,7 @@ public actor MiniCPMRealtimeSession {
             playbackGeneration &+= 1
             let generation = playbackGeneration
             eventsContinuation.yield(.speaking)
-            if spokenText.isEmpty {
+            if spokenText.isEmpty, activeToolTask == nil {
                 await dependencies.overlay?.show(state: .thinking, detail: nil)
             }
             playbackTask = Task { [weak self] in
@@ -782,7 +838,7 @@ public actor MiniCPMRealtimeSession {
         if chinese {
             let outputStyle = muted ? "当前为纯文字静默模式，请用简洁清晰的文字直接回答。" : "你可以说话回复。"
             let perception = mode == .omni ? "你可以听、看屏幕。" : "你可以听用户的指令。"
-            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)规则：(1) 所有桌面任务（包括整理官网/网页内容写进备忘录、玩游戏到结束、打开应用、点击、滚屏、删除/付款）直接把用户完整原话传给 perform_desktop_request，不要拆成多个零碎工具。(2) 若返回 status=in_progress，不要汇报，立即再次调用 perform_desktop_request 继续；若返回 status=blocked，如实告诉用户卡点。(3) 仅需读取选中文字或当前网页时调 read_selected_text；直接写回光标用 insert_text_at_cursor；安全菜单用 press_front_app_menu。(4) 未收到 status=done 前绝不声称完成；删除/付款由本地确认框处理，无需口头反问。"
+            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)规则：(1) 所有桌面任务（包括整理官网/网页内容写进备忘录、玩游戏到结束、打开应用、点击、滚屏、删除/付款）直接把用户完整原话传给 perform_desktop_request，不要拆成多个零碎工具。(2) 若返回 status=in_progress，不要汇报，立即再次调用 perform_desktop_request 继续；若返回 status=blocked，如实告诉用户卡点。(3) 仅需读取选中文字或当前网页时调 read_selected_text；直接写回光标用 insert_text_at_cursor；安全菜单用 press_front_app_menu。(4) 未收到 status=done 前绝不声称完成；收到 status=done 或 already_completed 后直接简短口头汇报并停止，绝不重复调用同一工具；删除/付款由本地确认框处理，无需口头反问。"
         }
         if locale.lowercased().hasPrefix("pt") {
             return "Você é o assistente do CPM DIVE. Para tarefas complexas (pesquisar num site, organizar e escrever em Notas), abra a página com perform_desktop_request, leia o texto completo com read_selected_text(scope=\"page\"), organize bem o conteúdo, abra o app de destino e escreva tudo de uma vez com insert_text_at_cursor. Nunca diga que concluiu antes de receber status=done."

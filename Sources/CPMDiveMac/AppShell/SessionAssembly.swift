@@ -392,6 +392,7 @@ public struct SessionAssembly: Sendable {
     public let tail: MicrophoneTail
     public let speakers: any AudioOutput
     public let overlay: any Overlay
+    private let pointerOverlay: NotchOverlay?
     public let journal = ActionJournal()
     /// What the last request left to go on with, for every session and for whoever judges the words between them.
     public let recentRequest = RecentRequest()
@@ -412,6 +413,7 @@ public struct SessionAssembly: Sendable {
     public init(screen: any ScreenSource, accessibility: any AccessibilityReader,
                 input: any InputDriver, applications: any ApplicationController,
                 microphone: any AudioInput, speakers: any AudioOutput, overlay: any Overlay,
+                pointerOverlay: NotchOverlay? = nil,
                 observer: (any Observer)? = nil,
                 gateEnrichment: any StepGateContextEnrichmentProvider = SessionGateEnrichment(),
                 installedApplications: (any FastPathApplicationResolving)? = nil,
@@ -437,6 +439,7 @@ public struct SessionAssembly: Sendable {
         listening = SharedMicrophone(microphone, tail: tail, mayOpen: mayOpenStopMicrophone ?? Self.microphoneIsAllowed)
         self.speakers = AssistantSpeakers(speakers, tail: tail)
         self.overlay = overlay
+        self.pointerOverlay = pointerOverlay ?? (overlay as? NotchOverlay)
         self.gateEnrichment = gateEnrichment
         self.installedApplications = installedApplications
         self.acceptsInput = acceptsInput
@@ -474,7 +477,7 @@ public struct SessionAssembly: Sendable {
                                       accessibility: accessibility, eventBus: events,
                                       applicationResolver: installedApplications,
                                       textInserter: AXTextInserter(),
-                                      pointerGuide: AzougueCursorGuide(),
+                                      pointerGuide: AzougueCursorGuide(overlay: pointerOverlay),
                                       logSink: ShortcutTraceLogSink())
         // A recording says nothing of the microphone of this Mac.
         let isRecording = mayOpenStopMicrophone != nil
@@ -493,6 +496,7 @@ public struct SessionAssembly: Sendable {
             names: { WakePhraseDetector(settings: .load()) }, diagnostics: { ShortcutTrace.log($0) },
             hostTime: { EngineAudioInput.hostTimeNanos() }, onCommand: { [tail] in tail.begin() })
         let researchOverlay = overlay
+        let researchPointerOverlay = pointerOverlay
         let webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> WebNavigationOutcome) async -> DedicatedTaskResult?)?
         let completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)?
         if let generator = (router as? TextGeneratorProviding)?.textGenerator {
@@ -504,6 +508,18 @@ public struct SessionAssembly: Sendable {
                         locale: locale,
                         onStatus: { @Sendable status in
                             await researchOverlay.show(state: .acting, detail: status)
+                        },
+                        onPointerActivity: { @Sendable point, isReading in
+                            await MainActor.run {
+                                if isReading {
+                                    researchPointerOverlay?.showReadingIntent(at: point)
+                                } else {
+                                    _ = researchPointerOverlay?.guidePointer(to: point, milliseconds: nil)
+                                }
+                            }
+                        },
+                        onTypingPoint: { point in
+                            _ = researchPointerOverlay?.showTypingIntent(at: point)
                         },
                         navigateToTargetPage: navigate
                     )

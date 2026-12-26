@@ -308,6 +308,8 @@ public enum WebResearchToNotesPipeline: Sendable {
         generator: any GeneratorProvider,
         locale: String,
         onStatus: (@Sendable (String) async -> Void)? = nil,
+        onPointerActivity: (@Sendable (Point, Bool) async -> Void)? = nil,
+        onTypingPoint: (@MainActor @Sendable (Point) -> Void)? = nil,
         navigateToTargetPage: (@Sendable (String) async -> WebNavigationOutcome)? = nil,
         readActiveBrowser: (@Sendable () async -> PageContentSnapshot?)? = nil,
         scrollCollectPage: (@Sendable (PageContentSnapshot) async -> PageContentSnapshot?)? = nil,
@@ -455,7 +457,10 @@ public enum WebResearchToNotesPipeline: Sendable {
                 if let scrolled = await AXPageContentReader.readFrontPageWithScrolling(
                     maxCharacters: 14_000,
                     maxScrollSteps: 5,
-                    expectedPage: anchoredPage
+                    expectedPage: anchoredPage,
+                    onReadingPoint: { pt in await onPointerActivity?(pt, true) },
+                    isAuthorized: isExecutionStillAuthorized,
+                    onScrollPoint: { pt in await onPointerActivity?(pt, false) }
                 ) {
                     axSnapshot = scrolled
                     // 若页面刚点击跳转尚未渲染完全，再等 1.5 秒补采一次（同样强锚定原页身份）。
@@ -465,7 +470,10 @@ public enum WebResearchToNotesPipeline: Sendable {
                         if let retrySnap = await AXPageContentReader.readFrontPageWithScrolling(
                             maxCharacters: 14_000,
                             maxScrollSteps: 5,
-                            expectedPage: anchorForRetry
+                            expectedPage: anchorForRetry,
+                            onReadingPoint: { pt in await onPointerActivity?(pt, true) },
+                            isAuthorized: isExecutionStillAuthorized,
+                            onScrollPoint: { pt in await onPointerActivity?(pt, false) }
                         ) {
                             if AXPageContentReader.samePageIdentity(anchorForRetry, retrySnap),
                                retrySnap.text.count > scrolled.text.count {
@@ -492,6 +500,12 @@ public enum WebResearchToNotesPipeline: Sendable {
             }
         }
         if scrollAbortedByPageChange {
+            guard await isStillAuthorized() else {
+                return Outcome(
+                    status: .cancelled, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: 0, writtenChars: 0,
+                    message: zh ? "已取消本次整理任务。" : "Cancelled."
+                )
+            }
             return Outcome(
                 status: .unverified, succeeded: false, pageTitle: anchoredPage?.title ?? "", pageURL: anchoredPage?.url,
                 sourceChars: 0, writtenChars: 0,
@@ -603,7 +617,11 @@ public enum WebResearchToNotesPipeline: Sendable {
         if let writeNotes {
             writeResult = await writeNotes(organizedNote)
         } else {
-            writeResult = await writeToAppleNotes(organizedNote)
+            writeResult = await writeToAppleNotes(
+                organizedNote,
+                onTypingPoint: onTypingPoint,
+                isAuthorized: isExecutionStillAuthorized
+            )
         }
         switch writeResult {
         case let .written(actualChars):
@@ -770,9 +788,17 @@ public enum WebResearchToNotesPipeline: Sendable {
 
     /// 激活 Apple 备忘录（若主窗口已关闭则通过 openApplication + ⌘0 重建主窗口），新建一条笔记、
     /// 绑定目标窗口与编辑框身份、校验剪贴板版本后单次粘贴，并按真实净增量回读验收。
-    public static func writeToAppleNotes(_ text: String) async -> WriteResult {
+    public static func writeToAppleNotes(
+        _ text: String,
+        onTypingPoint: (@MainActor @Sendable (Point) -> Void)? = nil,
+        isAuthorized: (@Sendable () async -> Bool)? = nil
+    ) async -> WriteResult {
+        @Sendable func stillAuthorized() async -> Bool {
+            guard !Task.isCancelled else { return false }
+            return await isAuthorized?() ?? true
+        }
+        guard await stillAuthorized() else { return .cancelled }
         guard !text.isEmpty, AXIsProcessTrusted() else { return .failed(reason: "无辅助功能权限或内容为空") }
-        if Task.isCancelled { return .cancelled }
         let notesBundleID = "com.apple.Notes"
 
         // 始终通过 NSWorkspace.openApplication 触发 macOS reopen 语义，确保即使 Notes 进程在跑但主窗口已关（windows=0）也能重建主窗口。
@@ -795,7 +821,7 @@ public enum WebResearchToNotesPipeline: Sendable {
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(2_500))
         var notesPID: pid_t?
         while ContinuousClock.now < deadline {
-            if Task.isCancelled { return .cancelled }
+            guard await stillAuthorized() else { return .cancelled }
             let front = await MainActor.run { NSWorkspace.shared.frontmostApplication }
             if front?.bundleIdentifier == notesBundleID {
                 notesPID = front?.processIdentifier
@@ -805,7 +831,7 @@ public enum WebResearchToNotesPipeline: Sendable {
         }
         guard let pid = notesPID else { return .failed(reason: "备忘录未能切至前台") }
         try? await Task.sleep(for: .milliseconds(300))
-        if Task.isCancelled { return .cancelled }
+        guard await stillAuthorized() else { return .cancelled }
 
         // 若主窗口依然为 0 个（例如系统未响应 reopen），显式通过菜单栏「主窗口」或 ⌘0 唤出主窗口。
         let menuCommand = AXMenuCommand()
@@ -820,36 +846,46 @@ public enum WebResearchToNotesPipeline: Sendable {
                 _ = await MainActor.run { postCommandKey(virtualKey: 0x1D) } // ⌘0
             }
             try? await Task.sleep(for: .milliseconds(600))
-            if Task.isCancelled { return .cancelled }
+            guard await stillAuthorized() else { return .cancelled }
         }
 
         // 新建前先记录原笔记身份，用于新建后核实“确有空白新笔记出现”而绝不写进原旧笔记！
+        guard await stillAuthorized() else { return .cancelled }
         let beforeCreateIdentity: NotesBodyIdentity? = await MainActor.run {
             readNotesBodyIdentity(pid: pid)
         }
 
-        // 优先通过菜单栏直接触发「新建备忘录」；若菜单为 disabled（例如停在「最近删除」文件夹），先点侧边栏正常文件夹再新建。
+        // 优先通过菜单栏直接触发「新建备忘录」；若菜单为 disabled：
+        // 1) 若当前已是一条可读的空白新笔记，Apple Notes 会自然灰掉新建菜单，直接复用该空白笔记；
+        // 2) 否则（如停在「最近删除」），先切到正常可写文件夹再新建，最后回退 ⌘N。
         var createTriggered = false
+        var reusedBlankNote = false
         var menuOutcome = await menuCommand.pressMenuItem(
             titledAnyOf: ["新建备忘录", "New Note"],
             in: notesAppRef,
             timeout: .milliseconds(400)
         )
         if case .notPressed = menuOutcome {
-            let switchedFolder = await MainActor.run { selectWritableNotesFolder(pid: pid) }
-            if switchedFolder {
-                try? await Task.sleep(for: .milliseconds(350))
-                if Task.isCancelled { return .cancelled }
-                menuOutcome = await menuCommand.pressMenuItem(
-                    titledAnyOf: ["新建备忘录", "New Note"],
-                    in: notesAppRef,
-                    timeout: .milliseconds(400)
-                )
-            }
-            if case .notPressed = menuOutcome {
-                createTriggered = await MainActor.run { postCommandKey(virtualKey: 0x2D) } // ⌘N
-            } else {
+            if canReuseBlankExistingNote(before: beforeCreateIdentity) {
                 createTriggered = true
+                reusedBlankNote = true
+                ShortcutTrace.log("web-pipeline notes reuse-blank-note menu=notPressed")
+            } else {
+                let switchedFolder = await MainActor.run { selectWritableNotesFolder(pid: pid) }
+                if switchedFolder {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard await stillAuthorized() else { return .cancelled }
+                    menuOutcome = await menuCommand.pressMenuItem(
+                        titledAnyOf: ["新建备忘录", "New Note"],
+                        in: notesAppRef,
+                        timeout: .milliseconds(400)
+                    )
+                }
+                if case .notPressed = menuOutcome {
+                    createTriggered = await MainActor.run { postCommandKey(virtualKey: 0x2D) } // ⌘N
+                } else {
+                    createTriggered = true
+                }
             }
         } else {
             createTriggered = true
@@ -858,45 +894,69 @@ public enum WebResearchToNotesPipeline: Sendable {
             ShortcutTrace.log("web-pipeline notes abort: failed to trigger new note")
             return .failed(reason: "无法触发新建备忘录，已停止写入（发送 0 次粘贴）")
         }
-        try? await Task.sleep(for: .milliseconds(600))
-        if Task.isCancelled { return .cancelled }
+        try? await Task.sleep(for: .milliseconds(reusedBlankNote ? 180 : 600))
+        guard await stillAuthorized() else { return .cancelled }
 
         // 1. 显式聚焦正文编辑区，核实新笔记已真实出现且正文区已获得焦点（绝不往已有旧笔记里硬塞！）。
-        let initialTarget: NotesBodyIdentity? = await MainActor.run {
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
-            return captureAndFocusNotesBodyIdentity(pid: pid, clickIfNeeded: true)
+        // 点击后给 Apple Notes 主循环短暂窗口消化焦点事件（最多复读 3 次），避免点击同一微秒读到旧焦点状态。
+        var initialTarget: NotesBodyIdentity?
+        for attempt in 0..<3 {
+            guard await stillAuthorized() else { return .cancelled }
+            let candidate: NotesBodyIdentity? = await MainActor.run {
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+                if attempt == 0 {
+                    return captureAndFocusNotesBodyIdentity(pid: pid, clickIfNeeded: true)
+                }
+                return readNotesBodyIdentity(pid: pid)
+                    ?? captureAndFocusNotesBodyIdentity(pid: pid, clickIfNeeded: attempt == 1)
+            }
+            initialTarget = candidate
+            if let candidate, verifyCreatedNewNote(before: beforeCreateIdentity, after: candidate) {
+                break
+            }
+            if attempt < 2 {
+                try? await Task.sleep(for: .milliseconds(160))
+            }
         }
         guard let target = initialTarget,
               verifyCreatedNewNote(before: beforeCreateIdentity, after: target) else {
-            ShortcutTrace.log("web-pipeline notes abort: new note not confirmed or body unfocused")
+            let diag = initialTarget.map {
+                "found=true focused=\($0.isFocused) readable=\($0.valueReadable) len=\($0.textLength)"
+            } ?? "found=false"
+            ShortcutTrace.log("web-pipeline notes abort: new note not confirmed or body unfocused (\(diag))")
             return .failed(reason: "未能确认已创建空白新备忘录或正文未聚焦，已停止写入（发送 0 次粘贴）")
         }
         try? await Task.sleep(for: .milliseconds(120))
-        if Task.isCancelled { return .cancelled }
+        guard await stillAuthorized() else { return .cancelled }
 
         // 2. 写剪贴板前使用共用保护逻辑：若原剪贴板含不可完整备份的格式则绝不清空改写，并原子确认未取消、目标正文聚焦可读。
         let pastePrep = await MainActor.run { () -> (ok: Bool, incompleteClipboard: Bool, snapshot: AXTextInserter.ClipboardSnapshot?, ourChangeCount: Int) in
-            let currentIdentity = readNotesBodyIdentity(pid: pid)
-            let focusedHash = readFocusedElementHash(pid: pid)
-            guard canSendPasteToNotes(
-                isCancelled: Task.isCancelled,
-                expectedPID: pid,
-                frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
-                expectedChangeCount: 0,
-                currentChangeCount: 0,
-                expectedTarget: target,
-                currentIdentity: currentIdentity,
-                actualFocusedElementHash: focusedHash
-            ) else {
-                return (false, false, nil, 0)
+            @MainActor func stillFocused() -> Bool {
+                let current = readNotesBodyIdentity(pid: pid)
+                let focused = readFocusedElementHash(pid: pid)
+                return canSendPasteToNotes(
+                    isCancelled: Task.isCancelled, expectedPID: pid,
+                    frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                    expectedChangeCount: 0, currentChangeCount: 0, expectedTarget: target,
+                    currentIdentity: current, actualFocusedElementHash: focused
+                )
+            }
+            guard stillFocused() else { return (false, false, nil, 0) }
+            if let onTypingPoint, target.elementHash != 0,
+               let point = AXTextInserter.focusedInsertionPoint(expectedPID: pid, expectedElementHash: target.elementHash) {
+                guard stillFocused() else { return (false, false, nil, 0) }
+                onTypingPoint(point)
             }
             let pb = NSPasteboard.general
-            guard let prepared = AXTextInserter.ClipboardSnapshot.prepareTemporaryWrite(text, on: pb) else {
-                return (false, true, nil, 0)
+            guard let prepared = AXTextInserter.ClipboardSnapshot.prepareTemporaryWrite(
+                text, on: pb, validate: stillFocused
+            ) else {
+                return (false, stillFocused(), nil, 0)
             }
             return (true, false, prepared.snapshot, prepared.changeCount)
         }
         guard pastePrep.ok else {
+            if Task.isCancelled { return .cancelled }
             if pastePrep.incompleteClipboard {
                 ShortcutTrace.log("web-pipeline notes abort before clipboard: incomplete clipboard snapshot protected")
                 return .failed(reason: "当前剪贴板含不可完整备份的格式，已保护原剪贴板未执行粘贴")
@@ -905,7 +965,7 @@ public enum WebResearchToNotesPipeline: Sendable {
             return .failed(reason: "粘贴前备忘录正文失焦、值不可读或目标已切换")
         }
         try? await Task.sleep(for: .milliseconds(80))
-        if Task.isCancelled {
+        if !(await stillAuthorized()) {
             if let snapshot = pastePrep.snapshot {
                 await MainActor.run {
                     let pb = NSPasteboard.general
@@ -973,6 +1033,29 @@ public enum WebResearchToNotesPipeline: Sendable {
             return .written(actualChars: actualDelta)
         }
         return .unverified(actualChars: actualDelta)
+    }
+
+    /// Apple Notes 当前已停在一条可读空白新笔记时，「新建备忘录」菜单会被系统置灰；
+    /// 仅当正文明确可读且为空时才允许直接复用，绝不误覆盖任何非空旧笔记。
+    public static func canReuseBlankExistingNote(before: NotesBodyIdentity?) -> Bool {
+        guard let before, before.valueReadable else { return false }
+        return before.fullText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 在多个 AXTextArea 候选中选出最可能是正文编辑区的矩形索引（宽 >= 160、高 >= 80 且面积最大）。
+    static func bestNotesBodyCandidateIndex(frames: [CGRect]) -> Int? {
+        var bestIndex: Int?
+        var bestArea: CGFloat = 0
+        for (index, frame) in frames.enumerated() {
+            guard frame.width.isFinite, frame.height.isFinite,
+                  frame.width >= 160, frame.height >= 80 else { continue }
+            let area = frame.width * frame.height
+            if area > bestArea {
+                bestArea = area
+                bestIndex = index
+            }
+        }
+        return bestIndex
     }
 
     /// 核实新建操作确实产出了可写入的空白新笔记、AXValue 可读且正文区已获焦点：
@@ -1214,6 +1297,72 @@ public enum WebResearchToNotesPipeline: Sendable {
         return true
     }
 
+    /// 读取 Apple 备忘录正文编辑区内容：优先 `kAXValueAttribute`，其次 `kAXNumberOfCharactersAttribute` +
+    /// `kAXStringForRangeParameterizedAttribute`，最后在 `noValue`/`attributeUnsupported` 时检查子 `AXStaticText`，
+    /// 避免 macOS 新版 Notes 空白新笔记因 `AXValue == noValue` 被误判为不可读，同时防止误把非空旧笔记当成空白。
+    @MainActor
+    private static func readNotesTextAreaValue(_ textArea: AXUIElement) -> (text: String, readable: Bool, diag: String) {
+        AXUIElementSetMessagingTimeout(textArea, 0.14)
+        var valueRef: CFTypeRef?
+        let valueStatus = AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef)
+        if valueStatus == .success, let str = valueRef as? String {
+            return (str, true, "axValue")
+        }
+
+        var numRef: CFTypeRef?
+        let numStatus = AXUIElementCopyAttributeValue(textArea, kAXNumberOfCharactersAttribute as CFString, &numRef)
+        if numStatus == .success, let num = (numRef as? NSNumber)?.intValue, num >= 0 {
+            if num == 0 {
+                return ("", true, "numChars0")
+            }
+            var range = CFRange(location: 0, length: min(num, 100_000))
+            if let axRange = AXValueCreate(.cfRange, &range) {
+                var rangeStrRef: CFTypeRef?
+                let rangeStatus = AXUIElementCopyParameterizedAttributeValue(
+                    textArea,
+                    kAXStringForRangeParameterizedAttribute as CFString,
+                    axRange,
+                    &rangeStrRef
+                )
+                if rangeStatus == .success, let str = rangeStrRef as? String {
+                    return (str, true, "range")
+                }
+            }
+        }
+
+        if valueStatus == .noValue || valueStatus == .attributeUnsupported {
+            var childrenRef: CFTypeRef?
+            let childrenStatus = AXUIElementCopyAttributeValue(textArea, kAXChildrenAttribute as CFString, &childrenRef)
+            if childrenStatus == .success, let rawChildren = childrenRef as? [AnyObject] {
+                var parts: [String] = []
+                for item in rawChildren.prefix(60) where CFGetTypeID(item) == AXUIElementGetTypeID() {
+                    let child = unsafeDowncast(item, to: AXUIElement.self)
+                    var cVal: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(child, kAXValueAttribute as CFString, &cVal) == .success,
+                       let text = cVal as? String, !text.isEmpty {
+                        parts.append(text)
+                    }
+                }
+                if !parts.isEmpty {
+                    return (parts.joined(separator: "\n"), true, "children")
+                }
+                // 子元素均无文字时，再检查选区位置：仅当未指向中段文本（无选区或 location == 0, length == 0）才判为空白可读。
+                var selRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(textArea, kAXSelectedTextRangeAttribute as CFString, &selRef) == .success,
+                   let selRef, CFGetTypeID(selRef) == AXValueGetTypeID() {
+                    var sel = CFRange(location: 0, length: 0)
+                    if AXValueGetValue(unsafeDowncast(selRef, to: AXValue.self), .cfRange, &sel),
+                       sel.location > 0 || sel.length > 0 {
+                        return ("", false, "childrenEmptyButSel=\(sel.location),\(sel.length)")
+                    }
+                }
+                return ("", true, "emptyChildren")
+            }
+        }
+
+        return ("", false, "valErr=\(valueStatus.rawValue),numErr=\(numStatus.rawValue)")
+    }
+
     @MainActor
     private static func captureAndFocusNotesBodyIdentity(pid: pid_t, clickIfNeeded: Bool) -> NotesBodyIdentity? {
         guard let (windowTitle, textArea) = findNotesBodyTextAreaAndWindow(pid: pid) else { return nil }
@@ -1227,10 +1376,10 @@ public enum WebResearchToNotesPipeline: Sendable {
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
         }
-        var valueRef: CFTypeRef?
-        let valueReadStatus = AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef)
-        let readableValue = (valueReadStatus == .success) ? (valueRef as? String) : nil
-        let value = readableValue ?? ""
+        let body = readNotesTextAreaValue(textArea)
+        if !body.readable {
+            ShortcutTrace.log("web-pipeline notes body unreadable (\(body.diag))")
+        }
         var focusedRef: CFTypeRef?
         let isFocused = (AXUIElementCopyAttributeValue(textArea, kAXFocusedAttribute as CFString, &focusedRef) == .success)
             && ((focusedRef as? Bool) == true)
@@ -1238,21 +1387,18 @@ public enum WebResearchToNotesPipeline: Sendable {
             pid: pid,
             windowTitle: windowTitle,
             elementHash: CFHash(textArea),
-            textLength: value.count,
-            prefixSnippet: String(value.prefix(48)),
-            fullText: value,
+            textLength: body.text.count,
+            prefixSnippet: String(body.text.prefix(48)),
+            fullText: body.text,
             isFocused: isFocused,
-            valueReadable: readableValue != nil
+            valueReadable: body.readable
         )
     }
 
     @MainActor
     private static func readNotesBodyIdentity(pid: pid_t) -> NotesBodyIdentity? {
         guard let (windowTitle, textArea) = findNotesBodyTextAreaAndWindow(pid: pid) else { return nil }
-        var valueRef: CFTypeRef?
-        let valueReadStatus = AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef)
-        let readableValue = (valueReadStatus == .success) ? (valueRef as? String) : nil
-        let value = readableValue ?? ""
+        let body = readNotesTextAreaValue(textArea)
         var focusedRef: CFTypeRef?
         let isFocused = (AXUIElementCopyAttributeValue(textArea, kAXFocusedAttribute as CFString, &focusedRef) == .success)
             && ((focusedRef as? Bool) == true)
@@ -1260,11 +1406,11 @@ public enum WebResearchToNotesPipeline: Sendable {
             pid: pid,
             windowTitle: windowTitle,
             elementHash: CFHash(textArea),
-            textLength: value.count,
-            prefixSnippet: String(value.prefix(48)),
-            fullText: value,
+            textLength: body.text.count,
+            prefixSnippet: String(body.text.prefix(48)),
+            fullText: body.text,
             isFocused: isFocused,
-            valueReadable: readableValue != nil
+            valueReadable: body.readable
         )
     }
 
@@ -1284,49 +1430,86 @@ public enum WebResearchToNotesPipeline: Sendable {
     @MainActor
     private static func findNotesBodyTextAreaAndWindow(pid: pid_t) -> (String, AXUIElement)? {
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.12)
+        AXUIElementSetMessagingTimeout(app, 0.14)
         var winRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
               let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else { return nil }
         let window = unsafeDowncast(winRef, to: AXUIElement.self)
         var titleRef: CFTypeRef?
         let windowTitle = (AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRef) == .success ? titleRef as? String : nil) ?? ""
+
+        // 1. 优先复用当前已获焦点的正文 AXTextArea（新建笔记后系统通常直接把焦点落在正文编辑区）。
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+           let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
+            let focused = unsafeDowncast(focusedRef, to: AXUIElement.self)
+            var roleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(focused, kAXRoleAttribute as CFString, &roleRef) == .success,
+               (roleRef as? String) == "AXTextArea",
+               let frame = elementFrame(focused), frame.width >= 160, frame.height >= 80 {
+                return (windowTitle, focused)
+            }
+        }
+
+        // 2. 广度遍历三栏视图（上限 800 节点），选面积最大的正文 AXTextArea 避开侧边栏与窄输入框。
         var queue: [(AXUIElement, Int)] = [(window, 0)]
         var visited = 0
-        while !queue.isEmpty, visited < 240 {
+        var candidates: [(AXUIElement, CGRect)] = []
+        var fallbackFirst: AXUIElement?
+        while !queue.isEmpty, visited < 800 {
             let (node, depth) = queue.removeFirst()
             visited += 1
             var roleRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleRef) == .success,
                (roleRef as? String) == "AXTextArea" {
-                return (windowTitle, node)
+                if fallbackFirst == nil { fallbackFirst = node }
+                if let frame = elementFrame(node) {
+                    candidates.append((node, frame))
+                }
+                continue
             }
-            guard depth < 12 else { continue }
+            guard depth < 16 else { continue }
             var childrenRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
                let arr = childrenRef as? [AnyObject] {
-                for item in arr.prefix(30) where CFGetTypeID(item) == AXUIElementGetTypeID() {
+                for item in arr.prefix(35) where CFGetTypeID(item) == AXUIElementGetTypeID() {
                     queue.append((unsafeDowncast(item, to: AXUIElement.self), depth + 1))
                 }
             }
+        }
+        if let bestIdx = bestNotesBodyCandidateIndex(frames: candidates.map(\.1)) {
+            return (windowTitle, candidates[bestIdx].0)
+        }
+        if let fallbackFirst {
+            return (windowTitle, fallbackFirst)
         }
         return nil
     }
 
     @MainActor
-    private static func elementCenter(_ element: AXUIElement) -> CGPoint? {
+    private static func elementFrame(_ element: AXUIElement) -> CGRect? {
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
               AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
               let posRef, let sizeRef,
               CFGetTypeID(posRef) == AXValueGetTypeID(),
-              CFGetTypeID(sizeRef) == AXValueGetTypeID() else { return nil }
-        var origin = CGPoint.zero
-        var size = CGSize.zero
-        guard AXValueGetValue(unsafeDowncast(posRef, to: AXValue.self), .cgPoint, &origin),
-              AXValueGetValue(unsafeDowncast(sizeRef, to: AXValue.self), .cgSize, &size),
-              size.width > 10, size.height > 10 else { return nil }
-        return CGPoint(x: origin.x + min(size.width * 0.5, 120), y: origin.y + min(size.height * 0.3, 80))
+              CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(unsafeDowncast(posRef, to: AXValue.self), .cgPoint, &pt),
+              AXValueGetValue(unsafeDowncast(sizeRef, to: AXValue.self), .cgSize, &sz),
+              sz.width > 0, sz.height > 0 else {
+            return nil
+        }
+        return CGRect(origin: pt, size: sz)
+    }
+
+    @MainActor
+    private static func elementCenter(_ element: AXUIElement) -> CGPoint? {
+        guard let frame = elementFrame(element), frame.width > 10, frame.height > 10 else { return nil }
+        return CGPoint(x: frame.minX + min(frame.width * 0.5, 120), y: frame.minY + min(frame.height * 0.3, 80))
     }
 }

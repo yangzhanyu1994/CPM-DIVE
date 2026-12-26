@@ -4423,7 +4423,7 @@ public actor SessionCoordinator {
                     if verificationRepairRounds < GoalCompletionVerifier.maxAutoRepairRounds {
                         verificationRepairRounds += 1
                         diagnose("verifier rejected premature done round=\(verificationRepairRounds)")
-                        let repairNote = "Completion verifier rejected your done: \(missing) Continue from the current screen and finish it; do NOT emit done until verified."
+                        let repairNote = "Completion verifier rejected your done: \(missing) Continue from the current screen and finish it; stay in the current browser tab (click/scroll/cmd+l, do NOT open duplicate tabs with open-url), and do NOT emit done until verified."
                         pendingPlannerNote = PlannerRoundPolicy.joinedNotes(pendingPlannerNote, repairNote)
                         consecutiveNoProgress = 0
                         sawTerminal = false

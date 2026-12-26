@@ -532,6 +532,9 @@ public final class AXAccessibilityReader: AccessibilityReader, @unchecked Sendab
     /// such race.
     public func element(at point: Point) async throws -> ScreenElement? {
         try validateHitTestPoint(point)
+        // 在列出窗口与执行系统级 AX hitTest 前隐藏动画，并通过同步配对租约在并发检查全部结束后恢复。
+        let pause = await CometPause()
+        defer { Task { @MainActor in pause.release() } }
         if let ownWindow = OwnProcessAccessibility.ownWindow(
             at: point,
             in: await environment.windows(),
@@ -985,6 +988,9 @@ public final class AXAccessibilityReader: AccessibilityReader, @unchecked Sendab
     public func pin(_ approved: ScreenElement, at point: Point) async throws -> ScreenElement {
         try validateHitTestPoint(point)
         let live = try await pin(approved)
+        // 在列出窗口与执行系统级 AX hitTest 前隐藏动画，并通过同步配对租约在并发检查全部结束后恢复。
+        let pause = await CometPause()
+        defer { Task { @MainActor in pause.release() } }
         let covered = ApprovedElementError.covered(approved.id)
         if let ownClickable = (await environment.clickableOwnWindows()).first(where: { $0.frame.contains(point) }) {
             ShortcutTrace.log("pin covered id=\(approved.id.rawValue) branch=clickableOwn ownFrame=\(Int(ownClickable.frame.minX)),\(Int(ownClickable.frame.minY)),\(Int(ownClickable.frame.size.width))x\(Int(ownClickable.frame.size.height)) pt=\(Int(point.x)),\(Int(point.y))", level: .warning)

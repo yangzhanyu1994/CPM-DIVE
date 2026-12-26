@@ -101,6 +101,10 @@ public struct GoalChecklist: Equatable, Sendable {
         let lines = succeeded.compactMap(\.redactedLine)
 
         let didOpen = verbs.contains(where: { $0 == "open" || $0 == "open-url" || $0 == "activate" })
+        let frontBundle = snapshot?.app.bundleID?.lowercased() ?? ""
+        let isBrowserFront = frontBundle.contains("chrome") || frontBundle.contains("safari")
+            || frontBundle.contains("firefox") || frontBundle.contains("edgemac")
+            || frontBundle.contains("arc") || frontBundle.contains("brave")
         let didWrite = verbs.contains(where: { $0 == "type" || $0 == "set-value" })
             || lines.contains(where: { $0.contains("cmd+v") })
         let didCreate = lines.contains(where: { $0.contains("cmd+n") })
@@ -120,7 +124,8 @@ public struct GoalChecklist: Equatable, Sendable {
             if items[index].status == .blocked { continue }
             switch items[index].kind {
             case .openTarget:
-                if didOpen { items[index].status = .done }
+                // 已在浏览器内通过点击链接/滚动原地进入目标页面时视为已打开目标，绝不逼迫规划器重复 open-url 多开标签页。
+                if didOpen || (isBrowserFront && didInteractOrRead) { items[index].status = .done }
             case .collectOrSearch:
                 if didInteractOrRead && (succeeded.count >= 2 || !didOpen) {
                     items[index].status = .done

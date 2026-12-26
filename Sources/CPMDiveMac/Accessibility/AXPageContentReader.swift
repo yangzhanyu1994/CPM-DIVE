@@ -11,19 +11,23 @@ public struct PageContentSnapshot: Equatable, Sendable {
     public var text: String
     /// 稳定页面身份（由进程、窗口/文档元素哈希与规范化 URL 组成），用于防滚动期间同浏览器切标签页混入异源正文。
     public var pageIdentity: String?
+    /// 可信的可见文本区屏幕坐标（左上角 y 向下全局坐标系）；无法可靠读出时为 `nil`，绝不伪造坐标。
+    public var visibleRegionCenter: Point?
 
     public init(
         app: String,
         title: String,
         url: String? = nil,
         text: String,
-        pageIdentity: String? = nil
+        pageIdentity: String? = nil,
+        visibleRegionCenter: Point? = nil
     ) {
         self.app = app
         self.title = title
         self.url = url
         self.text = text
         self.pageIdentity = pageIdentity
+        self.visibleRegionCenter = visibleRegionCenter
     }
 }
 
@@ -151,7 +155,8 @@ public enum AXPageContentReader: Sendable {
             title: base.title.isEmpty ? fetched.title : base.title,
             url: fetched.url ?? baseURL,
             text: fetched.text,
-            pageIdentity: base.pageIdentity
+            pageIdentity: base.pageIdentity,
+            visibleRegionCenter: base.visibleRegionCenter
         )
         return (merged, true)
     }
@@ -195,6 +200,7 @@ public enum AXPageContentReader: Sendable {
             return addedChars
         }
 
+        guard !Task.isCancelled else { return nil }
         _ = appendLines(from: initial.text)
         guard maxScrollSteps > 0, totalChars < maxCharacters else {
             return PageContentSnapshot(
@@ -202,15 +208,18 @@ public enum AXPageContentReader: Sendable {
                 title: initial.title,
                 url: initial.url,
                 text: mergedLines.joined(separator: "\n"),
-                pageIdentity: initial.pageIdentity
+                pageIdentity: initial.pageIdentity,
+                visibleRegionCenter: initial.visibleRegionCenter
             )
         }
 
         let anchor = expectedPage ?? initial
+        var lastRegion = initial.visibleRegionCenter
         var stalledSteps = 0
         for _ in 0..<maxScrollSteps {
-            if Task.isCancelled || totalChars >= maxCharacters { break }
-            guard let next = await scrollAndRead() else {
+            guard !Task.isCancelled else { return nil }
+            if totalChars >= maxCharacters { break }
+            guard let next = await scrollAndRead(), !Task.isCancelled else {
                 // 滚动期间应用切换、窗口失效或无法读取页面，按无法确认同源丢弃混合结果。
                 return nil
             }
@@ -218,6 +227,7 @@ public enum AXPageContentReader: Sendable {
                 // 同一浏览器内切换了标签页或跳转到另一 URL，立即中止并丢弃结果，绝不混入异源页面内容！
                 return nil
             }
+            lastRegion = next.visibleRegionCenter
             let added = appendLines(from: next.text)
             if added < 40 {
                 stalledSteps += 1
@@ -232,17 +242,22 @@ public enum AXPageContentReader: Sendable {
             title: initial.title,
             url: initial.url,
             text: mergedLines.joined(separator: "\n"),
-            pageIdentity: initial.pageIdentity
+            pageIdentity: initial.pageIdentity,
+            visibleRegionCenter: lastRegion
         )
     }
 
     /// 针对动态/懒加载长网页，在前台正文区域自动平滑向下翻屏多屏并去重拼接正文文本。
     /// 若提供 `expectedPage`，在发出任何滚轮事件前先核实前台仍为该锚点页，不匹配立即返回 `nil`（0 次滚动）。
+    /// 若提供 `onScrollPoint`，每次真正发送滚轮前汇报实际滚动屏幕坐标以驱动可见光标跟随。
     public static func readFrontPageWithScrolling(
         maxCharacters: Int = 14_000,
         maxScrollSteps: Int = 4,
         stepWaitMilliseconds: Int = 380,
-        expectedPage: PageContentSnapshot? = nil
+        expectedPage: PageContentSnapshot? = nil,
+        onReadingPoint: (@Sendable (Point) async -> Void)? = nil,
+        isAuthorized: (@Sendable () async -> Bool)? = nil,
+        onScrollPoint: (@Sendable (Point) async -> Void)? = nil
     ) async -> PageContentSnapshot? {
         guard AXIsProcessTrusted() else { return nil }
         guard let front = NSWorkspace.shared.frontmostApplication,
@@ -259,37 +274,64 @@ public enum AXPageContentReader: Sendable {
         if let expectedPage, !samePageIdentity(expectedPage, initial) {
             return nil
         }
-        guard maxScrollSteps > 0,
-              let scrollPoint = contentScrollPoint(for: front) else {
-            return initial
-        }
         let targetPID = front.processIdentifier
         let anchor = expectedPage ?? initial
-        return await collectScrolledSnapshots(
-            initial: initial,
-            expectedPage: anchor,
-            maxCharacters: maxCharacters,
-            maxScrollSteps: maxScrollSteps
-        ) {
-            guard !Task.isCancelled else { return nil }
-            let stillFront = await MainActor.run {
-                NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
-            }
-            guard stillFront else { return nil }
-            // 滚动前先确认页面未切走，防止把滚轮事件发给刚切出的其他标签页。
-            guard let preScroll = readPage(from: front, maxCharacters: 400, timeoutSeconds: 0.4),
-                  samePageIdentity(anchor, preScroll) else {
-                return nil
-            }
-            postSmoothDownScroll(at: scrollPoint, totalDeltaY: -720)
-            try? await Task.sleep(for: .milliseconds(stepWaitMilliseconds))
-            guard !Task.isCancelled else { return nil }
-            let stillFrontAfter = await MainActor.run {
-                NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
-            }
-            guard stillFrontAfter else { return nil }
-            return readPage(from: front, maxCharacters: maxCharacters, timeoutSeconds: 0.9)
+        if let point = initial.visibleRegionCenter, !Task.isCancelled {
+            await onReadingPoint?(point)
         }
+        guard !Task.isCancelled else { return nil }
+        guard maxScrollSteps > 0 else { return initial }
+        // Readers without usable bounds may still supply text, but never receive a wheel event.
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID else { return nil }
+        guard let (currentPage, _) = scrollTarget(for: front) else { return Task.isCancelled ? nil : initial }
+        guard samePageIdentity(anchor, currentPage) else { return nil }
+        return await collectScrolledSnapshots(
+            initial: initial, expectedPage: anchor, maxCharacters: maxCharacters, maxScrollSteps: maxScrollSteps
+        ) {
+            guard !Task.isCancelled,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
+                  let (before, proposed) = scrollTarget(for: front),
+                  samePageIdentity(anchor, before) else { return nil }
+            let posted = await performScrollStep(
+                anchor: anchor, proposed: proposed, onScrollPoint: onScrollPoint,
+                isAuthorized: isAuthorized,
+                resolve: { scrollTarget(for: front) },
+                post: { point in
+                    await postSmoothDownScroll(
+                        at: point,
+                        totalDeltaY: -720,
+                        targetPID: targetPID,
+                        isAuthorized: isAuthorized
+                    )
+                }
+            )
+            guard posted else { return nil }
+            do { try await Task.sleep(for: .milliseconds(stepWaitMilliseconds)) } catch { return nil }
+            guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
+                  let next = readPage(from: front, maxCharacters: maxCharacters, timeoutSeconds: 0.9),
+                  samePageIdentity(anchor, next) else { return nil }
+            if let point = next.visibleRegionCenter, !Task.isCancelled {
+                await onReadingPoint?(point)
+            }
+            return Task.isCancelled ? nil : next
+        }
+    }
+
+    // All suspending work precedes the final identity and geometry check.
+    static func performScrollStep(
+        anchor: PageContentSnapshot, proposed: CGPoint,
+        onScrollPoint: (@Sendable (Point) async -> Void)?,
+        isAuthorized: (@Sendable () async -> Bool)?,
+        resolve: @Sendable () -> (PageContentSnapshot, CGPoint)?,
+        post: @Sendable (CGPoint) async -> Bool
+    ) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        await onScrollPoint?(Point(x: proposed.x, y: proposed.y))
+        guard !Task.isCancelled else { return false }
+        if let isAuthorized, !(await isAuthorized()) { return false }
+        guard !Task.isCancelled, let (page, point) = resolve(),
+              samePageIdentity(anchor, page), point == proposed, !Task.isCancelled else { return false }
+        return await post(point)
     }
 
     /// 只读抓取公开 HTTPS 网页并清洗为紧凑正文（无 Cookie/凭据、严格拦截内网与环回地址）。
@@ -418,16 +460,34 @@ public enum AXPageContentReader: Sendable {
         maxCharacters: Int,
         timeoutSeconds: Double
     ) -> PageContentSnapshot? {
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int((timeoutSeconds * 1000).rounded())))
+        guard let context = pageContext(for: app, deadline: deadline) else { return nil }
+        var snapshot = context.page
+        var regionCenter: Point?
+        let collected = collectVisibleText(from: context.root, maxCharacters: maxCharacters, deadline: deadline,
+                                           viewport: context.viewport, regionCenter: &regionCenter)
+        snapshot.text = Redactor.redact(collected)
+        guard !snapshot.text.isEmpty || snapshot.url != nil else { return nil }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier {
+            snapshot.visibleRegionCenter = regionCenter
+        }
+        return snapshot
+    }
+
+    // Resolve identity and geometry from the very same window and document. The
+    // pre-event check never walks the text tree or waits on a UI callback.
+    private static func pageContext(
+        for app: NSRunningApplication, deadline: ContinuousClock.Instant, requireFocus: Bool = false
+    ) -> (page: PageContentSnapshot, root: AXUIElement, viewport: CGRect?)? {
+        guard !Task.isCancelled else { return nil }
         let bundleID = app.bundleIdentifier
         let appName = app.localizedName ?? bundleID ?? ""
         if KnownApplications.isPasswordManager(bundleID, name: appName) { return nil }
-
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int((timeoutSeconds * 1000).rounded())))
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, 0.14)
 
         guard let focusedWindow = elementAttribute(appElement, kAXFocusedWindowAttribute as String)
-                ?? elementsAttribute(appElement, kAXWindowsAttribute as String).first else {
+                ?? (requireFocus ? nil : elementsAttribute(appElement, kAXWindowsAttribute as String).first) else {
             return nil
         }
 
@@ -439,66 +499,84 @@ public enum AXPageContentReader: Sendable {
         let pageURL = webArea.flatMap { urlAttribute($0) }
             ?? stringAttribute(focusedWindow, kAXDocumentAttribute as String).flatMap { $0.hasPrefix("http") ? $0 : nil }
 
-        let collected = collectVisibleText(from: root, maxCharacters: maxCharacters, deadline: deadline)
-        let redactedText = Redactor.redact(collected)
+        let viewport = frameAttribute(focusedWindow).flatMap { window in
+            frameAttribute(root).map { window.intersection($0) }
+        }
         let redactedTitle = Redactor.redact(pageTitle)
-        guard !redactedText.isEmpty || pageURL != nil else { return nil }
         let normURL = normalizedURLString(pageURL) ?? ""
         let docHash = webArea.map { CFHash($0) } ?? 0
         let winHash = CFHash(focusedWindow)
         let identity = "pid:\(app.processIdentifier)#win:\(winHash)#doc:\(docHash)#url:\(normURL)#title:\(redactedTitle)"
-        return PageContentSnapshot(
-            app: appName,
-            title: redactedTitle,
-            url: pageURL,
-            text: redactedText,
-            pageIdentity: identity
-        )
+        let page = PageContentSnapshot(app: appName, title: redactedTitle, url: pageURL, text: "", pageIdentity: identity)
+        return (page, root, viewport)
     }
 
-    private static func contentScrollPoint(for app: NSRunningApplication) -> CGPoint? {
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(appElement, 0.12)
-        guard let window = elementAttribute(appElement, kAXFocusedWindowAttribute as String)
-                ?? elementsAttribute(appElement, kAXWindowsAttribute as String).first else {
-            return nil
-        }
-        let deadline = ContinuousClock.now.advanced(by: .milliseconds(250))
-        let target = findWebArea(in: window, deadline: deadline) ?? window
-        guard let frame = frameAttribute(target), frame.width > 80, frame.height > 80 else {
-            return nil
-        }
-        // 取正文区水平居中、垂直偏中下位置，避开顶部固定导航栏与左右侧边栏。
-        return CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.56)
+    private static func scrollTarget(for app: NSRunningApplication) -> (PageContentSnapshot, CGPoint)? {
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(400))
+        guard let context = pageContext(for: app, deadline: deadline, requireFocus: true), let frame = context.viewport,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier,
+              !frame.isEmpty, frame.width > 80, frame.height > 80,
+              frame.midX.isFinite, frame.midY.isFinite else { return nil }
+        return (context.page, CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.56))
     }
 
-    private static func postSmoothDownScroll(at point: CGPoint, totalDeltaY: Int32) {
-        guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
-        if let move = CGEvent(
-            mouseEventSource: source,
-            mouseType: .mouseMoved,
-            mouseCursorPosition: point,
-            mouseButton: .left
-        ) {
-            move.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
-            move.post(tap: .cghidEventTap)
+    /// 逐片派发平滑滚轮并在每片前重检取消/授权状态，用户接管后立即中止后续滚轮，不阻塞并发线程池。
+    static func dispatchScrollChunks(
+        _ chunks: [(dx: Int32, dy: Int32)],
+        delayMilliseconds: Int = 18,
+        stillAuthorized: @Sendable () async -> Bool,
+        emit: @Sendable (Int32, Int32) -> Bool
+    ) async -> Bool {
+        for (index, step) in chunks.enumerated() {
+            guard !Task.isCancelled, await stillAuthorized() else { return false }
+            guard emit(step.dx, step.dy) else { return false }
+            if index + 1 < chunks.count, delayMilliseconds > 0 {
+                do { try await Task.sleep(for: .milliseconds(delayMilliseconds)) } catch { return false }
+            }
         }
+        guard !Task.isCancelled else { return false }
+        return await stillAuthorized()
+    }
+
+    private static func postSmoothDownScroll(
+        at point: CGPoint,
+        totalDeltaY: Int32,
+        targetPID: pid_t,
+        isAuthorized: (@Sendable () async -> Bool)?
+    ) async -> Bool {
         let chunks = CGInputMapping.scrollStepDeltas(dx: 0, dy: Double(totalDeltaY))
-        for step in chunks {
-            if let event = CGEvent(
-                scrollWheelEvent2Source: source,
-                units: .pixel,
-                wheelCount: 2,
-                wheel1: step.dy,
-                wheel2: step.dx,
-                wheel3: 0
-            ) {
+        return await dispatchScrollChunks(
+            chunks,
+            stillAuthorized: {
+                guard !Task.isCancelled else { return false }
+                if let isAuthorized, !(await isAuthorized()) { return false }
+                return await MainActor.run {
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+                }
+            },
+            emit: { dx, dy in
+                guard !Task.isCancelled,
+                      let source = CGEventSource(stateID: .combinedSessionState),
+                      let event = CGEvent(
+                          scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
+                          wheel1: dy, wheel2: dx, wheel3: 0
+                      ) else { return false }
                 event.location = point
                 event.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
                 event.post(tap: .cghidEventTap)
+                return true
             }
-            usleep(18_000)
-        }
+        )
+    }
+
+    // No window-center approximation when AX cannot identify visible text.
+    static func readingPoint(textFrame: CGRect, viewport: CGRect) -> Point? {
+        guard textFrame.width > 0, textFrame.height > 0, !viewport.isEmpty,
+              textFrame.width.isFinite, textFrame.height.isFinite,
+              textFrame.minX.isFinite, textFrame.minY.isFinite else { return nil }
+        let visible = textFrame.intersection(viewport)
+        guard visible.width >= 4, visible.height >= 4, !visible.isNull else { return nil }
+        return Point(x: visible.midX, y: visible.midY)
     }
 
     private static func findWebArea(in window: AXUIElement, deadline: ContinuousClock.Instant) -> AXUIElement? {
@@ -522,8 +600,11 @@ public enum AXPageContentReader: Sendable {
     private static func collectVisibleText(
         from root: AXUIElement,
         maxCharacters: Int,
-        deadline: ContinuousClock.Instant
+        deadline: ContinuousClock.Instant,
+        viewport: CGRect?,
+        regionCenter: inout Point?
     ) -> String {
+        var remainingFrameQueries = 12
         var stack: [(AXUIElement, Int)] = [(root, 0)]
         var lines: [String] = []
         var seen: Set<String> = []
@@ -540,7 +621,7 @@ public enum AXPageContentReader: Sendable {
             "AXStaticText", "AXHeading", "AXLink", "AXTextArea", "AXCell", "AXRow", "AXButton",
         ]
 
-        while let (node, depth) = stack.popLast(), visited < 6_000, totalChars < maxCharacters, ContinuousClock.now < deadline {
+        while !Task.isCancelled, let (node, depth) = stack.popLast(), visited < 6_000, totalChars < maxCharacters, ContinuousClock.now < deadline {
             visited += 1
             let subrole = stringAttribute(node, kAXSubroleAttribute as String)
             if let subrole, skipSubroles.contains(subrole) { continue }
@@ -559,6 +640,13 @@ public enum AXPageContentReader: Sendable {
                     let cleaned = raw.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     guard cleaned.count >= 2, seen.insert(cleaned).inserted else { continue }
+                    if regionCenter == nil, remainingFrameQueries > 0, let viewport,
+                       role == "AXStaticText" || role == "AXHeading" || role == "AXLink" || role == "AXTextArea" {
+                        remainingFrameQueries -= 1
+                        if let frame = frameAttribute(node) {
+                            regionCenter = readingPoint(textFrame: frame, viewport: viewport)
+                        }
+                    }
                     if totalChars + cleaned.count + 1 > maxCharacters {
                         let remain = max(0, maxCharacters - totalChars)
                         if remain > 12 { lines.append(String(cleaned.prefix(remain))) }

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 import Testing
 import CPMDiveCore
 import CPMDivePlatform
@@ -9,6 +10,134 @@ import CPMDiveRuntime
 
 @Suite(.serialized)
 struct WebResearchToNotesPipelineTests {
+    @Test func scrollRevalidatesPageGeometryAndAuthorizationAfterPointerCallback() async {
+        let page = PageContentSnapshot(app: "Browser", title: "A", text: "one", pageIdentity: "tab1")
+        let other = PageContentSnapshot(app: "Browser", title: "A", text: "two", pageIdentity: "tab2")
+        let point = CGPoint(x: 120, y: 210)
+        let forbidden: @Sendable (CGPoint) -> Bool = { _ in
+            Issue.record("Unexpected scroll event")
+            return true
+        }
+        let cancelled = Task {
+            await AXPageContentReader.performScrollStep(
+                anchor: page, proposed: point,
+                onScrollPoint: { _ in withUnsafeCurrentTask { task in task?.cancel() } },
+                isAuthorized: nil, resolve: { (page, point) }, post: forbidden
+            )
+        }
+        #expect(await cancelled.value == false)
+        let switched = await AXPageContentReader.performScrollStep(
+            anchor: page, proposed: point, onScrollPoint: { _ in await Task.yield() },
+            isAuthorized: { true }, resolve: { (other, point) }, post: forbidden
+        )
+        let moved = await AXPageContentReader.performScrollStep(
+            anchor: page, proposed: point, onScrollPoint: nil,
+            isAuthorized: nil, resolve: { (page, .zero) }, post: forbidden
+        )
+        let revoked = await AXPageContentReader.performScrollStep(
+            anchor: page, proposed: point, onScrollPoint: nil,
+            isAuthorized: { false }, resolve: { (page, point) }, post: forbidden
+        )
+        #expect(!switched && !moved && !revoked)
+        let valid = await AXPageContentReader.performScrollStep(
+            anchor: page, proposed: point, onScrollPoint: nil,
+            isAuthorized: { true }, resolve: { (page, point) }, post: { $0 == point }
+        )
+        #expect(valid)
+    }
+
+    @Test func midScrollTakeoverStopsRemainingScrollChunksAndUnauthorizedNotesWriteCancelsImmediately() async {
+        let chunks: [(dx: Int32, dy: Int32)] = [(0, -120), (0, -120), (0, -120), (0, -120)]
+        let lock = OSAllocatedUnfairLock(initialState: 0)
+        let aborted = await AXPageContentReader.dispatchScrollChunks(
+            chunks,
+            delayMilliseconds: 1,
+            stillAuthorized: { lock.withLock { $0 < 2 } },
+            emit: { _, _ in
+                lock.withLock { $0 += 1 }
+                return true
+            }
+        )
+        #expect(!aborted)
+        #expect(lock.withLock { $0 } == 2)
+
+        let notesResult = await WebResearchToNotesPipeline.writeToAppleNotes(
+            "整理好的测试内容",
+            isAuthorized: { false }
+        )
+        if case .cancelled = notesResult {
+        } else {
+            Issue.record("Expected .cancelled when isAuthorized returns false, got \(notesResult)")
+        }
+
+        // 已有可读空白新笔记（新建菜单置灰时）允许直接复用；非空旧笔记或不可读笔记绝不复用。
+        let blankNote = WebResearchToNotesPipeline.NotesBodyIdentity(
+            pid: 100, windowTitle: "备忘录", elementHash: 1, textLength: 0,
+            prefixSnippet: "", fullText: "  \n", isFocused: false, valueReadable: true
+        )
+        let nonEmptyNote = WebResearchToNotesPipeline.NotesBodyIdentity(
+            pid: 100, windowTitle: "备忘录", elementHash: 2, textLength: 5,
+            prefixSnippet: "旧笔记正文", fullText: "旧笔记正文", isFocused: true, valueReadable: true
+        )
+        let unreadableNote = WebResearchToNotesPipeline.NotesBodyIdentity(
+            pid: 100, windowTitle: "备忘录", elementHash: 3, textLength: 0,
+            prefixSnippet: "", fullText: "", isFocused: true, valueReadable: false
+        )
+        #expect(WebResearchToNotesPipeline.canReuseBlankExistingNote(before: blankNote))
+        #expect(!WebResearchToNotesPipeline.canReuseBlankExistingNote(before: nonEmptyNote))
+        #expect(!WebResearchToNotesPipeline.canReuseBlankExistingNote(before: unreadableNote))
+        #expect(!WebResearchToNotesPipeline.canReuseBlankExistingNote(before: nil))
+
+        // 三栏备忘录中优先挑选面积最大的正文编辑框，过滤搜索框/窄列表项。
+        let bestIdx = WebResearchToNotesPipeline.bestNotesBodyCandidateIndex(frames: [
+            CGRect(x: 10, y: 10, width: 120, height: 28),
+            CGRect(x: 220, y: 80, width: 240, height: 120),
+            CGRect(x: 480, y: 80, width: 680, height: 620),
+        ])
+        #expect(bestIdx == 2)
+    }
+
+    @Test func readingUsesClippedTextAndDiscardsStaleAnchor() async {
+        let viewport = CGRect(x: -800, y: 100, width: 600, height: 500)
+        let text = CGRect(x: -550, y: 90, width: 200, height: 30)
+        let point = AXPageContentReader.readingPoint(textFrame: text, viewport: viewport)
+        #expect(point == Point(x: -450, y: 110))
+        let absent = AXPageContentReader.readingPoint(textFrame: text.offsetBy(dx: 0, dy: -90), viewport: viewport)
+        #expect(absent == nil)
+        let first = PageContentSnapshot(app: "Browser", title: "A", text: "one", visibleRegionCenter: point)
+        let next = PageContentSnapshot(app: "Browser", title: "A", text: "two")
+        let result = await AXPageContentReader.collectScrolledSnapshots(initial: first, maxScrollSteps: 1) { next }
+        #expect(result?.text == "one\ntwo")
+        #expect(result?.visibleRegionCenter == nil)
+    }
+
+    @Test func insertingRequiresSameFieldWindowAndSelectionUntilCommit() {
+        func allowed(cancelled: Bool = false, app: Bool = true, window: Bool = true,
+                     field: Bool = true, selection: Bool = true, secure: Bool = false) -> Bool {
+            AXTextInserter.acceptsFocus(isCancelled: cancelled, sameApp: app, sameWindow: window,
+                                        sameField: field, sameSelection: selection, secure: secure)
+        }
+        #expect(allowed())
+        #expect(!allowed(cancelled: true))
+        #expect(!allowed(app: false))
+        #expect(!allowed(window: false))
+        #expect(!allowed(field: false))
+        #expect(!allowed(selection: false))
+        #expect(!allowed(secure: true))
+    }
+
+    @MainActor @Test func rejectedWriteLeavesPrivatePasteboardUntouched() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.clearContents()
+        #expect(board.setString("old", forType: .string))
+        let version = board.changeCount
+        let result = AXTextInserter.ClipboardSnapshot.prepareTemporaryWrite("new", on: board, validate: { false })
+        #expect(result == nil)
+        #expect(board.changeCount == version)
+        #expect(board.string(forType: .string) == "old")
+    }
+
     @Test func matchesWebResearchAndNotesRequestsWhileBlockingSensitiveOrNegative() {
         #expect(WebResearchToNotesPipeline.matches("去Aqara官网产品里看下都有什么产品整理到备忘录"))
         #expect(WebResearchToNotesPipeline.matches("整理整篇网页内容写进备忘录"))
