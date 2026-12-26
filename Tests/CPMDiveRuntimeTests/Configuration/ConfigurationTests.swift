@@ -573,7 +573,7 @@ struct ConfigurationTests {
             isLinux: true,
             applicationSupportDirectory: nil
         )
-        #expect(xdg.path == "/tmp/xdg-config/versailles")
+        #expect(xdg.path == "/tmp/xdg-config/cpm-dive")
 
         // Unset, empty, or relative XDG_CONFIG_HOME falls back to ~/.config.
         for env in [[String: String](), ["XDG_CONFIG_HOME": ""], ["XDG_CONFIG_HOME": "relative/path"]] {
@@ -583,11 +583,11 @@ struct ConfigurationTests {
                 isLinux: true,
                 applicationSupportDirectory: nil
             )
-            #expect(fallback.path == "/home/tester/.config/versailles")
+            #expect(fallback.path == "/home/tester/.config/cpm-dive")
         }
 
         #if os(Linux)
-            #expect(ConfigurationStore.defaultURL.path.hasSuffix("/versailles/providers.json"))
+            #expect(ConfigurationStore.defaultURL.path.hasSuffix("/cpm-dive/providers.json"))
         #endif
     }
 

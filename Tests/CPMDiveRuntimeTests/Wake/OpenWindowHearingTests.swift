@@ -44,7 +44,7 @@ struct OpenWindowHearingTests {
     }
 
     @Test(arguments: [(WakeSetAsideReason.notARequest, "Não entendi como um pedido"),
-                      (.soundPlaying, "Com som tocando, diga Versailles antes")])
+                      (.soundPlaying, "Com som tocando, diga CPMDive antes")])
     func shortWordsLeftAloneGetTheirReason(reason: WakeSetAsideReason, line: String) {
         var window = window()
         hear(&window, .words("aquela lá"))

@@ -1577,7 +1577,7 @@ public actor SessionCoordinator {
     }
 
     /// The name the person chose to call by.
-    private var calledName: String { WakeSettings.load().phrases.first ?? "Versailles" }
+    private var calledName: String { WakeSettings.load().phrases.first ?? "CPM DIVE" }
 
     /// A yes that does not count leaves the question where it is; the pill says, once, what answers it.
     private func sayHowToAnswer(_ id: UUID, reason: String) async {

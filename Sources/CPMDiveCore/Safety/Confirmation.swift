@@ -78,8 +78,12 @@ public enum ConfirmationResponseEvaluator {
             }
         }
         let normalized = SafetyTextAnalysis.normalized(text)
-        var words = normalized.split(separator: " ").map { word in
-            families.first { $0.verbs.contains(String(word)) }?.term ?? String(word)
+        var words = normalized.split(separator: " ").map { word -> String in
+            let token = String(word)
+            if let family = families.first(where: { $0.verbs.contains(token) || $0.chinese.contains(token) }) {
+                return family.term
+            }
+            return token
         }
         for family in families where family.chinese.contains(where: { normalized.contains($0) }) {
             if !words.contains(family.term) { words.append(family.term) }

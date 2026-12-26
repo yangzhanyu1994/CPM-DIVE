@@ -64,7 +64,7 @@ struct MultiStepRequestTests {
     }
 
     private func mentionsTextModel(_ message: String) -> Bool {
-        message.contains("modelo de texto") || message.contains("text model")
+        message.contains("modelo de texto") || message.contains("text model") || message.contains("文本模型")
     }
 
     // MARK: Only the decision model connected

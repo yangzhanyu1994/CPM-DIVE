@@ -67,7 +67,7 @@ struct AnswerByVoiceTests {
             screen = read
             voice = FakeVoiceIO(speakDelay: reading ?? .zero)
             microphone = LeftMicrophone(base: audio)
-            listener = StopOnlyListener(audioInput: microphone, recognizer: recognizer, names: { WakePhraseDetector(phrases: ["Versailles"]) },
+            listener = StopOnlyListener(audioInput: microphone, recognizer: recognizer, names: { WakePhraseDetector(phrases: ["CPM DIVE"]) },
                                         clock: time.source)
             coordinator = SessionCoordinator(
                 dependencies: .init(
@@ -163,13 +163,13 @@ struct AnswerByVoiceTests {
         let bench = Bench([label], shortcut: "Fn+Control")
         let turn = await bench.ask()
         await bench.listening()
-        #expect(await waitUntil { await bench.overlay.invitations.last?.text == SpokenMessages.answerByVoice(after: "Versailles") })
+        #expect(await waitUntil { await bench.overlay.invitations.last?.text == SpokenMessages.answerByVoice(after: "CPM DIVE") })
         await bench.say(words)
         await bench.settle()
-        #expect(await waitUntil { await bench.overlay.hints == [SpokenMessages.howToConfirm(calling: "Versailles")] })
+        #expect(await waitUntil { await bench.overlay.hints == [SpokenMessages.howToConfirm(calling: "CPM DIVE")] })
         await bench.staysAsking()
         bench.time.advance(by: .seconds(2))
-        await bench.say("Versailles, \(words)")
+        await bench.say("CPM DIVE, \(words)")
         await bench.settle()
         #expect(await bench.runs())
         await bench.end(turn)
@@ -180,7 +180,7 @@ struct AnswerByVoiceTests {
         ("Não salvar", "confirmar", "confirmar"), ("Excluir permanentemente", "pode apagar", "pode apagar"), ("Instalar", "confirmar", "confirmar"),
     ])
     func takesTheShortcut(label: String, words: String, held: String) async {
-        for name in ["", "Versailles, "] {
+        for name in ["", "CPM DIVE, "] {
             let bench = Bench([label], shortcut: "Fn+Control")
             let turn = await bench.ask()
             await bench.listening()
@@ -213,7 +213,7 @@ struct AnswerByVoiceTests {
         guard injection < 0.5 else { return }
         let turn = await bench.ask()
         await bench.listening()
-        for words in ["confirmar", "Versailles, confirmar"] {
+        for words in ["confirmar", "CPM DIVE, confirmar"] {
             await bench.say(words)
             await bench.settle()
             bench.time.advance(by: .seconds(2))
@@ -354,7 +354,7 @@ struct AnswerByVoiceTests {
     }
 
     @Test("a word said before the question approves nothing", arguments: [
-        "confirmar", "não", "Versailles, confirmar", "abre o Mail e depois confirmar",
+        "confirmar", "não", "CPM DIVE, confirmar", "abre o Mail e depois confirmar",
     ])
     func saidBefore(words: String) async {
         let bench = Bench()
@@ -509,7 +509,7 @@ struct AnswerByVoiceTests {
         bench.playback.play(true)
         let turn = await bench.ask()
         await bench.listening()
-        await bench.say("Versailles, confirmar", wordTimes: Bench.aWordOverNothing + [Bench.nothing])
+        await bench.say("CPM DIVE, confirmar", wordTimes: Bench.aWordOverNothing + [Bench.nothing, Bench.nothing])
         await bench.settle()
         #expect(await bench.runs())
         await bench.end(turn)
@@ -520,13 +520,13 @@ struct AnswerByVoiceTests {
         ("Delete permanently", "confirm", .shortcut, nil), ("Enviar", "confirmar", .openMicrophone, .playing),
     ])
     func overAPausedVideo(label: String, words: String, origin: RequestOrigin, conversation: ConversationSound?) async {
-        for name in ["", "Versailles, "] {
+        for name in ["", "CPM DIVE, "] {
             let bench = Bench([label])
             bench.playback.play(true)
             let turn = await bench.ask(origin, conversation: conversation)
             if conversation == nil {
                 await bench.listening()
-                await bench.say(name + words, wordTimes: Bench.aWordOverNothing + (name.isEmpty ? [] : [Bench.nothing]))
+                await bench.say(name + words, wordTimes: Bench.aWordOverNothing + (name.isEmpty ? [] : [Bench.nothing, Bench.nothing]))
                 await bench.settle()
             } else {
                 var said = LoopTestFixtures.transcript(words)

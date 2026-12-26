@@ -2925,7 +2925,7 @@ struct SilentPermissionRequestTests {
 
     @Test func theLineFollowsTheSystemLanguage() {
         #expect(ShellModel.silentRequestNotice(preferredLanguages: ["pt-BR", "en"])
-            == "Ligue o Versailles na lista e reabra o app. Se ele já estiver ligado, remova-o com − e adicione de novo com +.")
-        #expect(ShellModel.silentRequestNotice(preferredLanguages: ["en-US"]).hasPrefix("Turn on Versailles in the list"))
+            == "Ligue o CPM DIVE na lista e reabra o app. Se ele já estiver ligado, remova-o com − e adicione de novo com +.")
+        #expect(ShellModel.silentRequestNotice(preferredLanguages: ["en-US"]).hasPrefix("Turn on CPM DIVE in the list"))
     }
 }

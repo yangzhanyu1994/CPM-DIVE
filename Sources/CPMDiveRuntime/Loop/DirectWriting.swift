@@ -245,7 +245,8 @@ enum LoopDiagnostics {
             message == refusal(["pt-BR"]) || message == refusal(["en"]) || message == refusal(["zh-Hans"])
         }
         if anyLocale(ControlCharacterPolicy.refusal(in:)) { return "controlCharacter" }
-        if says("do próprio Versailles", "Versailles's own window", "Versailles 自身窗口") { return "selfApproval" }
+        if says("do próprio CPM DIVE", "CPM DIVE's own window", "CPM DIVE 自身窗口")
+            || says("do próprio Versailles", "Versailles's own window", "Versailles 自身窗口") { return "selfApproval" }
         if says("pedido de permissão do sistema", "system permission request", "系统权限请求") { return "permissionDialog" }
         if anyLocale(SafetyBlockMessage.paymentOrIdentityDataRefusal(in:)) { return "paymentOrIdentityData" }
         if anyLocale(SuspiciousScreenTextPolicy.refusal(in:)) { return "suspiciousScreenText" }
@@ -253,7 +254,8 @@ enum LoopDiagnostics {
         if says("esse tipo de link", "that kind of link", "此类危险链接") { return "dangerousURL" }
         if says("danificar o computador", "damage the computer", "损坏电脑") { return "destructive" }
         if says("em que app essa ação ia acontecer", "which app this would happen in", "目标应用") { return "unknownTarget" }
-        if says("a segurança do Versailles bloqueou", "Versailles blocked that action", "Versailles 安全保护已拦截") { return "blocked" }
+        if says("a segurança do CPM DIVE bloqueou", "CPM DIVE blocked that action", "CPM DIVE 安全保护已拦截")
+            || says("a segurança do Versailles bloqueou", "Versailles blocked that action", "Versailles 安全保护已拦截") { return "blocked" }
         return "other"
     }
 

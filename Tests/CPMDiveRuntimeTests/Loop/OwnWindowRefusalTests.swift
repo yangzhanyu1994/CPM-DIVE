@@ -24,7 +24,7 @@ struct OwnWindowRefusalTests {
             Issue.record("expected block, got \(decision)")
             return
         }
-        #expect(reason == appText("Não posso clicar na janela do próprio Versailles.", "I can't click in Versailles's own window."))
+        #expect(reason == appText("Não posso clicar na janela do próprio CPM DIVE.", "I can't click in CPM DIVE's own window.", chinese: "不能点击 CPM DIVE 自身窗口。"))
         #expect(!reason.contains(appText("Bloquear", "Block")))
     }
 
@@ -32,8 +32,8 @@ struct OwnWindowRefusalTests {
     func gateNamesTheActionOnTheOwnWindow(_ kind: String) async throws {
         let action: Action = kind == "type" ? .typeText(text: "oi", into: nil) : .press(try KeyCombo(key: "return"))
         let expected = kind == "type"
-            ? appText("Não posso digitar na janela do próprio Versailles.", "I can't type in Versailles's own window.")
-            : appText("Não posso usar o teclado na janela do próprio Versailles.", "I can't use the keyboard in Versailles's own window.")
+            ? appText("Não posso digitar na janela do próprio CPM DIVE.", "I can't type in CPM DIVE's own window.", chinese: "不能在窗口中输入 CPM DIVE 自身窗口。")
+            : appText("Não posso usar o teclado na janela do próprio CPM DIVE.", "I can't use the keyboard in CPM DIVE's own window.", chinese: "不能向窗口发送按键 CPM DIVE 自身窗口。")
         let decision = await SafetyStepGate(preferencesStore: InMemoryConfirmationPreferencesStore()).evaluate(
             step: LoopTestFixtures.step(action),
             context: StepGateContext(snapshot: LoopTestFixtures.snapshot(), focusedApp: Self.own, now: Date()))
@@ -83,7 +83,7 @@ struct OwnWindowRefusalTests {
         let states = await overlay.states
         #expect(states.filter { $0.0 == .thinking }.count == 1)
         #expect(states.filter { $0.0 == .interrupted }.count == 1)
-        #expect(states.first { $0.0 == .interrupted }?.1 == appText("Não posso clicar na janela do próprio Versailles.", "I can't click in Versailles's own window."))
+        #expect(states.first { $0.0 == .interrupted }?.1 == appText("Não posso clicar na janela do próprio CPM DIVE.", "I can't click in CPM DIVE's own window.", chinese: "不能点击 CPM DIVE 自身窗口。"))
         #expect(await executor.executedSteps.isEmpty)
         #expect(await router.routedTranscripts.count == 1)
         #expect(await router.continuationContexts.isEmpty)

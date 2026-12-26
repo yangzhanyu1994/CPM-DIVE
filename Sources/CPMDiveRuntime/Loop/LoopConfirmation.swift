@@ -135,6 +135,11 @@ public enum ConfirmationMatcher: Sendable {
         if text.contains("确认") {
             let exact = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if ["确认", "确认。", "确认！", "确认!", "确认."].contains(exact) { return "确认" }
+            let trimmed = exact.trimmingCharacters(in: CharacterSet(charactersIn: "。！!."))
+            if trimmed == "确认" { return "确认" }
+            for act in ["删除", "付款", "发送", "关闭"] where trimmed == "确认\(act)" || trimmed == "确认 \(act)" {
+                return "确认 \(act)"
+            }
             if exact != "不确认" { return "" }
         }
         let folded = text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "pt_BR"))

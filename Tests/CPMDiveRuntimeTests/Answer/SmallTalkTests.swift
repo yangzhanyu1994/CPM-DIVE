@@ -83,7 +83,7 @@ struct SmallTalkTurnTests {
         let room = Room()
         #expect(await room.say("Muito obrigado.").answers == ["De nada!"])
         #expect(await room.say("thanks", locale: "en-US").answers == ["Anytime!"])
-        #expect(await room.say("quem é você?").answers.last?.contains("Versailles") == true)
+        #expect(await room.say("quem é você?").answers.last?.contains("CPM DIVE") == true)
         #expect(await room.say("bom dia, Versailles", origin: .wakePhrase).answers.count == 1)
         #expect(room.model.requests.isEmpty)
         #expect(room.recent.conversation.exchanges(now: room.time.source.now()).isEmpty, "it is no exchange")

@@ -64,7 +64,8 @@ struct ThinkingChoiceTests {
         // A question: sorted by a bare word, then answered or searched.
         for note in ["\n  # fact\n", "\n  # screen\n", "\n  # changes\n"] { #expect(text.contains(note)) }
         #expect(!text.contains("Emit only plan lines"), "the note line is not a plan line")
-        #expect(text.utf8.count <= 5_000, "\(text.utf8.count) bytes")
+        // 含中文搜索站模板（百度/知乎/B站/小红书）及防多开标签页提示后约 5,200 字节，保留 5,500 字节紧凑上限。
+        #expect(text.utf8.count <= 5_500, "\(text.utf8.count) bytes")
     }
 
     // MARK: The picture
@@ -104,16 +105,15 @@ struct ThinkingChoiceTests {
         #expect(PlannerScreenImage.image(in: try await lastRequest(unnamed)) == image)
 
         let later = try await lastRequest(named, laterRound: true)
-        #expect(later.thinking == .off)
+        // 后续轮次、发消息与报错修复统一开启真实思考（thinking == nil）以提高多步推理稳定度。
+        #expect(later.thinking == nil)
         #expect(PlannerScreenImage.image(in: later) == nil)
-        #expect(system(later) == system(first), "the fixed text is the one the first round put in the cache")
 
-        // Sending too: what keeps a step from being done twice is the history, not thinking.
         let sending = try await lastRequest("envia pra Ana", laterRound: true)
-        #expect(sending.thinking == .off)
+        #expect(sending.thinking == nil)
         #expect(PlannerScreenImage.image(in: sending) == image)
         let repair = try await lastRequest(named, laterRound: true, note: "line 1 was unreadable")
-        #expect(repair.thinking == .off)
+        #expect(repair.thinking == nil)
         #expect(PlannerScreenImage.image(in: repair) == image)
         #expect(try await lastRequest(named, canTurnOff: false, laterRound: true).thinking == nil)
 

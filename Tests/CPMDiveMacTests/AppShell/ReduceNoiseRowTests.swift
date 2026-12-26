@@ -102,13 +102,13 @@ import CPMDiveTestSupport
         let pt = LowerSoundCopy(separatesVoice: separatesVoice, preferredLanguages: ["pt-BR"])
         #expect(pt.title == "Abaixar o som enquanto você fala")
         #expect(pt.detail == (separatesVoice
-            ? "Não precisa: o Versailles já separa a sua voz da música."
-            : "Ajuda o Versailles a ouvir você com música. Liberando o som do Mac em Permissões, não precisa."))
+            ? "Não precisa: o CPM DIVE já separa a sua voz da música."
+            : "Ajuda o CPM DIVE a ouvir você com música. Liberando o som do Mac em Permissões, não precisa."))
         let en = LowerSoundCopy(separatesVoice: separatesVoice, preferredLanguages: ["en-US"])
         #expect(en.title == "Lower the sound while you speak")
         #expect(en.detail == (separatesVoice
-            ? "No need: Versailles already separates your voice from the music."
-            : "Helps Versailles hear you over music. Allow Mac sound in Permissions and you won't need it."))
+            ? "No need: CPM DIVE already separates your voice from the music."
+            : "Helps CPM DIVE hear you over music. Allow Mac sound in Permissions and you won't need it."))
     }
 
     @Test func copyFollowsTheSystemLanguage() {

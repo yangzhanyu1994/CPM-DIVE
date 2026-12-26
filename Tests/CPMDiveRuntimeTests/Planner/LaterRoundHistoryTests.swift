@@ -50,7 +50,9 @@ struct LaterRoundHistoryTests {
     @Test func onlyARoundWithStepsDoneGetsTheirLine() {
         #expect(!text([]).contains("already done: <history>"))
         #expect(text([]).hasSuffix("Write the streaming plan lines now."))
-        #expect(text([entry("press cmd+n")]).hasSuffix(PlannerPromptBuilder.laterRoundLine))
+        // 后续轮次开启真实思考（不再用 laterRoundLine 替代思考），使用标准收尾句并携带历史块。
+        #expect(text([entry("press cmd+n")]).contains("<history>"))
+        #expect(text([entry("press cmd+n")]).hasSuffix("Write the streaming plan lines now."))
         #expect(!text([entry("press cmd+n")], off: false).contains("already done: <history>"))
     }
 

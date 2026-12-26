@@ -13,8 +13,8 @@ public struct AgentProcessIdentity: Sendable, Hashable {
 
     public init(
         pids: Set<Int32> = [ProcessInfo.processInfo.processIdentifier],
-        bundleIDPrefixes: [String] = ["dev.versailles"],
-        processNames: [String] = ["Versailles", "versailles", "CPMDiveApp", "versailles-testhost"]
+        bundleIDPrefixes: [String] = ["com.cpmdive", "dev.versailles"],
+        processNames: [String] = ["CPM DIVE", "CPMDive", "CPMDiveApp", "Versailles", "versailles", "versailles-testhost"]
     ) {
         self.pids = pids
         self.bundleIDPrefixes = bundleIDPrefixes

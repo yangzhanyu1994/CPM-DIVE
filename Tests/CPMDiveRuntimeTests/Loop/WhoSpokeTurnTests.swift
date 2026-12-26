@@ -152,7 +152,7 @@ struct WhoSpokeTurnTests {
     }
 
     @Test("the session's own microphone hears the name with the answer", arguments: [
-        ("Versailles, sim", false, true), ("Versailles sim", false, true), ("sim", false, false), ("Versailles, sim", true, false),
+        ("CPM DIVE, sim", false, true), ("CPM DIVE sim", false, true), ("sim", false, false), ("CPM DIVE, sim", true, false),
     ])
     func theNameInTheAnswer(words: String, playing: Bool, confirms: Bool) async {
         let bench = Bench(playing: playing, voiceMayAnswer: true)
@@ -280,7 +280,7 @@ struct WhoSpokeTurnTests {
     }
 
     @Test(arguments: [
-        ("pare", true), ("para", true), ("para tudo", true), ("Versailles, pare", true), ("chega", true), ("não, cancela", true),
+        ("pare", true), ("para", true), ("para tudo", true), ("CPM DIVE, pare", true), ("chega", true), ("não, cancela", true),
         ("stop", true), ("please stop", true), ("para agora", true), ("can you stop", true), ("você pode parar", true),
         ("para com isso", true), ("chega disso", true), ("para de rolar a página", true), ("deixa pra lá", true), ("esquece isso", true),
         ("never mind", true), ("não era isso", true), ("não foi isso que eu pedi", true), ("that's not it", true),

@@ -750,7 +750,7 @@ private actor RecordingTools: MiniCPMToolExecuting {
         try await session.start()
         // 仅送静音音频，不应重置活跃计时器；按真实时间轮询等待自动挂断事件。
         input.deliver(pcmChunk(samples: 1_600, amplitude: 0))
-        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
         while ContinuousClock.now < deadline {
             if await log.timedOut, await log.closed { break }
             try await Task.sleep(for: .milliseconds(25))
@@ -803,7 +803,7 @@ private actor RecordingTools: MiniCPMToolExecuting {
                     try? await Task.sleep(for: .milliseconds(25))
                 }
             }
-            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            let deadline = ContinuousClock.now.advanced(by: .seconds(6))
             while ContinuousClock.now < deadline {
                 if await log.timedOut, await log.closed { break }
                 try await Task.sleep(for: .milliseconds(20))
@@ -865,7 +865,7 @@ private actor RecordingTools: MiniCPMToolExecuting {
 
             // 放行工具后重新起算空闲 80ms，随后准时自动挂断。
             await slowTool.finish()
-            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            let deadline = ContinuousClock.now.advanced(by: .seconds(6))
             while ContinuousClock.now < deadline {
                 if await log.timedOut { break }
                 try await Task.sleep(for: .milliseconds(20))

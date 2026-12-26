@@ -13,15 +13,15 @@ struct WakeSettingsViewTests {
         defer { store.removePersistentDomain(forName: suite) }
         var editor = WakeSettingsEditor(store: store, preferredLanguages: ["pt-BR"])
         let id = try #require(editor.rows.last?.id)
-        editor.edit(id, text: "Vérsailles!")
+        editor.edit(id, text: "cpm   dive!")
         #expect(editor.problem(for: id) == .duplicate)
         editor.commitPhrases()
         editor.settings.isEnabled = true
-        #expect(WakeSettings.load(from: store).phrases == ["Versailles", "Oi Versailles"])
-        editor.edit(id, text: "  Olá   Versailles ")
+        #expect(WakeSettings.load(from: store).phrases == ["CPM DIVE", "Oi CPM DIVE"])
+        editor.edit(id, text: "  Olá   CPM DIVE ")
         #expect(editor.problem(for: id) == nil)
         editor.commitPhrases()
-        #expect(WakeSettings.load(from: store).phrases == ["Versailles", "Olá Versailles"])
+        #expect(WakeSettings.load(from: store).phrases == ["CPM DIVE", "Olá CPM DIVE"])
     }
 
     @Test func addingAndRemovingRowsPreservesOrderAndRestoresSystemSuggestions() throws {
@@ -32,17 +32,17 @@ struct WakeSettingsViewTests {
         let newID = editor.add()
         let added = try #require(newID)
         #expect(editor.problem(for: added) == .empty)
-        editor.edit(added, text: "Hello Versailles")
+        editor.edit(added, text: "Hello CPM DIVE")
         editor.remove(first)
         editor.commitPhrases()
-        #expect(WakeSettings.load(from: store).phrases == ["Hey Versailles", "Hello Versailles"])
+        #expect(WakeSettings.load(from: store).phrases == ["Hey CPM DIVE", "Hello CPM DIVE"])
         for _ in editor.rows.count..<WakeSettings.maximumPhrases { _ = editor.add() }
         let overflow = editor.add()
         #expect(overflow == nil)
         for row in editor.rows { editor.remove(row.id) }
         #expect(WakeSettings.load(from: store).phrases.isEmpty)
         editor.restore()
-        #expect(WakeSettings.load(from: store).phrases == ["Versailles", "Hey Versailles"])
+        #expect(WakeSettings.load(from: store).phrases == ["CPM DIVE", "Hey CPM DIVE"])
     }
 
     @Test func aFormOfTheNameAcceptedInTheTestIsOneMorePhrase() throws {
@@ -50,7 +50,7 @@ struct WakeSettingsViewTests {
         defer { store.removePersistentDomain(forName: suite) }
         var editor = WakeSettingsEditor(store: store, preferredLanguages: ["pt-BR"])
         editor.accept("Versurras")
-        #expect(WakeSettings.load(from: store).phrases == ["Versailles", "Oi Versailles", "Versurras"])
+        #expect(WakeSettings.load(from: store).phrases == ["CPM DIVE", "Oi CPM DIVE", "Versurras"])
         #expect(editor.rows.last?.text == "Versurras")
     }
 
@@ -66,12 +66,12 @@ struct WakeSettingsViewTests {
         var editor = WakeSettingsEditor(store: store, preferredLanguages: ["en"])
         let first = try #require(editor.rows.first?.id)
         let last = try #require(editor.rows.last?.id)
-        editor.edit(first, text: "Hey Versailles")
+        editor.edit(first, text: "Hey CPM DIVE")
         editor.commitPhrases()
         #expect(editor.problem(for: first) == .duplicate)
         editor.remove(last)
         #expect(editor.problem(for: first) == nil)
-        #expect(WakeSettings.load(from: store).phrases == ["Hey Versailles"])
+        #expect(WakeSettings.load(from: store).phrases == ["Hey CPM DIVE"])
     }
 
     @Test func secondsAreBoundedOnCommitAndInvalidInputRevertsToTheSavedValue() throws {

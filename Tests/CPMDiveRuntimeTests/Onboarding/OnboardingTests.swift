@@ -902,7 +902,7 @@ struct OnboardingTests {
             isLinux: false,
             applicationSupportDirectory: URL(fileURLWithPath: "/Users/tester/Library/Application Support", isDirectory: true)
         )
-        #expect(withAppSupport.path == "/Users/tester/Library/Application Support/Versailles")
+        #expect(withAppSupport.path == "/Users/tester/Library/Application Support/CPM DIVE")
 
         // Nil Application Support falls back to ~/Library/Application Support;
         // XDG variables are ignored on Darwin.
@@ -912,12 +912,12 @@ struct OnboardingTests {
             isLinux: false,
             applicationSupportDirectory: nil
         )
-        #expect(fallback.path == "/Users/tester/Library/Application Support/Versailles")
+        #expect(fallback.path == "/Users/tester/Library/Application Support/CPM DIVE")
 
         #if !os(Linux)
             #expect(
                 OnboardingStateStore.defaultURL.path.hasSuffix(
-                    "Library/Application Support/Versailles/onboarding.json"
+                    "Library/Application Support/CPM DIVE/onboarding.json"
                 )
             )
         #endif

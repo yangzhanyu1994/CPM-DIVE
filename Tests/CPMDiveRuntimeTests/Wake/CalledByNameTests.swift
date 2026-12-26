@@ -6,7 +6,7 @@ import CPMDiveCore
 /// code. The two possible mistakes are counted apart: obeying a documentary, and making the person say it again.
 @Suite("The name as a call or as a subject")
 struct CalledByNameTests {
-    private let detector = WakePhraseDetector(settings: WakeSettings(isEnabled: true, preferredLanguages: ["pt-BR"]))
+    private let detector = WakePhraseDetector(settings: WakeSettings(isEnabled: true, phrases: ["Versailles"], preferredLanguages: ["pt-BR"]))
 
     private static func said(_ rest: String) -> String {
         rest.hasPrefix(",") ? "Versailles" + rest : "Versailles " + rest

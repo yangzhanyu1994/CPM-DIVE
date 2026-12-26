@@ -11,7 +11,7 @@ struct KeychainHandoffTests {
     }
 
     @Test func onlyTheAppServiceAndTestServicesCanBeHandedOff() {
-        #expect(KeychainHandoff.isAllowedService("dev.versailles.secrets"))
+        #expect(KeychainHandoff.isAllowedService("com.cpmdive.secrets"))
         #expect(KeychainHandoff.isAllowedService("dev.versailles.tests.0F1E"))
         #expect(!KeychainHandoff.isAllowedService("dev.versailles.tests."))
         #expect(!KeychainHandoff.isAllowedService("com.example.other"))
