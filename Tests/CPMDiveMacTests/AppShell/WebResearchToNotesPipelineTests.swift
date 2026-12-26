@@ -69,6 +69,32 @@ struct WebResearchToNotesPipelineTests {
         } else {
             Issue.record("Expected .cancelled when isAuthorized returns false, got \(notesResult)")
         }
+
+        // 已有可读空白新笔记（新建菜单置灰时）允许直接复用；非空旧笔记或不可读笔记绝不复用。
+        let blankNote = WebResearchToNotesPipeline.NotesBodyIdentity(
+            pid: 100, windowTitle: "备忘录", elementHash: 1, textLength: 0,
+            prefixSnippet: "", fullText: "  \n", isFocused: false, valueReadable: true
+        )
+        let nonEmptyNote = WebResearchToNotesPipeline.NotesBodyIdentity(
+            pid: 100, windowTitle: "备忘录", elementHash: 2, textLength: 5,
+            prefixSnippet: "旧笔记正文", fullText: "旧笔记正文", isFocused: true, valueReadable: true
+        )
+        let unreadableNote = WebResearchToNotesPipeline.NotesBodyIdentity(
+            pid: 100, windowTitle: "备忘录", elementHash: 3, textLength: 0,
+            prefixSnippet: "", fullText: "", isFocused: true, valueReadable: false
+        )
+        #expect(WebResearchToNotesPipeline.canReuseBlankExistingNote(before: blankNote))
+        #expect(!WebResearchToNotesPipeline.canReuseBlankExistingNote(before: nonEmptyNote))
+        #expect(!WebResearchToNotesPipeline.canReuseBlankExistingNote(before: unreadableNote))
+        #expect(!WebResearchToNotesPipeline.canReuseBlankExistingNote(before: nil))
+
+        // 三栏备忘录中优先挑选面积最大的正文编辑框，过滤搜索框/窄列表项。
+        let bestIdx = WebResearchToNotesPipeline.bestNotesBodyCandidateIndex(frames: [
+            CGRect(x: 10, y: 10, width: 120, height: 28),
+            CGRect(x: 220, y: 80, width: 240, height: 120),
+            CGRect(x: 480, y: 80, width: 680, height: 620),
+        ])
+        #expect(bestIdx == 2)
     }
 
     @Test func readingUsesClippedTextAndDiscardsStaleAnchor() async {
