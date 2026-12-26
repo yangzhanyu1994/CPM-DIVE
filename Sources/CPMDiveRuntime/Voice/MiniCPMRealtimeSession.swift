@@ -106,6 +106,7 @@ public actor MiniCPMRealtimeSession {
         locale: String = "zh-CN",
         paceUnits: Bool = true,
         bargeInThreshold: Float = 0.08,
+        initiallyPausedByTakeover: Bool = false,
         onLog: (@Sendable (String) -> Void)? = nil,
         open: (@Sendable (MiniCPMRealtimeConfiguration) throws -> any MiniCPMRealtimeSocket)? = nil
     ) {
@@ -115,6 +116,7 @@ public actor MiniCPMRealtimeSession {
         self.locale = locale
         self.paceUnits = paceUnits
         self.bargeInThreshold = bargeInThreshold
+        self.pausedByUserTakeover = initiallyPausedByTakeover
         self.onLog = onLog
         self.open = open
         self.muted = !settings.generateAudio

@@ -644,6 +644,74 @@ private actor RecordingTools: MiniCPMToolExecuting {
             #expect(await tools.calls.isEmpty)
         }
     }
+
+    @Test func takeoverPausePersistsAcrossDisconnectReconnectAndBlocksWriteMenuScroll() async throws {
+        // 第四轮 P1·01：人工接管后断线，自动重连新建实时会话时继承 pausedByTakeover=true；
+        // 在用户显式点击恢复之前，写入（insert_text_at_cursor）、菜单（press_front_app_menu）、
+        // 滚动（read_front_app_content scroll_read）执行次数严格均为 0！
+        let control = MiniCPMConnectionControl()
+        _ = await control.beginNewUserSession()
+
+        // 1. 首个会话触发接管后断线。
+        let socket1 = SessionSocket()
+        socket1.enqueue(#"{"type":"session.created","session_id":"sess_takeover_before_drop"}"#)
+        var settings = MiniCPMRealtimeSettings()
+        settings.mode = .audio
+        settings.generateAudio = false
+        let session1 = MiniCPMRealtimeSession(
+            settings: settings,
+            apiKey: Secret("fixture-key"),
+            dependencies: .init(audioInput: FakeAudioInput(staysOpen: true), audioOutput: FakeAudioOutput(), tools: RecordingTools()),
+            locale: "zh-CN",
+            paceUnits: false,
+            open: { _ in socket1 }
+        )
+        try await session1.start()
+        await session1.recordUserTakeover()
+        if await session1.isDesktopPausedByTakeover {
+            await control.markUserTakeover()
+        }
+        await session1.stop()
+
+        // 2. 自动重连创建新会话，传入跨连接保存的 pausedByTakeover=true。
+        let pausedAcrossReconnect = await control.pausedByTakeover
+        #expect(pausedAcrossReconnect == true)
+        let socket2 = SessionSocket()
+        socket2.enqueue(#"{"type":"session.created","session_id":"sess_takeover_after_reconnect"}"#)
+        let tools2 = RecordingTools()
+        let session2 = MiniCPMRealtimeSession(
+            settings: settings,
+            apiKey: Secret("fixture-key"),
+            dependencies: .init(audioInput: FakeAudioInput(staysOpen: true), audioOutput: FakeAudioOutput(), tools: tools2),
+            locale: "zh-CN",
+            paceUnits: false,
+            initiallyPausedByTakeover: pausedAcrossReconnect,
+            open: { _ in socket2 }
+        )
+        try await session2.start()
+        #expect(await session2.isDesktopPausedByTakeover == true)
+
+        // 在显式恢复前连续发送写入、菜单、滚动三个带副作用操作，全部必须被阻断且执行数为 0。
+        socket2.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_write","call":{"name":"insert_text_at_cursor","arguments":"{\"text\":\"hello\"}"}}"#)
+        socket2.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_menu","call":{"name":"press_front_app_menu","arguments":"{\"title\":\"新建\"}"}}"#)
+        socket2.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_scroll","call":{"name":"read_selected_text","arguments":"{\"scope\":\"scroll_read\"}"}}"#)
+        try await waitUntil {
+            let sent = socket2.sent()
+            return sent.contains { $0.contains("tc_write") && $0.contains("user_interrupted") }
+                && sent.contains { $0.contains("tc_menu") && $0.contains("user_interrupted") }
+                && sent.contains { $0.contains("tc_scroll") && $0.contains("user_interrupted") }
+        }
+        #expect(await tools2.calls.isEmpty)
+
+        // 显式恢复控制后才允许执行新操作。
+        await control.markExplicitResume()
+        await session2.resumeDesktopControl()
+        #expect(await session2.isDesktopPausedByTakeover == false)
+        socket2.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_after_resume","call":{"name":"press_front_app_menu","arguments":"{\"title\":\"保存\"}"}}"#)
+        try await waitUntil { await tools2.calls.count == 1 }
+        #expect(await tools2.calls.first?.id == "tc_after_resume")
+        await session2.stop()
+    }
 }
 
 private func pcmChunk(samples: Int, amplitude: Float) -> AudioChunk {

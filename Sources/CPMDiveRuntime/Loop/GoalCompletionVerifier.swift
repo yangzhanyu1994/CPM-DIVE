@@ -453,6 +453,55 @@ public enum SessionTurnOutcome: Equatable, Sendable {
     case noAction
 }
 
+/// 端到端网页调研前置导航的结构化结果，避免导航失败/超时后继续采集无关旧页面。
+public enum WebNavigationOutcome: Equatable, Sendable {
+    case succeeded
+    case cancelled
+    case timedOut
+    case failed(String)
+}
+
+/// 跨实时连接复用的显式停止与接管控制状态机（解决自动重连丢失接管暂停与重连等待期停止仍重连问题）。
+public actor MiniCPMConnectionControl {
+    public private(set) var userStopped = false
+    public private(set) var pausedByTakeover = false
+    public private(set) var reconnectGeneration: UInt64 = 0
+
+    public init() {}
+
+    /// 用户主动新开实时会话（非自动重连）时重置停止与接管态。
+    public func beginNewUserSession() -> UInt64 {
+        userStopped = false
+        pausedByTakeover = false
+        reconnectGeneration &+= 1
+        return reconnectGeneration
+    }
+
+    /// 任何时候用户点击停止（即使正处于断线后 600ms 等待重连窗口，`minicpmLive == false`）：
+    /// 立刻置位停止并推进代次，确保待重连任务绝不会发起新连接。
+    public func markUserStopped() -> UInt64 {
+        userStopped = true
+        pausedByTakeover = false
+        reconnectGeneration &+= 1
+        return reconnectGeneration
+    }
+
+    /// 记录人工接管：跨断线/重连持续保留暂停态，直到用户明确调用 `markExplicitResume()`。
+    public func markUserTakeover() {
+        pausedByTakeover = true
+    }
+
+    /// 用户点击菜单或浮窗显式恢复桌面操控。
+    public func markExplicitResume() {
+        pausedByTakeover = false
+    }
+
+    /// 校验在 600ms 等待之后是否仍允许发起自动重连。
+    public func shouldProceedReconnect(expectedGeneration: UInt64) -> Bool {
+        !userStopped && reconnectGeneration == expectedGeneration
+    }
+}
+
 /// 专用管道（网页调研写备忘录、受控终端等）返回给 `SessionCoordinator` 的结构化结果，
 /// 保证快捷入口的界面文案与协调器内部 `lastTurnOutcome` 终态 100% 一致，绝不把失败/取消/未核实记作完成。
 public struct DedicatedTaskResult: Equatable, Sendable {
@@ -466,79 +515,117 @@ public struct DedicatedTaskResult: Equatable, Sendable {
 }
 
 /// 实时多步与专用任务（网页写笔记 / 终端 / 普通规划）共用的幂等任务注册表：
-/// 1. 在路由到任何执行路径之前先核验 `resumeTaskID`；
+/// 1. 在路由到任何执行路径之前先核验 `resumeTaskID` 与原任务类型 `TaskKind`；
 /// 2. 仅无 `task_id` 才分配新任务；
-/// 3. 未知/过期 `task_id` 明确拒绝；执行中返回 `in_progress`；已完成/终结的 `task_id` 保留最近结果并幂等重放，绝不从头重复执行。
+/// 3. 未知/过期或切换任务类型的 `task_id` 明确拒绝；执行中返回 `in_progress`；已完成/终结的 `task_id` 保留最近结果并幂等重放；
+/// 4. 每次运行分配唯一 `executionToken`，仅当前仍在运行的对应代次可写入暂停/终态，杜绝停止后迟到回调改写已取消状态。
 public actor MiniCPMTaskRegistry {
+    public enum TaskKind: String, Equatable, Sendable {
+        case webResearch
+        case shell
+        case desktop
+    }
+
     public enum DispatchDecision: Equatable, Sendable {
-        case startNew(taskID: String)
-        case resumePaused(taskID: String, completedSteps: [String])
+        case startNew(taskID: String, executionToken: UInt64)
+        case resumePaused(taskID: String, executionToken: UInt64, completedSteps: [String])
         case alreadyRunning(taskID: String)
         case replayTerminal(taskID: String, payload: [String: String])
         case rejectedUnknown(taskID: String)
+        case rejectedKindMismatch(taskID: String, expected: TaskKind, actual: TaskKind)
     }
 
     private enum Entry {
-        case running(completedSteps: [String])
-        case paused(completedSteps: [String])
-        case terminal(payload: [String: String])
+        case running(kind: TaskKind, executionToken: UInt64, completedSteps: [String])
+        case paused(kind: TaskKind, completedSteps: [String])
+        case terminal(kind: TaskKind, payload: [String: String])
     }
 
     private var entries: [String: Entry] = [:]
     private var order: [String] = []
+    private var nextExecutionToken: UInt64 = 1
     private let maxEntries: Int
 
     public init(maxEntries: Int = 64) {
         self.maxEntries = max(8, maxEntries)
     }
 
-    /// 路由前唯一准入检查：先校验 `resumeTaskID`，再决定是否允许进入下游执行路径。
-    public func begin(resumeTaskID: String?) -> DispatchDecision {
+    /// 路由前唯一准入检查：先校验 `resumeTaskID` 及原任务类型，再决定是否允许进入下游执行路径。
+    public func begin(kind: TaskKind = .desktop, resumeTaskID: String?) -> DispatchDecision {
         if let rawID = resumeTaskID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawID.isEmpty {
             guard let existing = entries[rawID] else {
                 return .rejectedUnknown(taskID: rawID)
             }
             switch existing {
-            case .running:
+            case let .running(storedKind, _, _):
+                if storedKind != kind {
+                    return .rejectedKindMismatch(taskID: rawID, expected: storedKind, actual: kind)
+                }
                 return .alreadyRunning(taskID: rawID)
-            case let .paused(steps):
-                entries[rawID] = .running(completedSteps: steps)
-                return .resumePaused(taskID: rawID, completedSteps: steps)
-            case let .terminal(payload):
+            case let .paused(storedKind, steps):
+                if storedKind != kind {
+                    return .rejectedKindMismatch(taskID: rawID, expected: storedKind, actual: kind)
+                }
+                let token = allocateToken()
+                entries[rawID] = .running(kind: storedKind, executionToken: token, completedSteps: steps)
+                return .resumePaused(taskID: rawID, executionToken: token, completedSteps: steps)
+            case let .terminal(_, payload):
                 return .replayTerminal(taskID: rawID, payload: payload)
             }
         }
         let newID = String(UUID().uuidString.prefix(8))
-        entries[newID] = .running(completedSteps: [])
+        let token = allocateToken()
+        entries[newID] = .running(kind: kind, executionToken: token, completedSteps: [])
         order.append(newID)
         evictIfNeeded()
-        return .startNew(taskID: newID)
+        return .startNew(taskID: newID, executionToken: token)
     }
 
-    /// 标记任务因保活让出而暂停，保留已完成步骤供下一次显式携带相同 `task_id` 时续跑。
-    public func markPaused(taskID: String, completedSteps: [String]) {
-        entries[taskID] = .paused(completedSteps: Array(completedSteps.suffix(12)))
+    /// 仅当任务仍处于对应 `executionToken` 的运行态时，才允许标记为暂停（停止后迟到的回调会被拒掉）。
+    @discardableResult
+    public func markPaused(taskID: String, executionToken: UInt64, completedSteps: [String]) -> Bool {
+        guard case let .running(kind, currentToken, _) = entries[taskID],
+              currentToken == executionToken else {
+            return false
+        }
+        entries[taskID] = .paused(kind: kind, completedSteps: Array(completedSteps.suffix(12)))
+        return true
     }
 
-    /// 标记任务已到达终态（成功/失败/取消/阻塞/未核实），保留结果供重放时直接幂等返回而不重跑。
-    public func markTerminal(taskID: String, payload: [String: String]) {
+    /// 仅当任务仍处于对应 `executionToken` 的运行态时，才允许提交终态（停止后迟到的成功回调绝不能覆盖已取消状态）。
+    @discardableResult
+    public func markTerminal(taskID: String, executionToken: UInt64, payload: [String: String]) -> Bool {
+        guard case let .running(kind, currentToken, _) = entries[taskID],
+              currentToken == executionToken else {
+            return false
+        }
         var stored = payload
         stored["task_id"] = taskID
-        entries[taskID] = .terminal(payload: stored)
+        entries[taskID] = .terminal(kind: kind, payload: stored)
+        return true
     }
 
-    /// 显式停止会话时仅把仍在执行中的任务记为已取消终态（保留记录防重放，不清空历史终态）。
-    public func cancelAllRunning() {
+    /// 显式停止会话时同时把所有 `.running` 与 `.paused` 任务置为已取消终态并失效旧代次，防止暂停记录被复活或迟到回调覆盖。
+    public func cancelAllActive() {
         for (id, entry) in entries {
-            if case let .running(steps) = entry {
-                entries[id] = .terminal(payload: [
+            switch entry {
+            case let .running(kind, _, steps), let .paused(kind, steps):
+                entries[id] = .terminal(kind: kind, payload: [
                     "task_id": id,
                     "status": "cancelled",
                     "completed_steps": steps.joined(separator: "; "),
                     "message": "Task was stopped by the user; do NOT restart automatically.",
                 ])
+            case .terminal:
+                break
             }
         }
+    }
+
+    private func allocateToken() -> UInt64 {
+        let token = nextExecutionToken
+        nextExecutionToken &+= 1
+        return token
     }
 
     private func evictIfNeeded() {

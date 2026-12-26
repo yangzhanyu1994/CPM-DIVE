@@ -1,6 +1,9 @@
 import AppKit
 import Foundation
 import Testing
+import CPMDiveCore
+import CPMDiveProviders
+import CPMDiveRuntime
 @testable import CPMDiveMac
 
 struct WebResearchToNotesPipelineTests {
@@ -155,5 +158,234 @@ struct WebResearchToNotesPipelineTests {
         // 3. 直接写入等长替换（"abc" -> "xyz"）不得误报失败；无变化判失败。
         #expect(AXTextInserter.verifyDirectValueChange(before: "abc", after: "xyz", insertedText: "xyz") == .inserted)
         #expect(AXTextInserter.verifyDirectValueChange(before: "abc", after: "abc", insertedText: "xyz") == .failed)
+
+        // 第四轮 P2·06：结合原选区和完整预期文本比对，拒绝仅前 24 字匹配但中段截断或重复粘贴。
+        let longInsert = "Aqara 智能门锁 D200i 人脸识别全自动推拉锁支持 Apple HomeKit 与 Matter 协议"
+        #expect(AXTextInserter.verifyDirectValueChange(
+            before: "前缀 [占位符] 后缀",
+            selectedText: "[占位符]",
+            after: "前缀 \(longInsert) 后缀",
+            insertedText: longInsert
+        ) == .inserted)
+        #expect(AXTextInserter.verifyDirectValueChange(
+            before: "前缀 [占位符] 后缀",
+            selectedText: "[占位符]",
+            after: "前缀 \(String(longInsert.prefix(24))) 后缀",
+            insertedText: longInsert
+        ) == .unverified)
+        #expect(AXTextInserter.verifyDirectValueChange(
+            before: "前缀 [占位符] 后缀",
+            selectedText: "[占位符]",
+            after: "前缀 \(longInsert)\(longInsert) 后缀",
+            insertedText: longInsert
+        ) == .unverified)
+        #expect(AXTextInserter.ClipboardSnapshot(items: [], isComplete: false).isComplete == false)
+    }
+
+    @Test func pasteGuardBlocksUnfocusedUnreadableValueAndCancellation() {
+        // 第四轮 P1·02：模拟初始聚焦后失焦、AXValue 不可读、点击停止（取消）三个场景，断言粘贴事件数严格为 0。
+        let target = WebResearchToNotesPipeline.NotesBodyIdentity(
+            pid: 555, windowTitle: "新建备忘录", elementHash: 0xAA01, textLength: 0, prefixSnippet: "", fullText: "", isFocused: true, valueReadable: true
+        )
+
+        var pasteEvents = 0
+        func tryPaste(
+            isCancelled: Bool,
+            current: WebResearchToNotesPipeline.NotesBodyIdentity?,
+            actualFocusedHash: UInt?
+        ) {
+            if WebResearchToNotesPipeline.canSendPasteToNotes(
+                isCancelled: isCancelled,
+                expectedPID: 555,
+                frontPID: 555,
+                expectedChangeCount: 10,
+                currentChangeCount: 10,
+                expectedTarget: target,
+                currentIdentity: current,
+                actualFocusedElementHash: actualFocusedHash
+            ) {
+                pasteEvents += 1
+            }
+        }
+
+        // 1. 初始聚焦随后失焦（例如同一窗口内切到搜索框，正文哈希与内容未变但 isFocused=false 或系统焦点为搜索框哈希）。
+        let unfocusedBody = WebResearchToNotesPipeline.NotesBodyIdentity(
+            pid: 555, windowTitle: "新建备忘录", elementHash: 0xAA01, textLength: 0, prefixSnippet: "", fullText: "", isFocused: false, valueReadable: true
+        )
+        tryPaste(isCancelled: false, current: unfocusedBody, actualFocusedHash: 0xBB99)
+        tryPaste(isCancelled: false, current: target, actualFocusedHash: 0xBB99)
+
+        // 2. AXValue 不可读：不能把读取失败伪装成空白新笔记，也不能允许粘贴。
+        let unreadableBody = WebResearchToNotesPipeline.NotesBodyIdentity(
+            pid: 555, windowTitle: "新建备忘录", elementHash: 0xAA01, textLength: 0, prefixSnippet: "", fullText: "", isFocused: true, valueReadable: false
+        )
+        #expect(!WebResearchToNotesPipeline.verifyCreatedNewNote(before: nil, after: unreadableBody))
+        #expect(!WebResearchToNotesPipeline.verifyCreatedNewNote(before: unreadableBody, after: target))
+        tryPaste(isCancelled: false, current: unreadableBody, actualFocusedHash: 0xAA01)
+
+        // 3. 点击停止触发取消：即使焦点仍在目标正文上也不得发送粘贴。
+        tryPaste(isCancelled: true, current: target, actualFocusedHash: 0xAA01)
+
+        #expect(pasteEvents == 0)
+
+        // 全部条件满足时允许发送 1 次粘贴。
+        tryPaste(isCancelled: false, current: target, actualFocusedHash: 0xAA01)
+        #expect(pasteEvents == 1)
+    }
+
+    @Test func pastedContentVerificationRejectsMidBodyReplacementDeletionAndDuplicatePaste() {
+        // 第四轮 P2·06：针对空白新笔记，独立覆盖报告中指出的全部三例中段篡改/删除/重复粘贴场景，必须全部拒绝！
+        let head = String(repeating: "首", count: 32)
+        let tail = String(repeating: "尾", count: 32)
+        let middle = String(repeating: "正", count: 2_936)
+        let expected3000 = head + middle + tail
+        let blankBefore = WebResearchToNotesPipeline.NotesBodyIdentity(
+            pid: 777, windowTitle: "新建备忘录", elementHash: 0xCC01, textLength: 0, prefixSnippet: "", fullText: "", isFocused: true, valueReadable: true
+        )
+
+        // 1. 保留首尾各 32 字，中间 2,936 字全部替换 -> 必须拒绝。
+        let midReplaced = head + String(repeating: "错", count: 2_936) + tail
+        #expect(!WebResearchToNotesPipeline.verifyPastedNoteContent(
+            expectedText: expected3000,
+            beforeIdentity: blankBefore,
+            afterIdentity: .init(pid: 777, windowTitle: "标题", elementHash: 0xCC01, textLength: midReplaced.count, prefixSnippet: head, fullText: midReplaced, isFocused: true, valueReadable: true)
+        ))
+
+        // 2. 从中间删除 150 字，保留 2,850 字 -> 必须拒绝。
+        let midDeleted = head + String(repeating: "正", count: 2_786) + tail
+        #expect(!WebResearchToNotesPipeline.verifyPastedNoteContent(
+            expectedText: expected3000,
+            beforeIdentity: blankBefore,
+            afterIdentity: .init(pid: 777, windowTitle: "标题", elementHash: 0xCC01, textLength: midDeleted.count, prefixSnippet: head, fullText: midDeleted, isFocused: true, valueReadable: true)
+        ))
+
+        // 3. 完整重复粘贴两次得到 6,000 字 -> 必须拒绝。
+        let duplicated6000 = expected3000 + "\n" + expected3000
+        #expect(!WebResearchToNotesPipeline.verifyPastedNoteContent(
+            expectedText: expected3000,
+            beforeIdentity: blankBefore,
+            afterIdentity: .init(pid: 777, windowTitle: "标题", elementHash: 0xCC01, textLength: duplicated6000.count, prefixSnippet: head, fullText: duplicated6000, isFocused: true, valueReadable: true)
+        ))
+
+        // 4. AXValue 不可读 -> 必须拒绝。
+        #expect(!WebResearchToNotesPipeline.verifyPastedNoteContent(
+            expectedText: expected3000,
+            beforeIdentity: blankBefore,
+            afterIdentity: .init(pid: 777, windowTitle: "标题", elementHash: 0xCC01, textLength: expected3000.count, prefixSnippet: head, fullText: expected3000, isFocused: true, valueReadable: false)
+        ))
+
+        // 5. 规范化全文严格一致（允许换行符规范化）-> 通过。
+        #expect(WebResearchToNotesPipeline.verifyPastedNoteContent(
+            expectedText: expected3000,
+            beforeIdentity: blankBefore,
+            afterIdentity: .init(pid: 777, windowTitle: "标题", elementHash: 0xCC01, textLength: expected3000.count, prefixSnippet: head, fullText: expected3000, isFocused: true, valueReadable: true)
+        ))
+    }
+
+    @Test func navigationFailureTimeoutAndWrongLandingAbortWithoutCallingModelOrNotes() async {
+        // 第四轮 P1·03：用无关页面模拟导航失败、超时、取消和错误跳转，断言模型请求与笔记写入均为 0；
+        // 同时保留“整理当前页”无需指定站点的正常直通路径。
+        final class CountingGenerator: GeneratorProvider, @unchecked Sendable {
+            let id = ProviderID(rawValue: "test-counting")
+            let kind = ProviderKind.generator
+            let displayName = "Counting"
+            let capabilities: Set<Capability> = []
+            private let lock = NSLock()
+            private var _calls = 0
+            var calls: Int { lock.withLock { _calls } }
+            func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                lock.withLock { _calls += 1 }
+                return AsyncThrowingStream { continuation in
+                    continuation.yield(.textDelta("整理结果：测试产品清单详情内容"))
+                    continuation.yield(.finished(GenerationUsage(model: "test", total: .zero)))
+                    continuation.finish()
+                }
+            }
+        }
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _value = 0
+            var value: Int { lock.withLock { _value } }
+            func increment() { lock.withLock { _value += 1 } }
+        }
+
+        let unrelatedPage = PageContentSnapshot(
+            app: "Google Chrome",
+            title: "2048 Classic Game",
+            url: "https://play2048.co/",
+            text: String(repeating: "2048 game board score high score ", count: 15)
+        )
+        let generator = CountingGenerator()
+        let writeCount = Counter()
+
+        // 1. 导航失败 -> 0 模型请求、0 笔记写入。
+        let failOutcome = await WebResearchToNotesPipeline.run(
+            request: "去Aqara官网看看产品整理到备忘录（场景1）",
+            generator: generator,
+            locale: "zh-CN",
+            navigateToTargetPage: { _ in .failed("页面打开失败") },
+            readActiveBrowser: { unrelatedPage },
+            writeNotes: { _ in writeCount.increment(); return .written(actualChars: 20) }
+        )
+        #expect(failOutcome.status == .failed)
+
+        // 2. 导航超时 -> 0 模型请求、0 笔记写入。
+        let timeoutOutcome = await WebResearchToNotesPipeline.run(
+            request: "去Aqara官网看看产品整理到备忘录（场景2）",
+            generator: generator,
+            locale: "zh-CN",
+            navigateToTargetPage: { _ in .timedOut },
+            readActiveBrowser: { unrelatedPage },
+            writeNotes: { _ in writeCount.increment(); return .written(actualChars: 20) }
+        )
+        #expect(timeoutOutcome.status == .failed)
+
+        // 3. 导航取消 -> 0 模型请求、0 笔记写入。
+        let cancelOutcome = await WebResearchToNotesPipeline.run(
+            request: "去Aqara官网看看产品整理到备忘录（场景3）",
+            generator: generator,
+            locale: "zh-CN",
+            navigateToTargetPage: { _ in .cancelled },
+            readActiveBrowser: { unrelatedPage },
+            writeNotes: { _ in writeCount.increment(); return .written(actualChars: 20) }
+        )
+        #expect(cancelOutcome.status == .cancelled)
+
+        // 4. 导航返回成功但实际错误跳转到另一个无关站点 -> 二次来源校验拦下，0 模型请求、0 笔记写入。
+        let wrongLanding = PageContentSnapshot(
+            app: "Google Chrome",
+            title: "Weather Forecast",
+            url: "https://weather.example.com/",
+            text: String(repeating: "sunny rainy forecast temperature ", count: 15)
+        )
+        let readCalls = Counter()
+        let wrongOutcome = await WebResearchToNotesPipeline.run(
+            request: "去Aqara官网看看产品整理到备忘录（场景4）",
+            generator: generator,
+            locale: "zh-CN",
+            navigateToTargetPage: { _ in .succeeded },
+            readActiveBrowser: {
+                readCalls.increment()
+                return readCalls.value == 1 ? unrelatedPage : wrongLanding
+            },
+            writeNotes: { _ in writeCount.increment(); return .written(actualChars: 20) }
+        )
+        #expect(wrongOutcome.status == .failed)
+
+        #expect(generator.calls == 0)
+        #expect(writeCount.value == 0)
+
+        // 5. 保留“整理当前页”无需指定站点的正常路径 -> 直接采集、调用 1 次模型、写入 1 次备忘录。
+        let currentPageOutcome = await WebResearchToNotesPipeline.run(
+            request: "整理当前网页正文内容写进备忘录",
+            generator: generator,
+            locale: "zh-CN",
+            navigateToTargetPage: { _ in Issue.record("Should not navigate for current page request"); return .failed("unexpected") },
+            readActiveBrowser: { unrelatedPage },
+            writeNotes: { text in writeCount.increment(); return .written(actualChars: text.count) }
+        )
+        #expect(currentPageOutcome.status == .succeeded)
+        #expect(generator.calls == 1)
+        #expect(writeCount.value == 1)
     }
 }

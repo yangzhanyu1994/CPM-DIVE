@@ -61,8 +61,10 @@ final class AppComposition {
     private var minicpmReconnectTask: Task<Void, Never>?
     private var minicpmPipelineTask: Task<WebResearchToNotesPipeline.Outcome, Never>?
     private var minicpmShellTask: Task<ShellTaskPipeline.Outcome, Never>?
-    /// 幂等任务注册表：先校验 `task_id` 再路由到网页写笔记 / 终端 / 常规规划，杜绝过期或已完成 ID 重复执行。
+    /// 幂等任务注册表：先校验 `task_id`、原任务类型与执行代次再路由，杜绝过期 ID 重跑与停止后迟到回调改写终态。
     private let minicpmTaskRegistry = MiniCPMTaskRegistry()
+    /// 跨断线重连持久化的显式停止与人工接管状态机（等待重连期点停止 0 重连；接管后重连仍保持暂停）。
+    private let minicpmConnectionControl = MiniCPMConnectionControl()
     /// 供菜单栏与浮窗展示“恢复桌面操控”明确入口的状态镜像。
     var isMiniCPMPausedByTakeover = false
     private var minicpmLive = false
@@ -1188,7 +1190,12 @@ final class AppComposition {
         minicpmPipelineTask = nil
         minicpmShellTask?.cancel()
         minicpmShellTask = nil
-        if minicpmLive {
+        // 关键修补（第四轮 P1-1）：即便正处于断线 600ms 等待重连窗口（minicpmLive == false），
+        // 只要存在待重连任务或活动实时会话，点击停止必须立刻置位 userStopped 并取消重连！
+        if minicpmLive || minicpmReconnectTask != nil || minicpmSession != nil {
+            minicpmUserStopped = true
+            minicpmReconnectTask?.cancel()
+            minicpmReconnectTask = nil
             Task { await stopMiniCPM(userInitiated: true) }
         }
         // 不再依赖 `running` 布尔值（快捷键/文字框调用启动的任务 `running` 为 false）：
@@ -1196,7 +1203,7 @@ final class AppComposition {
         if let session {
             if running { stopping = true }
             interruption = Task { await session.interrupt(source: .ui) }
-        } else if !minicpmLive {
+        } else if !minicpmLive && minicpmReconnectTask == nil {
             Task { await overlay.hide() }
         }
     }
@@ -1352,6 +1359,7 @@ final class AppComposition {
     /// 由用户明确点击菜单栏「恢复桌面操控」或浮窗恢复按钮调用，仅解除接管暂停，旧队列保持作废。
     func resumeMiniCPMDesktopControl() async {
         guard minicpmLive, let realtime = minicpmSession else { return }
+        await minicpmConnectionControl.markExplicitResume()
         await realtime.resumeDesktopControl()
         isMiniCPMPausedByTakeover = false
         await assembly.overlay.show(
@@ -1384,11 +1392,17 @@ final class AppComposition {
         if !isReconnect {
             minicpmUserStopped = false
             minicpmReconnectAttempts = 0
+            isMiniCPMPausedByTakeover = false
         }
         minicpmReconnectTask?.cancel()
         minicpmReconnectTask = nil
         invocationPreparing = true
         Task { [self] in
+            if !isReconnect {
+                _ = await minicpmConnectionControl.beginNewUserSession()
+            }
+            let pausedAcrossReconnect = await minicpmConnectionControl.pausedByTakeover
+            isMiniCPMPausedByTakeover = pausedAcrossReconnect
             defer {
                 invocationPreparing = false
                 invocationGate.finish(ticket)
@@ -1677,13 +1691,23 @@ final class AppComposition {
                 )
                 let researchGenerator = (router as? TextGeneratorProviding)?.textGenerator
                 let taskRegistry = self.minicpmTaskRegistry
+                let connectionControl = self.minicpmConnectionControl
                 let tools = MiniCPMDesktopToolExecutor(
                     log: { ShortcutTrace.log($0) },
                     atomic: atomicHandlers,
                     runRequestWithTaskID: { [assembly, weak self] request, resumeTaskID in
-                    // 第一关（第三轮 P1·05）：在路由到网页写笔记 / 终端 / 规划器之前，先经任务注册表核验 task_id！
-                    let dispatch = await taskRegistry.begin(resumeTaskID: resumeTaskID)
+                    // 先按请求判定归属任务类型，再在路由前经任务注册表核验 task_id 与原任务类型，并获取唯一执行代次！
+                    let taskKind: MiniCPMTaskRegistry.TaskKind
+                    if WebResearchToNotesPipeline.matches(request), researchGenerator != nil {
+                        taskKind = .webResearch
+                    } else if ShellTaskPipeline.matches(request), researchGenerator != nil {
+                        taskKind = .shell
+                    } else {
+                        taskKind = .desktop
+                    }
+                    let dispatch = await taskRegistry.begin(kind: taskKind, resumeTaskID: resumeTaskID)
                     let taskID: String
+                    let executionToken: UInt64
                     let priorSteps: [String]?
                     switch dispatch {
                     case let .rejectedUnknown(unknownID):
@@ -1691,6 +1715,12 @@ final class AppComposition {
                             "task_id": unknownID,
                             "status": "rejected",
                             "message": "Unknown or expired task_id '\(unknownID)'. Do NOT replay expired tasks; omit task_id only for a genuinely new user request.",
+                        ])
+                    case let .rejectedKindMismatch(id, expected, actual):
+                        return Self.miniCPMToolJSON([
+                            "task_id": id,
+                            "status": "rejected",
+                            "message": "task_id '\(id)' belongs to a \(expected.rawValue) task and cannot resume as \(actual.rawValue).",
                         ])
                     case let .alreadyRunning(runningID):
                         return Self.miniCPMToolJSON([
@@ -1700,17 +1730,19 @@ final class AppComposition {
                         ])
                     case let .replayTerminal(_, payload):
                         return Self.miniCPMToolJSON(payload)
-                    case let .startNew(newID):
+                    case let .startNew(newID, token):
                         taskID = newID
+                        executionToken = token
                         priorSteps = nil
-                    case let .resumePaused(existingID, steps):
+                    case let .resumePaused(existingID, token, steps):
                         taskID = existingID
+                        executionToken = token
                         priorSteps = steps
                     }
 
                     // 优先识别「网页/官网产品列表调研整理 → 写入备忘录」类跨应用闭环任务，直接用强模型端到端完成，
                     // 放入独立非托管 Task 避免面壁服务端瞬时重连误杀正在整理的笔记，且不再回退触发双重执行与截断。
-                    if WebResearchToNotesPipeline.matches(request), let generator = researchGenerator {
+                    if taskKind == .webResearch, let generator = researchGenerator {
                         let pipelineTask = Task.detached(priority: .userInitiated) {
                             await WebResearchToNotesPipeline.run(
                                 request: request,
@@ -1720,15 +1752,42 @@ final class AppComposition {
                                     await assembly.overlay.show(state: .acting, detail: "CPM DIVE · \(status)")
                                 },
                                 navigateToTargetPage: { navGoal in
+                                    final class NavTimeoutBox: @unchecked Sendable {
+                                        private let lock = NSLock()
+                                        private var flag = false
+                                        func mark() { lock.withLock { flag = true } }
+                                        var value: Bool { lock.withLock { flag } }
+                                    }
+                                    let timedOut = NavTimeoutBox()
                                     let navTranscript = MiniCPMDesktopTools.addressedTranscript(request: navGoal, locale: locale)
                                     let navTask = Task { await current.runTurn(transcript: navTranscript) }
                                     let navGuard = Task {
                                         try? await Task.sleep(for: .seconds(25))
                                         guard !Task.isCancelled else { return }
+                                        timedOut.mark()
                                         await current.interrupt(source: .ui)
                                     }
                                     await navTask.value
                                     navGuard.cancel()
+                                    if timedOut.value {
+                                        return .timedOut
+                                    }
+                                    switch await current.lastTurnOutcome {
+                                    case .completed, .answered:
+                                        return .succeeded
+                                    case .cancelled:
+                                        return .cancelled
+                                    case .stepLimitReached:
+                                        return .timedOut
+                                    case let .blocked(reason):
+                                        return .failed(reason ?? "导航被阻断")
+                                    case let .unverified(reason):
+                                        return .failed(reason ?? "未能确认导航成功")
+                                    case let .failed(reason):
+                                        return .failed(reason ?? "导航失败")
+                                    case .noAction:
+                                        return .failed("未执行导航操作")
+                                    }
                                 }
                             )
                         }
@@ -1771,11 +1830,11 @@ final class AppComposition {
                                 "message": outcome.message + " Do NOT retry automatically; tell the user directly.",
                             ]
                         }
-                        await taskRegistry.markTerminal(taskID: taskID, payload: payload)
+                        await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
                         return Self.miniCPMToolJSON(payload)
                     }
                     // 分级受控终端执行器：单入口负责执行，只要命中即原地返回明确状态，绝不穿透到 runTurn 导致重复执行。
-                    if ShellTaskPipeline.matches(request), let generator = researchGenerator {
+                    if taskKind == .shell, let generator = researchGenerator {
                         let shellTask = Task {
                             await ShellTaskPipeline.run(
                                 request: request,
@@ -1802,7 +1861,7 @@ final class AppComposition {
                             case .failed, .planFailed, .unmatched:
                                 payload = ["task_id": taskID, "status": "failed", "message": outcome.message + " Do NOT retry automatically."]
                             }
-                            await taskRegistry.markTerminal(taskID: taskID, payload: payload)
+                            await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
                             return Self.miniCPMToolJSON(payload)
                         }
                     }
@@ -1866,6 +1925,7 @@ final class AppComposition {
                         await MainActor.run { self?.requestMade = true }
                     }
                     if evaluation.payload["user_interrupted"] == "true" {
+                        await connectionControl.markUserTakeover()
                         await MainActor.run { self?.isMiniCPMPausedByTakeover = true }
                     }
                     var payload = evaluation.payload
@@ -1884,9 +1944,9 @@ final class AppComposition {
                     }
                     if evaluation.status == "in_progress" {
                         let mergedSteps = (priorSteps ?? []) + succeeded.map(\.redactedSummary)
-                        await taskRegistry.markPaused(taskID: taskID, completedSteps: mergedSteps)
+                        await taskRegistry.markPaused(taskID: taskID, executionToken: executionToken, completedSteps: mergedSteps)
                     } else {
-                        await taskRegistry.markTerminal(taskID: taskID, payload: payload)
+                        await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
                     }
                     return Self.miniCPMToolJSON(payload)
                 })
@@ -1938,6 +1998,7 @@ final class AppComposition {
                         }
                     ),
                     locale: locale,
+                    initiallyPausedByTakeover: pausedAcrossReconnect,
                     onLog: { ShortcutTrace.log($0) }
                 )
                 minicpmSession = realtime
@@ -1987,9 +2048,14 @@ final class AppComposition {
         }
     }
 
-    /// 服务端达到单次实时会话上限或瞬时断开时，在用户未手动停止的前提下自动重连并展示准确原因。
+    /// 服务端达到单次实时会话上限或瞬时断开时，在用户未手动停止的前提下自动重连并保留人工接管暂停态。
     private func handleMiniCPMDisconnect(settings: MiniCPMRealtimeSettings, reason: String) async {
-        guard !minicpmUserStopped else { return }
+        guard !minicpmUserStopped, !(await minicpmConnectionControl.userStopped) else { return }
+        if let realtime = minicpmSession, await realtime.isDesktopPausedByTakeover {
+            await minicpmConnectionControl.markUserTakeover()
+            isMiniCPMPausedByTakeover = true
+        }
+        let expectedGen = await minicpmConnectionControl.reconnectGeneration
         if let connectedAt = minicpmConnectedAt,
            ContinuousClock.now - connectedAt >= .seconds(10) {
             minicpmReconnectAttempts = 0
@@ -1998,7 +2064,7 @@ final class AppComposition {
         let attempt = minicpmReconnectAttempts + 1
         ShortcutTrace.log("minicpm disconnected reason=\(reason) attempt=\(attempt)/3")
         await stopMiniCPM(userInitiated: false)
-        guard !minicpmUserStopped else { return }
+        guard !minicpmUserStopped, await minicpmConnectionControl.shouldProceedReconnect(expectedGeneration: expectedGen) else { return }
         guard attempt <= 3 else {
             let message: String
             if reason.contains("microphone") {
@@ -2032,7 +2098,8 @@ final class AppComposition {
         await assembly.overlay.show(state: .thinking, detail: detail)
         minicpmReconnectTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(600))
-            guard !Task.isCancelled, let self, !self.minicpmUserStopped else { return }
+            guard !Task.isCancelled, let self, !self.minicpmUserStopped,
+                  await self.minicpmConnectionControl.shouldProceedReconnect(expectedGeneration: expectedGen) else { return }
             self.startMiniCPM(settings: settings, holdToTalk: false, isReconnect: true)
         }
     }
@@ -2075,7 +2142,8 @@ final class AppComposition {
             minicpmShellTask?.cancel()
             minicpmShellTask = nil
             isMiniCPMPausedByTakeover = false
-            Task { await minicpmTaskRegistry.cancelAllRunning() }
+            _ = await minicpmConnectionControl.markUserStopped()
+            await minicpmTaskRegistry.cancelAllActive()
         }
         minicpmMonitorTask?.cancel()
         minicpmMonitorTask = nil

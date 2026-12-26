@@ -182,21 +182,34 @@ public final class AXTextInserter: TextInserter, Sendable {
         }
 
         public var items: [ItemData]
+        /// 标记本次快照是否完整读取了剪贴板中的每一个项目和类型；若存在不可读/懒加载类型则为 `false`（不承诺无损还原）。
+        public var isComplete: Bool
 
-        public init(items: [ItemData]) {
+        public init(items: [ItemData], isComplete: Bool = true) {
             self.items = items
+            self.isComplete = isComplete
         }
 
         @MainActor
         public static func capture(from pasteboard: NSPasteboard) -> ClipboardSnapshot {
-            let captured: [ItemData] = (pasteboard.pasteboardItems ?? []).compactMap { item in
-                let reps: [(String, Data)] = item.types.compactMap { type in
-                    guard let data = item.data(forType: type) else { return nil }
-                    return (type.rawValue, data)
+            var complete = true
+            var captured: [ItemData] = []
+            for item in pasteboard.pasteboardItems ?? [] {
+                var reps: [(String, Data)] = []
+                for type in item.types {
+                    if let data = item.data(forType: type) {
+                        reps.append((type.rawValue, data))
+                    } else {
+                        complete = false
+                    }
                 }
-                return reps.isEmpty ? nil : ItemData(representations: reps)
+                if !reps.isEmpty {
+                    captured.append(ItemData(representations: reps))
+                } else if !item.types.isEmpty {
+                    complete = false
+                }
             }
-            return ClipboardSnapshot(items: captured)
+            return ClipboardSnapshot(items: captured, isComplete: complete)
         }
 
         @MainActor
@@ -254,6 +267,7 @@ public final class AXTextInserter: TextInserter, Sendable {
         }()
         var focusedElement: AXUIElement?
         var beforeValue: String?
+        var beforeSelectedText: String?
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
            let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
@@ -261,6 +275,7 @@ public final class AXTextInserter: TextInserter, Sendable {
             focusedElement = focused
             AXUIElementSetMessagingTimeout(focused, 0.15)
             beforeValue = string(focused, kAXValueAttribute)
+            beforeSelectedText = string(focused, kAXSelectedTextAttribute)
             let refusal = AXTextInsertionPolicy.refusal(
                 bundleID: bundleID,
                 role: string(focused, kAXRoleAttribute),
@@ -274,9 +289,14 @@ public final class AXTextInserter: TextInserter, Sendable {
                 if AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute as CFString, &settable) == .success,
                    settable.boolValue,
                    AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success {
-                    // 按完整正文变化比对（而非仅比长度），彻底解决等长替换误报失败。
+                    // 结合原文本、原选区与完整插入文本校验结果，避免仅检前 24 字漏掉中段截断。
                     if let afterValue = string(focused, kAXValueAttribute) {
-                        return Self.verifyDirectValueChange(before: beforeValue, after: afterValue, insertedText: text)
+                        return Self.verifyDirectValueChange(
+                            before: beforeValue,
+                            selectedText: beforeSelectedText,
+                            after: afterValue,
+                            insertedText: text
+                        )
                     }
                     return .unverified
                 }
@@ -301,6 +321,10 @@ public final class AXTextInserter: TextInserter, Sendable {
         }
         let pasteboard = NSPasteboard.general
         let snapshot = ClipboardSnapshot.capture(from: pasteboard)
+        if !snapshot.isComplete, !(pasteboard.pasteboardItems ?? []).isEmpty {
+            // 原剪贴板包含不可无损备份的格式，拒绝在回退路径中覆盖用户剪贴板。
+            return .failed
+        }
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         let ourChangeCount = pasteboard.changeCount
@@ -325,7 +349,12 @@ public final class AXTextInserter: TextInserter, Sendable {
         if let focusedElement, beforeValue != nil {
             usleep(80_000)
             if let afterValue = string(focusedElement, kAXValueAttribute) {
-                outcome = Self.verifyDirectValueChange(before: beforeValue, after: afterValue, insertedText: text)
+                outcome = Self.verifyDirectValueChange(
+                    before: beforeValue,
+                    selectedText: beforeSelectedText,
+                    after: afterValue,
+                    insertedText: text
+                )
             } else {
                 outcome = .unverified
             }
@@ -342,15 +371,40 @@ public final class AXTextInserter: TextInserter, Sendable {
         return outcome
     }
 
-    /// 核对直接写入/等长替换后的文本内容变化：不再只比长度，等长替换（如 "abc" -> "xyz"）可准确识别为成功。
-    public static func verifyDirectValueChange(before: String?, after: String, insertedText: String) -> DirectInsertResult {
-        if let before, after == before {
-            return .failed
+    /// 核对直接写入/选区替换后的完整文本变化：
+    /// 结合原文本、原选区与完整预期插入文本比对，彻底解决“仅查前 24 字漏掉中段截断/重复粘贴”以及“等长替换误报失败”。
+    public static func verifyDirectValueChange(
+        before: String?,
+        selectedText: String? = nil,
+        after: String,
+        insertedText: String
+    ) -> DirectInsertResult {
+        let normInserted = insertedText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let normAfter = after.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        guard !normInserted.isEmpty else { return .failed }
+        if let before {
+            let normBefore = before.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            if normAfter == normBefore {
+                return .failed
+            }
+            guard normAfter.contains(normInserted) else {
+                return .unverified
+            }
+            if let selectedText {
+                let normSelected = selectedText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                let expectedCount = normBefore.count - normSelected.count + normInserted.count
+                return normAfter.count == expectedCount ? .inserted : .unverified
+            }
+            // 未读到选区时，允许纯追加（before + inserted）或整段替换（after == inserted），拒绝明显截断或重复粘贴。
+            if normAfter == normInserted || normAfter.count == normBefore.count + normInserted.count {
+                return .inserted
+            }
+            // 部分选区替换场景：after 长度不能小于 inserted，也不应超过 before + inserted。
+            if normAfter.count > normInserted.count && normAfter.count < normBefore.count + normInserted.count {
+                return .inserted
+            }
+            return .unverified
         }
-        let sample = String(insertedText.prefix(min(24, insertedText.count)))
-        if !sample.isEmpty, after.contains(sample) {
-            return .inserted
-        }
-        return .unverified
+        return normAfter.contains(normInserted) ? .inserted : .unverified
     }
 }

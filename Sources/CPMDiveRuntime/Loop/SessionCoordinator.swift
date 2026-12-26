@@ -146,7 +146,7 @@ public actor SessionCoordinator {
         /// (`Transcript.wordTimes`). Only asked of words nobody measured yet. Nil: nobody can tell.
         public var measureVoice: (@Sendable (_ words: String, _ times: [UInt64]) async -> MeasuredVoice?)?
         /// 可选的专用任务管道回调（网页调研写备忘录、受控终端等）；返回结构化状态与文案，仅未匹配时返回 nil。
-        public var webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> DedicatedTaskResult?)?
+        public var webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> WebNavigationOutcome) async -> DedicatedTaskResult?)?
         /// 可选的第二级强模型完成验收回调（仅复杂多步任务触发，用于拦截视觉/状态未完成的假 `done`）。
         public var completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)?
 
@@ -168,7 +168,7 @@ public actor SessionCoordinator {
             mediaPlayback: (any MediaPlaybackProbing)? = nil,
             recentRequest: RecentRequest = RecentRequest(),
             measureVoice: (@Sendable (_ words: String, _ times: [UInt64]) async -> MeasuredVoice?)? = nil,
-            webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> Void) async -> DedicatedTaskResult?)? = nil,
+            webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> WebNavigationOutcome) async -> DedicatedTaskResult?)? = nil,
             completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)? = nil
         ) {
             self.router = router
@@ -2335,9 +2335,25 @@ public actor SessionCoordinator {
     }
 
     /// 供端到端网页调研闭环在浏览器尚未停在目标页面时，执行一次纯导航子目标（绝不重入管道本身）。
-    private func runWebResearchNavigation(_ navGoal: String, locale: String) async {
+    /// 使用独立子 `TurnClock` 彻底隔离外层 `activeTurnClock` / `finishedTurnIDs`，避免子任务提前结束外层轮次！
+    private func runWebResearchNavigation(_ navGoal: String, locale: String) async -> WebNavigationOutcome {
         inWebResearchNavigation = true
-        defer { inWebResearchNavigation = false }
+        let savedClock = activeTurnClock
+        let savedOutcome = lastTurnOutcome
+        let savedBlock = lastTurnVerificationBlockReason
+        let savedUnverified = lastTurnVerificationUnverifiedReason
+        let subTurnID = UUID()
+        activeTurnClock = TurnClock(turnID: subTurnID, startedAt: timeSource.now())
+        lastTurnOutcome = .noAction
+        lastTurnVerificationBlockReason = nil
+        lastTurnVerificationUnverifiedReason = nil
+        defer {
+            inWebResearchNavigation = false
+            activeTurnClock = savedClock
+            lastTurnOutcome = savedOutcome
+            lastTurnVerificationBlockReason = savedBlock
+            lastTurnVerificationUnverifiedReason = savedUnverified
+        }
         let now = Date()
         let subTranscript = Transcript(
             id: UUID(),
@@ -2350,7 +2366,6 @@ public actor SessionCoordinator {
             providerID: FastPathEngine.typedProviderID,
             origin: .typed
         )
-        let subTurnID = UUID()
         let subGen = activeTurnGeneration
         await performTurn(
             transcript: subTranscript,
@@ -2358,6 +2373,22 @@ public actor SessionCoordinator {
             generation: subGen,
             preparedRoute: nil
         )
+        switch lastTurnOutcome {
+        case .completed, .answered:
+            return .succeeded
+        case .cancelled:
+            return .cancelled
+        case .stepLimitReached:
+            return .timedOut
+        case let .blocked(reason):
+            return .failed(reason ?? "导航被安全规则或外部弹窗阻断")
+        case let .unverified(reason):
+            return .failed(reason ?? "未能确认导航结果")
+        case let .failed(reason):
+            return .failed(reason ?? "未能打开目标网页")
+        case .noAction:
+            return .failed("未执行任何打开目标网页的操作")
+        }
     }
 
     private func cancellationFinishDetail(generation: UInt64) -> String {
@@ -2418,8 +2449,8 @@ public actor SessionCoordinator {
             let locale = transcript.locale
             let navTranscriptLocale = locale
             let result = await handler(transcript.text, locale) { [weak self] navGoal in
-                guard let self else { return }
-                await self.runWebResearchNavigation(navGoal, locale: navTranscriptLocale)
+                guard let self else { return .cancelled }
+                return await self.runWebResearchNavigation(navGoal, locale: navTranscriptLocale)
             }
             if let result {
                 guard !Task.isCancelled, activeTurnGeneration == generation else { return }
@@ -7295,6 +7326,10 @@ public actor SessionCoordinator {
                 blockReason: lastTurnVerificationBlockReason,
                 unverifiedReason: lastTurnVerificationUnverifiedReason
             )
+            if inWebResearchNavigation {
+                // 导航子任务仅写入内部子终态供外层读取，不向外发布 .turnFinished 事件也不污染外层记忆。
+                return
+            }
             await rememberTurn(ending: detail)
         }
         await timingBus.publish(clock.makeEvent(stage: stage, detail: detail))

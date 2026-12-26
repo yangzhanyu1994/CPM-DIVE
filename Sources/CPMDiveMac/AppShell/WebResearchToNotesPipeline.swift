@@ -196,7 +196,9 @@ public enum WebResearchToNotesPipeline: Sendable {
         generator: any GeneratorProvider,
         locale: String,
         onStatus: (@Sendable (String) async -> Void)? = nil,
-        navigateToTargetPage: (@Sendable (String) async -> Void)? = nil
+        navigateToTargetPage: (@Sendable (String) async -> WebNavigationOutcome)? = nil,
+        readActiveBrowser: (@Sendable () async -> PageContentSnapshot?)? = nil,
+        writeNotes: (@Sendable (String) async -> WriteResult)? = nil
     ) async -> Outcome {
         let zh = locale.lowercased().hasPrefix("zh")
         let normalizedReq = request.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -220,36 +222,95 @@ public enum WebResearchToNotesPipeline: Sendable {
         }
         defer { guardState.withLock { $0.busy = false } }
 
-        // 1. 检查当前活跃浏览器是否已在目标网页；如不在且有导航器，先一步打开目标页并等待页面充分渲染。
-        var initialBrowser = AXPageContentReader.readActiveBrowserPage(maxCharacters: 4_000)
-        if needsBrowserNavigationFirst(request: request, currentPage: initialBrowser),
-           let navigateToTargetPage {
+        // 1. 检查当前活跃浏览器是否已在目标网页；若请求明确点名网站而当前页无关，必须先导航并核实最终落地页匹配。
+        var initialBrowser: PageContentSnapshot?
+        if let readActiveBrowser {
+            initialBrowser = await readActiveBrowser()
+        } else {
+            initialBrowser = AXPageContentReader.readActiveBrowserPage(maxCharacters: 4_000)
+        }
+        let navigationRequired = needsBrowserNavigationFirst(request: request, currentPage: initialBrowser)
+        if navigationRequired {
+            guard let navigateToTargetPage else {
+                return Outcome(
+                    status: .failed, succeeded: false, pageTitle: initialBrowser?.title ?? "", pageURL: initialBrowser?.url,
+                    sourceChars: 0, writtenChars: 0,
+                    message: zh ? "当前网页与目标站点不符且未启用自动导航，已停止采集与写入。" : "Current page does not match target site and navigation is unavailable."
+                )
+            }
             await onStatus?(zh ? "正在打开目标网页…" : "Opening target page…")
             let navGoal = navigationSubRequest(from: request)
-            await navigateToTargetPage(navGoal)
-            try? await Task.sleep(for: .milliseconds(2_200))
-            initialBrowser = AXPageContentReader.readActiveBrowserPage(maxCharacters: 4_000)
+            let navOutcome = await navigateToTargetPage(navGoal)
+            switch navOutcome {
+            case .succeeded:
+                break
+            case .cancelled:
+                return Outcome(
+                    status: .cancelled, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: 0, writtenChars: 0,
+                    message: zh ? "已取消打开目标网页，未执行整理与写入。" : "Navigation cancelled; stopped before summarizing or writing."
+                )
+            case .timedOut:
+                return Outcome(
+                    status: .failed, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: 0, writtenChars: 0,
+                    message: zh ? "打开目标网页超时，已停止采集与写入（未处理无关页面）。" : "Navigation timed out; stopped without summarizing an unrelated page."
+                )
+            case let .failed(reason):
+                return Outcome(
+                    status: .failed, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: 0, writtenChars: 0,
+                    message: zh ? "未能打开目标网页（\(reason)），已停止采集与写入。" : "Failed to open target page (\(reason)); stopped."
+                )
+            }
+            if readActiveBrowser == nil {
+                try? await Task.sleep(for: .milliseconds(2_200))
+                if Task.isCancelled {
+                    return Outcome(
+                        status: .cancelled, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: 0, writtenChars: 0,
+                        message: zh ? "已取消本次整理任务。" : "Cancelled."
+                    )
+                }
+            }
+            if let readActiveBrowser {
+                initialBrowser = await readActiveBrowser()
+            } else {
+                initialBrowser = AXPageContentReader.readActiveBrowserPage(maxCharacters: 4_000)
+            }
+            // 导航声称成功后仍必须二次核实落地页确实匹配目标站点（防止错误跳转或仍停在旧页面）。
+            if needsBrowserNavigationFirst(request: request, currentPage: initialBrowser) {
+                return Outcome(
+                    status: .failed, succeeded: false, pageTitle: initialBrowser?.title ?? "", pageURL: initialBrowser?.url,
+                    sourceChars: 0, writtenChars: 0,
+                    message: zh ? "导航后浏览器仍未停在目标站点，已停止整理与写入，避免把无关页面写入备忘录。" : "Browser still did not land on the requested target site; aborted."
+                )
+            }
         }
 
         // 2. 将目标浏览器切到前台展示，让用户亲眼看到正在采集的网页并触发前台平滑滚屏刷出懒加载内容。
         await onStatus?(zh ? "正在切到浏览器并采集网页内容…" : "Bringing browser to front and collecting content…")
-        await bringActiveBrowserToFront(preferredAppName: initialBrowser?.app)
-        let frontIsBrowser = await MainActor.run {
-            AXPageContentReader.isBrowserBundleID(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
-        }
         var axSnapshot: PageContentSnapshot?
-        if frontIsBrowser {
-            axSnapshot = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 5)
-            // 若页面刚点击跳转尚未渲染完全，再等 1.5 秒补采一次。
-            if (axSnapshot?.text.count ?? 0) < 2_500 {
-                try? await Task.sleep(for: .milliseconds(1_500))
-                if let retrySnap = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 5),
-                   retrySnap.text.count > (axSnapshot?.text.count ?? 0) {
-                    axSnapshot = retrySnap
-                }
+        if let readActiveBrowser {
+            if let initialBrowser {
+                axSnapshot = initialBrowser
+            } else {
+                axSnapshot = await readActiveBrowser()
             }
         } else {
-            axSnapshot = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000)
+            await bringActiveBrowserToFront(preferredAppName: initialBrowser?.app)
+            let frontIsBrowser = await MainActor.run {
+                AXPageContentReader.isBrowserBundleID(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+            }
+            if frontIsBrowser {
+                axSnapshot = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 5)
+                // 若页面刚点击跳转尚未渲染完全，再等 1.5 秒补采一次。
+                if (axSnapshot?.text.count ?? 0) < 2_500 {
+                    try? await Task.sleep(for: .milliseconds(1_500))
+                    if let retrySnap = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 5),
+                       retrySnap.text.count > (axSnapshot?.text.count ?? 0) {
+                        axSnapshot = retrySnap
+                    }
+                }
+            } else {
+                axSnapshot = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000)
+            }
         }
         guard let baseSnap = axSnapshot ?? initialBrowser else {
             return Outcome(
@@ -257,10 +318,19 @@ public enum WebResearchToNotesPipeline: Sendable {
                 message: zh ? "未检测到可读取的浏览器网页，请先打开目标网页。" : "No readable browser webpage found."
             )
         }
+        // 采集后最后一次校验来源与请求目标一致，彻底杜绝采集途中切回旧标签页后继续送给模型。
+        if needsBrowserNavigationFirst(request: request, currentPage: baseSnap) {
+            return Outcome(
+                status: .failed, succeeded: false, pageTitle: baseSnap.title, pageURL: baseSnap.url,
+                sourceChars: 0, writtenChars: 0,
+                message: zh ? "采集到的网页与目标站点不符，已停止整理与写入。" : "Collected page does not match the target site; aborted."
+            )
+        }
 
         var htmlText: String?
         var finalTitle = baseSnap.title
-        if let url = baseSnap.url,
+        if readActiveBrowser == nil,
+           let url = baseSnap.url,
            let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: url, maxCharacters: 14_000) {
             htmlText = fetched.text
             if finalTitle.isEmpty { finalTitle = fetched.title }
@@ -316,7 +386,12 @@ public enum WebResearchToNotesPipeline: Sendable {
             )
         }
         await onStatus?(zh ? "正在写入备忘录…" : "Writing organized note to Apple Notes…")
-        let writeResult = await writeToAppleNotes(organizedNote)
+        let writeResult: WriteResult
+        if let writeNotes {
+            writeResult = await writeNotes(organizedNote)
+        } else {
+            writeResult = await writeToAppleNotes(organizedNote)
+        }
         switch writeResult {
         case let .written(actualChars):
             ShortcutTrace.log("web-pipeline write-notes status=written actualChars=\(actualChars) targetChars=\(organizedNote.count)")
@@ -447,7 +522,8 @@ public enum WebResearchToNotesPipeline: Sendable {
         case failed(reason: String)
     }
 
-    /// 备忘录正文输入区的目标身份指纹：绑定进程、窗口标题、编辑框哈希、焦点状态与正文特征，防止写入旧笔记或切到另一笔记后误判。
+    /// 备忘录正文输入区的目标身份指纹：绑定进程、窗口标题、编辑框哈希、焦点状态、AXValue 可读性与正文特征，
+    /// 防止写入旧笔记、读取失败伪装成空白笔记、或失焦切到搜索框后误粘贴。
     public struct NotesBodyIdentity: Equatable, Sendable {
         public var pid: pid_t
         public var windowTitle: String
@@ -456,6 +532,7 @@ public enum WebResearchToNotesPipeline: Sendable {
         public var prefixSnippet: String
         public var fullText: String
         public var isFocused: Bool
+        public var valueReadable: Bool
 
         public init(
             pid: pid_t,
@@ -464,7 +541,8 @@ public enum WebResearchToNotesPipeline: Sendable {
             textLength: Int,
             prefixSnippet: String,
             fullText: String = "",
-            isFocused: Bool = true
+            isFocused: Bool = true,
+            valueReadable: Bool = true
         ) {
             self.pid = pid
             self.windowTitle = windowTitle
@@ -473,6 +551,7 @@ public enum WebResearchToNotesPipeline: Sendable {
             self.prefixSnippet = prefixSnippet
             self.fullText = fullText
             self.isFocused = isFocused
+            self.valueReadable = valueReadable
         }
     }
 
@@ -582,11 +661,20 @@ public enum WebResearchToNotesPipeline: Sendable {
         try? await Task.sleep(for: .milliseconds(120))
         if Task.isCancelled { return .cancelled }
 
-        // 2. 写剪贴板前先做多类型无损快照备份（完整保留图片/文件/富文本/空剪贴板），并确认目标笔记未切换。
+        // 2. 写剪贴板前先做多类型快照备份，并在同一主线程原子确认未取消、目标正文仍聚焦且值可读。
         let pastePrep = await MainActor.run { () -> (ok: Bool, snapshot: AXTextInserter.ClipboardSnapshot?, ourChangeCount: Int) in
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                  let currentIdentity = readNotesBodyIdentity(pid: pid),
-                  matchesSameNotesTarget(expected: target, current: currentIdentity) else {
+            let currentIdentity = readNotesBodyIdentity(pid: pid)
+            let focusedHash = readFocusedElementHash(pid: pid)
+            guard canSendPasteToNotes(
+                isCancelled: Task.isCancelled,
+                expectedPID: pid,
+                frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                expectedChangeCount: 0,
+                currentChangeCount: 0,
+                expectedTarget: target,
+                currentIdentity: currentIdentity,
+                actualFocusedElementHash: focusedHash
+            ) else {
                 return (false, nil, 0)
             }
             let pb = NSPasteboard.general
@@ -596,8 +684,8 @@ public enum WebResearchToNotesPipeline: Sendable {
             return (true, snapshot, pb.changeCount)
         }
         guard pastePrep.ok else {
-            ShortcutTrace.log("web-pipeline notes abort before clipboard: target note changed")
-            return .failed(reason: "粘贴前备忘录窗口或当前笔记已切换")
+            ShortcutTrace.log("web-pipeline notes abort before clipboard: target unfocused/changed/unreadable")
+            return .failed(reason: "粘贴前备忘录正文失焦、值不可读或目标已切换")
         }
         try? await Task.sleep(for: .milliseconds(80))
         if Task.isCancelled {
@@ -612,13 +700,21 @@ public enum WebResearchToNotesPipeline: Sendable {
             return .cancelled
         }
 
-        // 3. 发送 ⌘V 前最后一次三重核验：前台 PID + 同一笔记目标身份 + 剪贴板 changeCount 未被用户改写。
+        // 3. 发送 ⌘V 所在的同一主线程操作内原子复核：未取消 + 前台 PID + 剪贴板 changeCount + 实际焦点元素与目标身份一致。
         let pasted = await MainActor.run { () -> Bool in
             let pb = NSPasteboard.general
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-                  pb.changeCount == pastePrep.ourChangeCount,
-                  let currentIdentity = readNotesBodyIdentity(pid: pid),
-                  matchesSameNotesTarget(expected: target, current: currentIdentity) else {
+            let currentIdentity = readNotesBodyIdentity(pid: pid)
+            let focusedHash = readFocusedElementHash(pid: pid)
+            guard canSendPasteToNotes(
+                isCancelled: Task.isCancelled,
+                expectedPID: pid,
+                frontPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                expectedChangeCount: pastePrep.ourChangeCount,
+                currentChangeCount: pb.changeCount,
+                expectedTarget: target,
+                currentIdentity: currentIdentity,
+                actualFocusedElementHash: focusedHash
+            ) else {
                 return false
             }
             return postCommandKey(virtualKey: 0x09) // ⌘V
@@ -662,13 +758,19 @@ public enum WebResearchToNotesPipeline: Sendable {
         return .unverified(actualChars: actualDelta)
     }
 
-    /// 核实新建操作确实产出了可写入的空白新笔记并已聚焦正文区：
-    /// 若新建前已有非空旧笔记且新建后仍是原非空旧笔记（未清空也未换新编辑区），判定新建失败，发送 0 次粘贴。
+    /// 核实新建操作确实产出了可写入的空白新笔记、AXValue 可读且正文区已获焦点：
+    /// 若新建前旧笔记正文不可读，或新建后值不可读/未聚焦/仍非空，一律判定失败并发送 0 次粘贴。
     public static func verifyCreatedNewNote(
         before: NotesBodyIdentity?,
         after: NotesBodyIdentity
     ) -> Bool {
-        guard after.isFocused else { return false }
+        guard after.isFocused, after.valueReadable else { return false }
+        if let before, !before.valueReadable {
+            // 新建前就无法确认原笔记内容，安全起见不允许继续盲贴，除非确认切换了新的编辑元素。
+            if before.elementHash == 0 || after.elementHash == 0 || before.elementHash == after.elementHash {
+                return false
+            }
+        }
         // 目标是新建笔记：新笔记正文必须为空（或极短空白），绝不能往已有旧笔记正文里硬塞。
         let afterTrimmed = after.fullText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !afterTrimmed.isEmpty {
@@ -683,16 +785,18 @@ public enum WebResearchToNotesPipeline: Sendable {
         return true
     }
 
-    /// 粘贴后综合核验：
-    /// 1. 稳定笔记标识一致（同 PID、同编辑区元素哈希，允许因首行内容写入引起的窗口标题更新）；
-    /// 2. 规范化正文后核验：长度净增须达到期望规范化长度的 95% 以上（3,000 字少 750 字必拒），
-    ///    且回读正文必须包含期望文本的首段与尾段指纹（切到另一条长笔记或等长错误内容必拒！）。
+    /// 粘贴后综合核验（第四轮 P2-6 加强）：
+    /// 1. 稳定笔记标识一致（同 PID、同编辑区元素哈希、AXValue 可读，允许因首行内容写入引起的窗口标题更新）；
+    /// 2. 新建空白笔记：要求规范化全文严格相等 `normAfter == normExpected`（彻底拦截中段替换、中段删字与重复粘贴两次）；
+    /// 3. 非空笔记追加：要求包含完整规范化期望文本，且净增长度精准匹配期望文本（不允许少字或多贴一遍）。
     public static func verifyPastedNoteContent(
         expectedText: String,
         beforeIdentity: NotesBodyIdentity,
         afterIdentity: NotesBodyIdentity
     ) -> Bool {
-        guard beforeIdentity.pid == afterIdentity.pid else { return false }
+        guard beforeIdentity.pid == afterIdentity.pid,
+              beforeIdentity.valueReadable,
+              afterIdentity.valueReadable else { return false }
         if beforeIdentity.elementHash != 0, afterIdentity.elementHash != 0,
            beforeIdentity.elementHash != afterIdentity.elementHash {
             return false
@@ -701,16 +805,12 @@ public enum WebResearchToNotesPipeline: Sendable {
         let normBefore = normalizeNoteText(beforeIdentity.fullText)
         let normAfter = normalizeNoteText(afterIdentity.fullText)
         guard !normExpected.isEmpty else { return false }
-        guard verifyNotesWriteDelta(
-            beforeLength: normBefore.count,
-            afterLength: normAfter.count,
-            expectedTextLength: normExpected.count
-        ) else {
-            return false
+        if normBefore.isEmpty {
+            return normAfter == normExpected
         }
-        let headFingerprint = String(normExpected.prefix(min(32, normExpected.count)))
-        let tailFingerprint = String(normExpected.suffix(min(32, normExpected.count)))
-        return normAfter.contains(headFingerprint) && normAfter.contains(tailFingerprint)
+        guard normAfter.contains(normExpected) else { return false }
+        let delta = normAfter.count - normBefore.count
+        return delta >= normExpected.count && delta <= normExpected.count + 1
     }
 
     /// 规范化文本用于写后内容比对（统一换行符、压缩连续空白）。
@@ -737,18 +837,49 @@ public enum WebResearchToNotesPipeline: Sendable {
         return delta >= requiredDelta
     }
 
-    /// 核对当前是否仍停留在同一应用、同一窗口与同一条备忘录编辑框（防止同一应用内切换到另一笔记误粘贴）。
+    /// 核对当前是否仍停留在同一应用、同一窗口、同一条聚焦且可读的备忘录编辑框（防止切到搜索框或另一笔记误粘贴）。
     public static func matchesSameNotesTarget(
         expected: NotesBodyIdentity,
         current: NotesBodyIdentity
     ) -> Bool {
-        guard expected.pid == current.pid,
+        guard current.isFocused,
+              current.valueReadable,
+              expected.valueReadable,
+              expected.pid == current.pid,
               expected.windowTitle == current.windowTitle,
               expected.textLength == current.textLength,
               expected.prefixSnippet == current.prefixSnippet else {
             return false
         }
         return expected.elementHash == 0 || current.elementHash == 0 || expected.elementHash == current.elementHash
+    }
+
+    /// 发送 ⌘V 前的原子准入判定：同时验证未取消、前台进程、剪贴板版本、正文聚焦可读以及系统当前真实焦点元素一致。
+    public static func canSendPasteToNotes(
+        isCancelled: Bool,
+        expectedPID: pid_t,
+        frontPID: pid_t?,
+        expectedChangeCount: Int,
+        currentChangeCount: Int,
+        expectedTarget: NotesBodyIdentity,
+        currentIdentity: NotesBodyIdentity?,
+        actualFocusedElementHash: UInt?
+    ) -> Bool {
+        guard !isCancelled,
+              frontPID == expectedPID,
+              currentChangeCount == expectedChangeCount,
+              let currentIdentity,
+              matchesSameNotesTarget(expected: expectedTarget, current: currentIdentity) else {
+            return false
+        }
+        if expectedTarget.elementHash != 0 {
+            guard let actualFocusedElementHash,
+                  actualFocusedElementHash != 0,
+                  actualFocusedElementHash == expectedTarget.elementHash else {
+                return false
+            }
+        }
+        return true
     }
 
     /// 仅当剪贴板自本应用写入后未被用户修改过时，才允许还原原剪贴板内容，绝不覆盖用户新复制的文本。
@@ -880,7 +1011,9 @@ public enum WebResearchToNotesPipeline: Sendable {
             up.post(tap: .cghidEventTap)
         }
         var valueRef: CFTypeRef?
-        let value = (AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef) == .success ? valueRef as? String : nil) ?? ""
+        let valueReadStatus = AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef)
+        let readableValue = (valueReadStatus == .success) ? (valueRef as? String) : nil
+        let value = readableValue ?? ""
         var focusedRef: CFTypeRef?
         let isFocused = (AXUIElementCopyAttributeValue(textArea, kAXFocusedAttribute as CFString, &focusedRef) == .success)
             && ((focusedRef as? Bool) == true)
@@ -891,7 +1024,8 @@ public enum WebResearchToNotesPipeline: Sendable {
             textLength: value.count,
             prefixSnippet: String(value.prefix(48)),
             fullText: value,
-            isFocused: isFocused
+            isFocused: isFocused,
+            valueReadable: readableValue != nil
         )
     }
 
@@ -899,7 +1033,9 @@ public enum WebResearchToNotesPipeline: Sendable {
     private static func readNotesBodyIdentity(pid: pid_t) -> NotesBodyIdentity? {
         guard let (windowTitle, textArea) = findNotesBodyTextAreaAndWindow(pid: pid) else { return nil }
         var valueRef: CFTypeRef?
-        let value = (AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef) == .success ? valueRef as? String : nil) ?? ""
+        let valueReadStatus = AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef)
+        let readableValue = (valueReadStatus == .success) ? (valueRef as? String) : nil
+        let value = readableValue ?? ""
         var focusedRef: CFTypeRef?
         let isFocused = (AXUIElementCopyAttributeValue(textArea, kAXFocusedAttribute as CFString, &focusedRef) == .success)
             && ((focusedRef as? Bool) == true)
@@ -910,8 +1046,22 @@ public enum WebResearchToNotesPipeline: Sendable {
             textLength: value.count,
             prefixSnippet: String(value.prefix(48)),
             fullText: value,
-            isFocused: isFocused
+            isFocused: isFocused,
+            valueReadable: readableValue != nil
         )
+    }
+
+    /// 读取目标进程当前实际获得键盘焦点的 AX 元素哈希（用于粘贴前确认焦点未漂移到搜索框或侧边栏）。
+    @MainActor
+    private static func readFocusedElementHash(pid: pid_t) -> UInt? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        return CFHash(unsafeDowncast(focusedRef as AnyObject, to: AXUIElement.self))
     }
 
     @MainActor
