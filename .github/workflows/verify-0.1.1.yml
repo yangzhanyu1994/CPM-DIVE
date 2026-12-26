@@ -1,0 +1,80 @@
+name: Verify CPM DIVE 0.1.1 disk image
+on:
+  push:
+    branches: [release/v0.1.1]
+    paths: [.github/workflows/verify-0.1.1.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    if: github.repository == 'yangzhanyu1994/CPM-DIVE'
+    runs-on: xcode-27
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1715673ff88bd5190c99892e48958185cf0a0ced
+          persist-credentials: false
+      - name: Build the open-source self-signed package on Apple Silicon
+        env:
+          VERSAILLES_VERSION: 0.1.1
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 1715673ff88bd5190c99892e48958185cf0a0ced
+          test "$(uname -m)" = arm64
+          sudo xcode-select -s /Applications/Xcode_27.3.app
+          export VERSAILLES_SCRATCH_PATH="$RUNNER_TEMP/cpm-release"
+          ./scripts/package-app.sh
+      - name: Verify the mounted app and installer
+        run: |
+          set -euo pipefail
+          original="$RUNNER_TEMP/cpm-release/CPM DIVE.app"
+          dmg=CPM-DIVE-0.1.1.dmg
+          mkdir -p "$RUNNER_TEMP/dist"
+          ./scripts/dmg/make-dmg.sh "$original" "$RUNNER_TEMP/dist/$dmg"
+          cd "$RUNNER_TEMP/dist"
+          hdiutil verify "$dmg"
+          mount=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount"' EXIT
+          test "$(readlink "$mount/Applications")" = /Applications
+          app="$mount/CPM DIVE.app"
+          plist="$app/Contents/Info.plist"
+          bin="$app/Contents/MacOS/CPMDive"
+          test -x "$bin"
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = com.cpmdive.app
+          test "$(plutil -extract CFBundleExecutable raw "$plist")" = CPMDive
+          test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = 0.1.1
+          test "$(plutil -extract LSMinimumSystemVersion raw "$plist")" = 14.0
+          cmp "$original/Contents/MacOS/CPMDive" "$bin"
+          for file in LICENSE NOTICE; do
+            cmp "$GITHUB_WORKSPACE/$file" "$app/Contents/Resources/$file"
+          done
+          test "$(xcrun lipo -archs "$bin")" = arm64
+          xcrun vtool -show-build "$bin" | awk '$1=="minos" && int($2)<=14 { ok=1 } END { exit !ok }'
+          xcrun otool -L "$bin" > "$RUNNER_TEMP/dependencies"
+          awk 'NR>1 && !/, weak\)/ { print $1 }' "$RUNNER_TEMP/dependencies" > "$RUNNER_TEMP/required"
+          while IFS= read -r lib; do
+            case "$lib" in
+              /usr/lib/*|/System/*) ;;
+              @rpath/*) test -e "$app/Contents/Frameworks/${lib#@rpath/}" ;;
+              @executable_path/*) test -e "$app/Contents/MacOS/${lib#@executable_path/}" ;;
+              *) echo "Unexpected dependency $lib"; exit 1 ;;
+            esac
+          done < "$RUNNER_TEMP/required"
+          if LC_ALL=C grep -raF -- "$HOME/" "$app" >/dev/null; then
+            echo "Build paths found in the app"; exit 1
+          fi
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dr - "$app" 2>&1 | grep 'certificate leaf'
+          shasum -a 256 "$dmg" | tee "$dmg.sha256"
+          shasum -a 256 -c "$dmg.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-cpm-dive-0.1.1
+          path: ${{ runner.temp }}/dist/CPM-DIVE-0.1.1.dmg*
+          if-no-files-found: error
+          retention-days: 2
+          compression-level: 0
