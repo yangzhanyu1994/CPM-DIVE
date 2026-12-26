@@ -69,7 +69,14 @@ public actor MiniCPMRealtimeSession {
     private var captureTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
     private var idleWatchdogTask: Task<Void, Never>?
+    /// 上一次确认的用户真实语音、播报结束或工具执行结束时刻（单纯服务端思考事件或稳态背景噪声绝不刷新）。
     private var lastActivityAt: ContinuousClock.Instant = .now
+    /// 自适应环境底噪估计，避免持续背景声（风扇/空调/固定低噪）被误判为用户说话而永不挂断。
+    private var ambientNoiseFloor: Float?
+    /// 连续达到用户语音能量门槛的麦克风帧计数与累计采样数，过滤瞬态杂音与低稳态底噪。
+    private var voiceActivityChunks = 0
+    private var voiceActivitySamples = 0
+    private var wasBusyWithPlaybackOrTool = false
     private var playbackTask: Task<Void, Never>?
     private var playbackContinuation: AsyncThrowingStream<AudioChunk, Error>.Continuation?
     private var toolTasks: [String: Task<Void, Never>] = [:]
@@ -188,6 +195,10 @@ public actor MiniCPMRealtimeSession {
             await self?.captureLoop()
         }
         lastActivityAt = ContinuousClock.now
+        ambientNoiseFloor = nil
+        voiceActivityChunks = 0
+        voiceActivitySamples = 0
+        wasBusyWithPlaybackOrTool = false
         if let idleTimeout {
             let checkInterval = idleCheckInterval
             idleWatchdogTask = Task { [weak self] in
@@ -208,8 +219,16 @@ public actor MiniCPMRealtimeSession {
 
     private func checkIdleTimeoutIfNeeded(limit: Duration) async -> Bool {
         guard running else { return true }
-        // 正在播报或正在执行桌面/网页工具时持续刷新活跃时间，绝不中途误挂断。
-        if playing || activeToolTask != nil || !toolTasks.isEmpty {
+        // 正在播报或正在执行桌面/网页工具时暂停倒计时，并在刚结束的那一刻重新起算空闲时长，
+        // 保证既不会在长任务执行中途误挂断，也不会让单纯服务端思考事件无限续命。
+        let busyNow = playing || activeToolTask != nil || !toolTasks.isEmpty
+        if busyNow {
+            wasBusyWithPlaybackOrTool = true
+            lastActivityAt = ContinuousClock.now
+            return false
+        }
+        if wasBusyWithPlaybackOrTool {
+            wasBusyWithPlaybackOrTool = false
             lastActivityAt = ContinuousClock.now
             return false
         }
@@ -220,6 +239,37 @@ public actor MiniCPMRealtimeSession {
         eventsContinuation.yield(.idleTimedOut(seconds: seconds))
         await stop()
         return true
+    }
+
+    /// 区分“真实用户开口说话”与“持续稳态背景底噪”（第六轮 P2-4）：
+    /// 稳态背景音会被底噪基线快速吸收（`ambientNoiseFloor`），只有明显高出底噪且超过阈值的连续语音（≥3 帧且 ≥4000 采样）才算用户发言。
+    private func observeMicrophoneActivity(chunkRMS: Float, sampleCount: Int) {
+        guard chunkRMS.isFinite, chunkRMS >= 0 else { return }
+        if let floor = ambientNoiseFloor {
+            // 语音门槛要求既高于绝对阈值，又显著高出稳态环境底噪（至少 2.0 倍且有 +0.02 裕度）。
+            let dynamicThreshold = max(speechActivityThreshold, floor * 2.0 + 0.02)
+            if chunkRMS >= dynamicThreshold {
+                voiceActivityChunks += 1
+                voiceActivitySamples += sampleCount
+                if voiceActivityChunks >= 3, voiceActivitySamples >= 4_000 {
+                    lastActivityAt = ContinuousClock.now
+                    voiceActivityChunks = 0
+                    voiceActivitySamples = 0
+                }
+            } else {
+                voiceActivityChunks = 0
+                voiceActivitySamples = 0
+                // 稳态背景音缓慢并入底噪基线。
+                ambientNoiseFloor = floor * 0.85 + chunkRMS * 0.15
+            }
+        } else {
+            // 首帧先建立底噪基线；若首帧本身就是极强近场人声（>= 0.15）则从低基线起步。
+            ambientNoiseFloor = min(chunkRMS, 0.12)
+            if chunkRMS >= max(speechActivityThreshold, 0.15) {
+                voiceActivityChunks = 1
+                voiceActivitySamples = sampleCount
+            }
+        }
     }
 
     public func stop() async {
@@ -325,9 +375,7 @@ public actor MiniCPMRealtimeSession {
                     if Task.isCancelled || !running { break }
                     let samples = MiniCPMPCM.samples16k(from: chunk)
                     let chunkRMS = MiniCPMPCM.rms(samples)
-                    if chunkRMS >= speechActivityThreshold {
-                        lastActivityAt = ContinuousClock.now
-                    }
+                    observeMicrophoneActivity(chunkRMS: chunkRMS, sampleCount: samples.count)
                     if playing, chunkRMS >= bargeInThreshold {
                         bargeInChunks += 1
                         bargeInSamples += samples.count
@@ -497,11 +545,10 @@ public actor MiniCPMRealtimeSession {
              .nonSpokenEnd:
             break
         case .thinkBegin:
-            lastActivityAt = ContinuousClock.now
+            // 单纯服务端思考事件不代表用户发言，不刷新空闲自动挂断计时器。
             dropInterruptedSpeech = false
             spokenText = ""
         case .spokenDelta(let text, let audio, let sampleRate):
-            lastActivityAt = ContinuousClock.now
             guard !dropInterruptedSpeech else { break }
             if !text.isEmpty {
                 spokenText += text
@@ -532,7 +579,6 @@ public actor MiniCPMRealtimeSession {
                 spokenText = ""
             }
         case .toolCallDone(let call):
-            lastActivityAt = ContinuousClock.now
             startTool(call)
         case .error(let code, let message):
             onLog?("minicpm server error code=\(code) chars=\(message.count)")

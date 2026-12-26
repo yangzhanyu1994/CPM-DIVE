@@ -276,12 +276,13 @@ public enum ShellTaskPipeline: Sendable {
         return false
     }
 
-    /// 执行完整的受控终端闭环（支持注入 `executeCommand` 以便测试统计底层执行次数）。
+    /// 执行完整的受控终端闭环（支持注入 `executeCommand` 与 `isExecutionStillAuthorized` 以便测试并防止停止后误执行）。
     public static func run(
         request: String,
         generator: any GeneratorProvider,
         overlay: any Overlay,
         locale: String,
+        isExecutionStillAuthorized: (@Sendable () async -> Bool)? = nil,
         executeCommand: @Sendable (String, Double) async -> ShellExecutionResult = { command, timeout in
             await LocalShellExecutor.run(command: command, timeoutSeconds: timeout)
         }
@@ -290,10 +291,20 @@ public enum ShellTaskPipeline: Sendable {
         guard matches(request) else {
             return Outcome(status: .unmatched, command: nil, message: "")
         }
+        func isStillAuthorized() async -> Bool {
+            guard !Task.isCancelled else { return false }
+            return await isExecutionStillAuthorized?() ?? true
+        }
+        guard await isStillAuthorized() else {
+            return Outcome(status: .cancelled, command: nil, message: zh ? "已取消执行该终端命令。" : "Shell command cancelled.")
+        }
         await overlay.show(state: .thinking, detail: zh ? "CPM DIVE · 生成本机终端命令…" : "Generating safe shell command…")
 
         // 1. 让强文本模型把用户需求翻译为单条干净、可执行的 macOS zsh 命令。
         guard let planned = try? await generateShellCommand(request: request, generator: generator) else {
+            guard await isStillAuthorized() else {
+                return Outcome(status: .cancelled, command: nil, message: zh ? "已取消执行该终端命令。" : "Shell command cancelled.")
+            }
             let msg = zh ? "未能生成可执行的终端命令，未重复执行。" : "Could not plan a shell command."
             await overlay.showAnswer(msg, isComplete: true)
             return Outcome(status: .planFailed, command: nil, message: msg)
@@ -336,7 +347,10 @@ public enum ShellTaskPipeline: Sendable {
             break
         }
 
-        // 3. 在安全沙箱环境中执行命令。
+        // 3. 在安全沙箱环境中执行命令前再次核对执行资格，杜绝停止后发生真实文件/终端副作用！
+        guard await isStillAuthorized() else {
+            return Outcome(status: .cancelled, command: planned.command, message: zh ? "已取消执行该终端命令。" : "Shell command cancelled.")
+        }
         await overlay.show(state: .acting, detail: zh ? "CPM DIVE · 终端执行中：\(planned.summary)" : "Running: \(planned.summary)")
         let result = await executeCommand(planned.command, 15)
         ShortcutTrace.log("shell-pipeline exit=\(result.exitCode) timedOut=\(result.timedOut) cancelled=\(result.cancelled) outChars=\(result.stdout.count) errChars=\(result.stderr.count)")

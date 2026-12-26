@@ -132,14 +132,44 @@ public enum AXPageContentReader: Sendable {
         return bareA.hasSuffix("." + bareB) || bareB.hasSuffix("." + bareA)
     }
 
-    /// 可测试的滚屏拼接核心：每次滚动后必须核实仍停在同一页面/标签页，
-    /// 一旦检测到同浏览器切标签页或身份变化，立即丢弃混合结果返回 `nil`，绝不把另一标签页正文混给模型。
+    /// 共用的公开 HTML 补采择优合并（第六轮 P2-3）：
+    /// 供实时 `browser` / `scroll_read` / 普通读页与备忘录管道共同复用。
+    /// 仅当补采结果的最终 URL 与原页面同源（`sameOriginHost`）且内容确实更优时才采用，
+    /// 跨站重定向时安全保留已核实的原 `base` 正文，绝不把异源正文张冠李戴为原网址！
+    public static func mergeVerifiedFetchedHTML(
+        base: PageContentSnapshot,
+        fetched: PageContentSnapshot?
+    ) -> (snapshot: PageContentSnapshot, usedHTML: Bool) {
+        guard let fetched,
+              let baseURL = base.url,
+              sameOriginHost(urlA: baseURL, urlB: fetched.url),
+              shouldPreferFetchedHTML(axText: base.text, fetchedText: fetched.text) else {
+            return (base, false)
+        }
+        let merged = PageContentSnapshot(
+            app: base.app,
+            title: base.title.isEmpty ? fetched.title : base.title,
+            url: fetched.url ?? baseURL,
+            text: fetched.text,
+            pageIdentity: base.pageIdentity
+        )
+        return (merged, true)
+    }
+
+    /// 可测试的滚屏拼接核心：
+    /// 1. 若传入 `expectedPage`（初读/导航确认的锚点页），在**第一次滚动前**即核实 `samePageIdentity(expectedPage, initial)`，
+    ///    一旦在切前台或等待期间已变成页面 B，立即返回 `nil` 且对页面 B 发送 **0 次滚动**！
+    /// 2. 每次滚动后继续核实仍停在同一页面/标签页，切换则立即丢弃混合结果返回 `nil`。
     public static func collectScrolledSnapshots(
         initial: PageContentSnapshot,
+        expectedPage: PageContentSnapshot? = nil,
         maxCharacters: Int = 14_000,
         maxScrollSteps: Int = 4,
         scrollAndRead: @Sendable () async -> PageContentSnapshot?
     ) async -> PageContentSnapshot? {
+        if let expectedPage, !samePageIdentity(expectedPage, initial) {
+            return nil
+        }
         var mergedLines: [String] = []
         var seen: Set<String> = []
         var totalChars = 0
@@ -176,6 +206,7 @@ public enum AXPageContentReader: Sendable {
             )
         }
 
+        let anchor = expectedPage ?? initial
         var stalledSteps = 0
         for _ in 0..<maxScrollSteps {
             if Task.isCancelled || totalChars >= maxCharacters { break }
@@ -183,7 +214,7 @@ public enum AXPageContentReader: Sendable {
                 // 滚动期间应用切换、窗口失效或无法读取页面，按无法确认同源丢弃混合结果。
                 return nil
             }
-            guard samePageIdentity(initial, next) else {
+            guard samePageIdentity(anchor, next) else {
                 // 同一浏览器内切换了标签页或跳转到另一 URL，立即中止并丢弃结果，绝不混入异源页面内容！
                 return nil
             }
@@ -206,11 +237,12 @@ public enum AXPageContentReader: Sendable {
     }
 
     /// 针对动态/懒加载长网页，在前台正文区域自动平滑向下翻屏多屏并去重拼接正文文本。
-    /// 仅在前台非密码管理器/非自身应用时执行，且每次滚动前后强校验同一页面/标签页身份，切标签页立刻中止并丢弃。
+    /// 若提供 `expectedPage`，在发出任何滚轮事件前先核实前台仍为该锚点页，不匹配立即返回 `nil`（0 次滚动）。
     public static func readFrontPageWithScrolling(
         maxCharacters: Int = 14_000,
         maxScrollSteps: Int = 4,
-        stepWaitMilliseconds: Int = 380
+        stepWaitMilliseconds: Int = 380,
+        expectedPage: PageContentSnapshot? = nil
     ) async -> PageContentSnapshot? {
         guard AXIsProcessTrusted() else { return nil }
         guard let front = NSWorkspace.shared.frontmostApplication,
@@ -224,13 +256,18 @@ public enum AXPageContentReader: Sendable {
         guard let initial = readPage(from: front, maxCharacters: maxCharacters, timeoutSeconds: 1.0) else {
             return nil
         }
+        if let expectedPage, !samePageIdentity(expectedPage, initial) {
+            return nil
+        }
         guard maxScrollSteps > 0,
               let scrollPoint = contentScrollPoint(for: front) else {
             return initial
         }
         let targetPID = front.processIdentifier
+        let anchor = expectedPage ?? initial
         return await collectScrolledSnapshots(
             initial: initial,
+            expectedPage: anchor,
             maxCharacters: maxCharacters,
             maxScrollSteps: maxScrollSteps
         ) {
@@ -241,7 +278,7 @@ public enum AXPageContentReader: Sendable {
             guard stillFront else { return nil }
             // 滚动前先确认页面未切走，防止把滚轮事件发给刚切出的其他标签页。
             guard let preScroll = readPage(from: front, maxCharacters: 400, timeoutSeconds: 0.4),
-                  samePageIdentity(initial, preScroll) else {
+                  samePageIdentity(anchor, preScroll) else {
                 return nil
             }
             postSmoothDownScroll(at: scrollPoint, totalDeltaY: -720)

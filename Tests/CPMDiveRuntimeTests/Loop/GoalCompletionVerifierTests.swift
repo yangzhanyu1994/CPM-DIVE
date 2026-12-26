@@ -317,37 +317,53 @@ struct GoalCompletionVerifierTests {
     }
 
     @Test func connectionControlPreventsReconnectAfterStopDuringWaitAndPreservesTakeover() async {
-        // 第四轮 P1·01：用可控时钟模拟 600ms 等待重连窗口期间点击停止，断言新连接数为 0；
-        // 同时验证人工接管后断线再重连，暂停态跨连接持续保留，直到用户显式恢复。
+        // 第四轮 P1·01 + 第六轮测试改进：先用同一重连起点验证“未停止时确实能发起 1 次连接”，
+        // 再用完全相同的起点验证“600ms 等待期间点停止，新连接数严格为 0”。
         let control = MiniCPMConnectionControl()
-        let sessionGen = await control.beginNewUserSession()
 
-        // 模拟断线后排程等待 600ms 重连（可控时间推进，不依赖真实 sleep）。
+        // 1. 正例基线：进入重连态且未停止 -> 600ms 到期后成功发起 1 次新连接。
+        _ = await control.beginNewUserSession()
+        guard let baselineGen = await control.beginDisconnectReconnect() else {
+            Issue.record("Expected baseline reconnect generation")
+            return
+        }
+        var baselineConnections = 0
+        if await control.shouldProceedReconnect(expectedGeneration: baselineGen) {
+            baselineConnections += 1
+            await control.finishReconnect()
+        }
+        #expect(baselineConnections == 1)
+
+        // 2. 反例：同样先进入重连态，在 600ms 等待期第 250ms 用户点击停止 -> 到期后新连接数严格为 0。
+        let sessionGen = await control.beginNewUserSession()
+        guard let reconnectGen = await control.beginDisconnectReconnect() else {
+            Issue.record("Expected reconnect generation before stop")
+            return
+        }
+        #expect(reconnectGen == sessionGen)
         var clockMs = 0
         var reconnectScheduledAtMs: Int? = clockMs + 600
         var newConnectionCount = 0
 
-        // 第 250ms 时用户点击停止（即使此时 minicpmLive 已为 false）。
         clockMs = 250
         let stoppedGen = await control.markUserStopped()
         #expect(stoppedGen != sessionGen)
 
-        // 时钟推进至 600ms，重连触发前向跨连接状态机核验，必须被拦下，新连接数严格为 0。
         clockMs = 600
         if let due = reconnectScheduledAtMs, clockMs >= due {
-            if await control.shouldProceedReconnect(expectedGeneration: sessionGen) {
+            if await control.shouldProceedReconnect(expectedGeneration: reconnectGen) {
                 newConnectionCount += 1
             }
             reconnectScheduledAtMs = nil
         }
         #expect(newConnectionCount == 0)
 
-        // 另一独立场景：新会话期间人工接管 -> 断线重连（不重置接管态）-> 仍保持暂停 -> 显式恢复后解除。
+        // 3. 另一独立场景：新会话期间人工接管 -> 断线重连（不重置接管态）-> 仍保持暂停 -> 显式恢复后解除。
         let activeGen = await control.beginNewUserSession()
         await control.markUserTakeover()
         #expect(await control.pausedByTakeover == true)
-        let reconnectGen = await control.beginDisconnectReconnect()
-        #expect(reconnectGen == activeGen)
+        let takeoverReconnectGen = await control.beginDisconnectReconnect()
+        #expect(takeoverReconnectGen == activeGen)
         #expect(await control.shouldProceedReconnect(expectedGeneration: activeGen) == true)
         #expect(await control.pausedByTakeover == true)
         await control.markExplicitResume()
@@ -406,10 +422,10 @@ struct GoalCompletionVerifierTests {
     }
 
     @Test func busySecondTaskDoesNotClearFirstTaskCancellationHandle() async {
-        // 第五轮 P1·03：卡住任务 A，断线重连后提交任务 B；B 因 busy 返回并只注销 B 自身；
-        // 随后点击停止取消全部活动任务，释放 A，断言 A 被取消、不再具备写入资格、不显示成功、重放仍为 cancelled。
+        // 第五轮 P1·03 + 第六轮 P1·02：
+        // 1. 同一注册表按 `(taskID, executionToken)` 托管取消句柄，B 返回忙碌只注销自身，绝不清除 A 的取消引用；
+        // 2. 在取得任务代次后、登记取消前触发应用停止并完成清理，随后迟到的 attachCancel 必须立即触发取消且不留存（登记表为空）。
         let registry = MiniCPMTaskRegistry()
-        let cancels = MiniCPMTaskCancellationStore()
         final class Flag: @unchecked Sendable {
             private let lock = NSLock()
             private var _v = false
@@ -421,22 +437,34 @@ struct GoalCompletionVerifierTests {
             Issue.record("Expected startNew for A"); return
         }
         let cancelledA = Flag()
-        await cancels.register(taskID: idA, executionToken: tokA) { cancelledA.set() }
+        #expect(await registry.attachCancel(taskID: idA, executionToken: tokA) { cancelledA.set() } == true)
 
         // 断线重连后提交 B，B 返回忙碌并注销自身，绝不破坏 A 的取消引用！
         guard case let .startNew(idB, tokB) = await registry.begin(kind: .webResearch, resumeTaskID: nil) else {
             Issue.record("Expected startNew for B"); return
         }
-        await cancels.register(taskID: idB, executionToken: tokB) {}
-        await cancels.unregister(taskID: idB, executionToken: tokB)
-        #expect(await cancels.activeCount == 1)
+        #expect(await registry.attachCancel(taskID: idB, executionToken: tokB) {} == true)
+        await registry.detachCancel(taskID: idB, executionToken: tokB)
+        #expect(await registry.activeCancelHandlerCount == 1)
 
-        // 用户点击停止：取消所有活动任务 + 失效注册表全部活动项。
-        await cancels.cancelAll()
+        // 同时模拟任务 C：已取得代次，但暂停在登记取消之前。
+        guard case let .startNew(idC, tokC) = await registry.begin(kind: .shell, resumeTaskID: nil) else {
+            Issue.record("Expected startNew for C"); return
+        }
+
+        // 用户点击停止：先令全部任务失效并触发全部已登记取消。
         await registry.cancelAllActive()
-
         #expect(cancelledA.value == true)
+        #expect(await registry.activeCancelHandlerCount == 0)
+
+        // 此时 C 迟到调用 attachCancel：必须被拒绝、立即同步执行取消回调，且登记表仍为空！
+        let cancelledC = Flag()
+        #expect(await registry.attachCancel(taskID: idC, executionToken: tokC) { cancelledC.set() } == false)
+        #expect(cancelledC.value == true)
+        #expect(await registry.activeCancelHandlerCount == 0)
+
         #expect(await registry.isActive(taskID: idA, executionToken: tokA) == false)
+        #expect(await registry.isActive(taskID: idC, executionToken: tokC) == false)
         #expect(await registry.markTerminal(taskID: idA, executionToken: tokA, payload: ["status": "done"]) == false)
         if case let .replayTerminal(_, payload) = await registry.begin(kind: .webResearch, resumeTaskID: idA) {
             #expect(payload["status"] == "cancelled")

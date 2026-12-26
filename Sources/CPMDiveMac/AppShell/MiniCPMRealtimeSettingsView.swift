@@ -10,6 +10,11 @@ struct MiniCPMRealtimeSettingsView: View {
     @State private var key = ""
     @State private var shortcutRecorder: ShortcutRecorder
 
+    /// 仅更新草稿中的实时快捷键字段，绝不覆盖用户尚未保存的自动挂断时长/模式等其他草稿改动（第六轮 P2-5）。
+    static func mergeSavedShortcut(into draft: inout MiniCPMRealtimeSettings, savedShortcut: String) {
+        draft.shortcut = savedShortcut
+    }
+
     init(model: ShellModel) {
         self.model = model
         _shortcutRecorder = State(initialValue: ShortcutRecorder(
@@ -142,8 +147,8 @@ struct MiniCPMRealtimeSettingsView: View {
         .onAppear {
             draft = model.minicpmSettings
         }
-        .onChange(of: model.minicpmSettings) { _, value in
-            draft = value
+        .onChange(of: model.minicpmSettings.shortcut) { _, newShortcut in
+            Self.mergeSavedShortcut(into: &draft, savedShortcut: newShortcut)
         }
     }
 }

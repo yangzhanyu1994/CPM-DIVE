@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Testing
 import CPMDiveCore
+import CPMDivePlatform
 import CPMDiveProviders
 import CPMDiveRuntime
 @testable import CPMDiveMac
@@ -451,7 +452,7 @@ struct WebResearchToNotesPipelineTests {
             },
             writeNotes: { _ in writeCount1.inc(); return .written(actualChars: 10) }
         )
-        #expect(tabSwitchOutcome.status == .failed)
+        #expect(tabSwitchOutcome.status == .unverified)
         #expect(gen1.prompts.isEmpty)
         #expect(writeCount1.value == 0)
 
@@ -534,6 +535,22 @@ struct WebResearchToNotesPipelineTests {
             after: "甲新丙",
             insertedText: "新"
         ) == .inserted)
+        // 第六轮 P2·06：含 CRLF 的原文 "甲\r\n乙丙"，选中原始 UTF-16 坐标 (3, 1) 的 "乙" 替换为 "新"：
+        // 必须先按原始坐标替换再统一换行规范 -> "甲\n新丙" 通过，"甲\n乙新" 拒绝！
+        #expect(AXTextInserter.verifyDirectValueChange(
+            before: "甲\r\n乙丙",
+            selectedRange: NSRange(location: 3, length: 1),
+            selectedText: "乙",
+            after: "甲\n新丙",
+            insertedText: "新"
+        ) == .inserted)
+        #expect(AXTextInserter.verifyDirectValueChange(
+            before: "甲\r\n乙丙",
+            selectedRange: NSRange(location: 3, length: 1),
+            selectedText: "乙",
+            after: "甲\n乙新",
+            insertedText: "新"
+        ) == .unverified)
         #expect(AXTextInserter.verifyDirectValueChange(
             before: "甲乙丙",
             selectedText: "乙",
@@ -552,5 +569,205 @@ struct WebResearchToNotesPipelineTests {
             after: "新乙丙",
             insertedText: "新"
         ) == .unverified)
+    }
+
+    @Test func currentPageAnchorRejectsSwitchedTabBeforeFirstScrollWithZeroModelWriteAndScroll() async {
+        // 第六轮 P1·01：初读返回页面 A，切前台后第一次采集直接返回稳定的页面 B；
+        // 请求“整理当前网页正文到备忘录”，断言返回 .unverified，且对 B 的滚动、模型请求、笔记写入严格均为 0！
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _v = 0
+            var value: Int { lock.withLock { _v } }
+            func inc() { lock.withLock { _v += 1 } }
+        }
+        final class CountingGen: GeneratorProvider, @unchecked Sendable {
+            let id = ProviderID(rawValue: "test-anchor-gen")
+            let kind = ProviderKind.generator
+            let displayName = "CountingGen"
+            let capabilities: Set<Capability> = []
+            let calls = Counter()
+            func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                calls.inc()
+                return AsyncThrowingStream { $0.finish() }
+            }
+        }
+        let pageA = PageContentSnapshot(
+            app: "Google Chrome",
+            title: "文章 A",
+            url: "https://news.example.org/article-a",
+            text: String(repeating: "页面 A 原始正文内容 ", count: 12),
+            pageIdentity: "pid:500#win:1#doc:10#url:https://news.example.org/article-a"
+        )
+        let pageB = PageContentSnapshot(
+            app: "Google Chrome",
+            title: "私人账单 B",
+            url: "https://bank.example.net/private-b",
+            text: String(repeating: "页面 B 敏感账单内容 ", count: 12),
+            pageIdentity: "pid:500#win:1#doc:20#url:https://bank.example.net/private-b"
+        )
+        let gen = CountingGen()
+        let writeCalls = Counter()
+        let scrollEventsOnB = Counter()
+
+        let outcome = await WebResearchToNotesPipeline.run(
+            request: "整理当前网页正文到备忘录",
+            generator: gen,
+            locale: "zh-CN",
+            readActiveBrowser: { pageA },
+            scrollCollectPage: { anchoredA in
+                // 模拟切前台后第一次读取就已经变成了稳定的页面 B，传入 anchoredA 作为 expectedPage！
+                await AXPageContentReader.collectScrolledSnapshots(
+                    initial: pageB,
+                    expectedPage: anchoredA,
+                    maxScrollSteps: 3
+                ) {
+                    scrollEventsOnB.inc()
+                    return pageB
+                }
+            },
+            writeNotes: { _ in writeCalls.inc(); return .written(actualChars: 10) }
+        )
+        #expect(outcome.status == .unverified)
+        #expect(scrollEventsOnB.value == 0)
+        #expect(gen.calls.value == 0)
+        #expect(writeCalls.value == 0)
+    }
+
+    @Test func stopBeforeCancelRegistrationPreventsShellModelAndNotesExecution() async {
+        // 第六轮 P1·02：在取得任务代次后、登记取消前触发停止并完成清理，再释放网页与终端任务；
+        // 断言终端命令执行、模型请求、备忘录写入调用数均为 0，且登记表保持为空！
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _v = 0
+            var value: Int { lock.withLock { _v } }
+            func inc() { lock.withLock { _v += 1 } }
+        }
+        final class CountingGen: GeneratorProvider, @unchecked Sendable {
+            let id = ProviderID(rawValue: "test-stop-race-gen")
+            let kind = ProviderKind.generator
+            let displayName = "CountingGen"
+            let capabilities: Set<Capability> = []
+            let calls = Counter()
+            func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                calls.inc()
+                return AsyncThrowingStream { continuation in
+                    continuation.yield(.textDelta(#"{"summary":"列桌面","command":"ls $HOME/Desktop"}"#))
+                    continuation.finish()
+                }
+            }
+        }
+        actor NoopOverlay: Overlay {
+            func show(state: AgentState, detail: String?) async {}
+            func highlight(_ rect: Rect, style: HighlightStyle) async {}
+            func showPointerIntent(at point: Point) async {}
+            func requestConfirmation(_ request: ConfirmationRequest) async -> Bool { true }
+            func hide() async {}
+        }
+
+        let registry = MiniCPMTaskRegistry()
+        guard case let .startNew(webID, webTok) = await registry.begin(kind: .webResearch, resumeTaskID: nil),
+              case let .startNew(shellID, shellTok) = await registry.begin(kind: .shell, resumeTaskID: nil) else {
+            Issue.record("Expected startNew for web and shell tasks")
+            return
+        }
+
+        // 在 attachCancel 之前用户就点击了停止并完成清理！
+        await registry.cancelAllActive()
+        #expect(await registry.activeCancelHandlerCount == 0)
+
+        let gen = CountingGen()
+        let writeCalls = Counter()
+        let shellExecCalls = Counter()
+        let page = PageContentSnapshot(
+            app: "Google Chrome",
+            title: "当前文章",
+            url: "https://example.org/doc",
+            text: String(repeating: "文章测试正文 ", count: 20),
+            pageIdentity: "pid:1#win:1#doc:1#url:https://example.org/doc"
+        )
+
+        let webOutcome = await WebResearchToNotesPipeline.run(
+            request: "整理当前网页写进备忘录（停止竞态测试）",
+            generator: gen,
+            locale: "zh-CN",
+            readActiveBrowser: { page },
+            isExecutionStillAuthorized: { await registry.isActive(taskID: webID, executionToken: webTok) },
+            writeNotes: { _ in writeCalls.inc(); return .written(actualChars: 10) }
+        )
+        let shellOutcome = await ShellTaskPipeline.run(
+            request: "帮我看看桌面上有哪些文件",
+            generator: gen,
+            overlay: NoopOverlay(),
+            locale: "zh-CN",
+            isExecutionStillAuthorized: { await registry.isActive(taskID: shellID, executionToken: shellTok) },
+            executeCommand: { _, _ in
+                shellExecCalls.inc()
+                return ShellExecutionResult(exitCode: 0, stdout: "a.txt", stderr: "", timedOut: false, cancelled: false)
+            }
+        )
+
+        #expect(webOutcome.status == .cancelled)
+        #expect(shellOutcome.status == .cancelled)
+        #expect(gen.calls.value == 0)
+        #expect(writeCalls.value == 0)
+        #expect(shellExecCalls.value == 0)
+        #expect(await registry.activeCancelHandlerCount == 0)
+    }
+
+    @Test func sharedOriginMergeBlocksCrossOriginRedirectAcrossRealtimeReadersAndStrictBrandDomain() {
+        // 第六轮 P2·03：实时 browser / scroll_read / front_app 共用的同源补采校验必须拒绝跨站重定向的更长正文，
+        // 同时品牌官网核验拒绝仅含品牌子串的第三方域名（如 evil-aqara-blog.example.com）。
+        let crossOriginFetched = PageContentSnapshot(
+            app: "Web",
+            title: "跨站广告",
+            url: "https://ads.thirdparty.example/hijack",
+            text: "CROSS_ORIGIN_BODY_NEVER_USE " + String(repeating: "很长的跨站重定向内容 ", count: 80)
+        )
+        let bases = [
+            PageContentSnapshot(app: "Google Chrome", title: "browser", url: "https://www.aqara.cn/products", text: "Aqara 原页正文（browser）"),
+            PageContentSnapshot(app: "Google Chrome", title: "scroll_read", url: "https://www.aqara.cn/products", text: "Aqara 原页正文（scroll_read）"),
+            PageContentSnapshot(app: "Google Chrome", title: "front_app", url: "https://www.aqara.cn/products", text: "Aqara 原页正文（front_app）"),
+        ]
+        for base in bases {
+            let result = AXPageContentReader.mergeVerifiedFetchedHTML(base: base, fetched: crossOriginFetched)
+            #expect(result.usedHTML == false)
+            #expect(result.snapshot.text == base.text)
+            #expect(!result.snapshot.text.contains("CROSS_ORIGIN_BODY_NEVER_USE"))
+        }
+
+        // 含 aqara 子串的无关域名绝不能当作 Aqara 官网；真实官方主域才放行。
+        let fakeBrandDomain = PageContentSnapshot(
+            app: "Google Chrome",
+            title: "Aqara 评测博客",
+            url: "https://evil-aqara-blog.example.com/review",
+            text: String(repeating: "测评文章 ", count: 20)
+        )
+        #expect(WebResearchToNotesPipeline.needsBrowserNavigationFirst(
+            request: "去 Aqara 官网看看产品整理到备忘录",
+            currentPage: fakeBrandDomain
+        ))
+        let realOfficialDomain = PageContentSnapshot(
+            app: "Google Chrome",
+            title: "产品中心",
+            url: "https://www.aqara.cn/cn/products.html",
+            text: String(repeating: "智能门锁 网关 ", count: 20)
+        )
+        #expect(!WebResearchToNotesPipeline.needsBrowserNavigationFirst(
+            request: "去 Aqara 官网看看产品整理到备忘录",
+            currentPage: realOfficialDomain
+        ))
+    }
+
+    @MainActor
+    @Test func recordingRealtimeShortcutPreservesUnsavedIdleHangupDraftAndOpenWindowStaysClosed() {
+        // 第六轮 P2·05：先改挂断时长为 90 秒（未保存）再录制新快捷键，90 秒草稿必须完整保留！
+        var draft = MiniCPMRealtimeSettings(shortcut: "Option+Shift+Space", idleHangupSeconds: 90)
+        MiniCPMRealtimeSettingsView.mergeSavedShortcut(into: &draft, savedShortcut: "Control+Option+Space")
+        #expect(draft.shortcut == "Control+Option+Space")
+        #expect(draft.idleHangupSeconds == 90)
+
+        // 第六轮 P2·04：实时通话停止/自动挂断传 madeRequest: false，绝不再开免唤醒追问窗口。
+        #expect(OpenWindowAfter.follows(madeRequest: false, isTest: false, endedByThePerson: false) == false)
+        #expect(OpenWindowAfter.follows(madeRequest: true, isTest: false, endedByThePerson: true) == false)
     }
 }

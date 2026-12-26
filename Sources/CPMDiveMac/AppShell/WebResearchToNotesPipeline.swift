@@ -155,7 +155,12 @@ public enum WebResearchToNotesPipeline: Sendable {
             })
         }
         if !host.isEmpty {
-            if targetSpec.brands.contains(where: { host.contains($0) }) {
+            // 严格核对注册主域标签（SLD，例如 www.aqara.cn -> "aqara"）等于品牌名，
+            // 避免把 `evil-aqara-blog.example.com` 这类仅包含品牌子串的无关域名当作官网。
+            let sld = Self.primaryDomainLabel(of: host)
+            if targetSpec.brands.contains(where: { brand in
+                !sld.isEmpty && sld == brand
+            }) {
                 return false
             }
             // 中文品牌名可能对应英文官方域（例如“绿米”在 aqara.cn 标题里出现），仅在非搜索页且非空域时允许标题佐证。
@@ -167,6 +172,20 @@ public enum WebResearchToNotesPipeline: Sendable {
         }
         let titleLower = currentPage.title.lowercased()
         return !targetSpec.brands.contains(where: { titleLower.contains($0) })
+    }
+
+    /// 提取主机名的注册主域标签（如 `www.aqara.cn` -> `aqara`，`docs.aqara.com.cn` -> `aqara`）。
+    static func primaryDomainLabel(of host: String) -> String {
+        let labels = host.lowercased().split(separator: ".").map(String.init)
+        guard labels.count >= 2 else { return labels.first ?? "" }
+        let twoLevelSuffixes: Set<String> = ["com.cn", "net.cn", "org.cn", "gov.cn", "co.uk", "co.jp", "com.hk", "com.tw"]
+        if labels.count >= 3 {
+            let tail2 = "\(labels[labels.count - 2]).\(labels[labels.count - 1])"
+            if twoLevelSuffixes.contains(tail2) {
+                return labels[labels.count - 3]
+            }
+        }
+        return labels[labels.count - 2]
     }
 
     struct MentionedSiteSpec: Equatable {
@@ -318,6 +337,18 @@ public enum WebResearchToNotesPipeline: Sendable {
         }
         defer { guardState.withLock { $0.busy = false } }
 
+        func isStillAuthorized() async -> Bool {
+            guard !Task.isCancelled else { return false }
+            return await isExecutionStillAuthorized?() ?? true
+        }
+        // 0. 启动采集前先核实当前执行资格（防止用户停止与任务登记竞态下仍开始采集）。
+        guard await isStillAuthorized() else {
+            return Outcome(
+                status: .cancelled, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: 0, writtenChars: 0,
+                message: zh ? "已取消本次整理任务。" : "Cancelled."
+            )
+        }
+
         // 1. 检查当前活跃浏览器是否已在目标网页；若请求明确点名网站而当前页无关，必须先导航并核实最终落地页匹配。
         var initialBrowser: PageContentSnapshot?
         if let readActiveBrowser {
@@ -380,44 +411,66 @@ public enum WebResearchToNotesPipeline: Sendable {
             }
         }
 
-        // 2. 将目标浏览器切到前台展示，触发前台滚屏采集；若滚动途中同浏览器切标签页导致返回 nil，立即终止并丢弃混合结果！
+        // 2. 锚定初读/导航确认的目标页面身份，把该锚点一路传给滚屏采集与重试补读；
+        //    若在切前台或等待浮窗期间浏览器已变成页面 B，立即返回 .unverified（对 B 滚屏 0 次、模型 0 次、写入 0 次）！
+        let anchoredPage = initialBrowser
         await onStatus?(zh ? "正在切到浏览器并采集网页内容…" : "Bringing browser to front and collecting content…")
+        guard await isStillAuthorized() else {
+            return Outcome(
+                status: .cancelled, succeeded: false, pageTitle: anchoredPage?.title ?? "", pageURL: anchoredPage?.url,
+                sourceChars: 0, writtenChars: 0,
+                message: zh ? "已取消本次整理任务。" : "Cancelled."
+            )
+        }
         var axSnapshot: PageContentSnapshot?
         var scrollAbortedByPageChange = false
         if let scrollCollectPage {
-            guard let seed = initialBrowser else {
+            guard let seed = anchoredPage else {
                 return Outcome(
                     status: .failed, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: 0, writtenChars: 0,
                     message: zh ? "未检测到可读取的浏览器网页，请先打开目标网页。" : "No readable browser webpage found."
                 )
             }
             if let collected = await scrollCollectPage(seed) {
-                axSnapshot = collected
+                if AXPageContentReader.samePageIdentity(seed, collected) {
+                    axSnapshot = collected
+                } else {
+                    scrollAbortedByPageChange = true
+                }
             } else {
                 scrollAbortedByPageChange = true
             }
         } else if let readActiveBrowser {
-            if let initialBrowser {
-                axSnapshot = initialBrowser
+            if let anchoredPage {
+                axSnapshot = anchoredPage
             } else {
                 axSnapshot = await readActiveBrowser()
             }
         } else {
-            await bringActiveBrowserToFront(preferredAppName: initialBrowser?.app)
+            await bringActiveBrowserToFront(preferredAppName: anchoredPage?.app)
             let frontIsBrowser = await MainActor.run {
                 AXPageContentReader.isBrowserBundleID(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
             }
             if frontIsBrowser {
-                if let scrolled = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 5) {
+                if let scrolled = await AXPageContentReader.readFrontPageWithScrolling(
+                    maxCharacters: 14_000,
+                    maxScrollSteps: 5,
+                    expectedPage: anchoredPage
+                ) {
                     axSnapshot = scrolled
-                    // 若页面刚点击跳转尚未渲染完全，再等 1.5 秒补采一次（同样校验同页身份）。
+                    // 若页面刚点击跳转尚未渲染完全，再等 1.5 秒补采一次（同样强锚定原页身份）。
                     if scrolled.text.count < 2_500 {
                         try? await Task.sleep(for: .milliseconds(1_500))
-                        if let retrySnap = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 5) {
-                            if AXPageContentReader.samePageIdentity(scrolled, retrySnap),
+                        let anchorForRetry = anchoredPage ?? scrolled
+                        if let retrySnap = await AXPageContentReader.readFrontPageWithScrolling(
+                            maxCharacters: 14_000,
+                            maxScrollSteps: 5,
+                            expectedPage: anchorForRetry
+                        ) {
+                            if AXPageContentReader.samePageIdentity(anchorForRetry, retrySnap),
                                retrySnap.text.count > scrolled.text.count {
                                 axSnapshot = retrySnap
-                            } else if !AXPageContentReader.samePageIdentity(scrolled, retrySnap) {
+                            } else if !AXPageContentReader.samePageIdentity(anchorForRetry, retrySnap) {
                                 axSnapshot = nil
                                 scrollAbortedByPageChange = true
                             }
@@ -430,20 +483,33 @@ public enum WebResearchToNotesPipeline: Sendable {
                     scrollAbortedByPageChange = true
                 }
             } else {
-                axSnapshot = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000)
+                let bgSnap = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000)
+                if let anchoredPage, let bgSnap, !AXPageContentReader.samePageIdentity(anchoredPage, bgSnap) {
+                    scrollAbortedByPageChange = true
+                } else {
+                    axSnapshot = bgSnap
+                }
             }
         }
         if scrollAbortedByPageChange {
             return Outcome(
-                status: .failed, succeeded: false, pageTitle: initialBrowser?.title ?? "", pageURL: initialBrowser?.url,
+                status: .unverified, succeeded: false, pageTitle: anchoredPage?.title ?? "", pageURL: anchoredPage?.url,
                 sourceChars: 0, writtenChars: 0,
-                message: zh ? "采集期间检测到切换了浏览器标签页或窗口，已丢弃混合内容并停止写入。" : "Browser tab or window changed during collection; discarded mixed content and aborted."
+                message: zh ? "采集前或采集期间检测到浏览器已切换标签页，未能核实当前页身份，已丢弃内容并停止写入。" : "Browser tab changed before or during collection; could not verify target page identity, aborted."
             )
         }
-        guard let baseSnap = axSnapshot ?? initialBrowser else {
+        guard let baseSnap = axSnapshot ?? anchoredPage else {
             return Outcome(
                 succeeded: false, pageTitle: "", pageURL: nil, sourceChars: 0, writtenChars: 0,
                 message: zh ? "未检测到可读取的浏览器网页，请先打开目标网页。" : "No readable browser webpage found."
+            )
+        }
+        // 提交模型前再次核验采集结果与初读/导航锚点页身份一致，防止“整理当前页”中途切到 B 后继续发给模型。
+        if let anchoredPage, !AXPageContentReader.samePageIdentity(anchoredPage, baseSnap) {
+            return Outcome(
+                status: .unverified, succeeded: false, pageTitle: baseSnap.title, pageURL: baseSnap.url,
+                sourceChars: 0, writtenChars: 0,
+                message: zh ? "采集到的页面与最初锁定的当前页不一致，已停止发送给模型与写入。" : "Collected page identity no longer matches the initial anchored page; aborted."
             )
         }
         // 采集后最后一次校验来源与请求目标一致，彻底杜绝采集途中切回旧标签页或落入搜索页后继续送给模型。
@@ -466,7 +532,7 @@ public enum WebResearchToNotesPipeline: Sendable {
             } else {
                 fetched = nil
             }
-            // 合并网页补采内容前必须核实最终重定向 URL 仍与当前页同源，绝不混入跳转到第三方站点的异源正文！
+            // 共用同源与目标核验：跨站重定向绝不混入异源正文。
             if let fetched,
                AXPageContentReader.sameOriginHost(urlA: url, urlB: fetched.url),
                !needsBrowserNavigationFirst(request: request, currentPage: fetched) {
@@ -490,7 +556,14 @@ public enum WebResearchToNotesPipeline: Sendable {
         }
         ShortcutTrace.log("web-pipeline collected chars=\(fullSnapshot.text.count) hasURL=\(fullSnapshot.url != nil)")
 
-        // 3. 调用强文本大脑（Gemini / DeepSeek）做详尽结构化整理。
+        // 3. 发送给模型前再次核对执行资格，防止停止后仍发出模型请求！
+        guard await isStillAuthorized() else {
+            return Outcome(
+                status: .cancelled, succeeded: false, pageTitle: fullSnapshot.title, pageURL: fullSnapshot.url,
+                sourceChars: fullSnapshot.text.count, writtenChars: 0,
+                message: zh ? "已取消本次整理任务。" : "Cancelled."
+            )
+        }
         await onStatus?(zh ? "正在深度整理内容并生成笔记…" : "Organizing webpage into structured notes…")
         let organizedNote: String
         do {

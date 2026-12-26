@@ -59,9 +59,7 @@ final class AppComposition {
     private var minicpmMonitorTask: Task<Void, Never>?
     private var minicpmStepLogTask: Task<Void, Never>?
     private var minicpmReconnectTask: Task<Void, Never>?
-    /// 按 `(taskID, executionToken)` 独立登记所有后台管道任务的取消句柄（第五轮 P1-3），防止 B 的 busy 返回清空 A 的引用。
-    private let minicpmTaskCancels = MiniCPMTaskCancellationStore()
-    /// 幂等任务注册表：先校验 `task_id`、原任务类型与执行代次再路由，杜绝过期 ID 重跑与停止后迟到回调改写终态。
+    /// 幂等任务注册表：统一负责校验 `task_id`、原任务类型与执行代次并原子托管取消句柄，杜绝停止与登记竞态。
     private let minicpmTaskRegistry = MiniCPMTaskRegistry()
     /// 跨断线重连持久化的显式停止、重连与人工接管状态机（浮窗显示期及等待重连期点停止均为 0 重连；接管后重连仍保持暂停）。
     private let minicpmConnectionControl = MiniCPMConnectionControl()
@@ -1195,7 +1193,7 @@ final class AppComposition {
         openMicrophone.hide()
         wake?.endWindow()
         invocation?.cancel()
-        Task { await minicpmTaskCancels.cancelAll() }
+        Task { await minicpmTaskRegistry.cancelAllActive() }
         // 关键修补（第五轮 P1-2）：无论实时会话在线、正在清理、正在显示“重连中”浮窗还是处于 600ms 等待重连窗口，
         // 只要进入过实时/重连生命周期，点击停止立刻同步置位 userStopped 并清掉重连态，保证 0 新连接！
         let hadRealtimeLifecycle = minicpmLive || minicpmReconnecting || minicpmReconnectTask != nil || minicpmSession != nil
@@ -1530,11 +1528,15 @@ final class AppComposition {
                         }
                         if lower == "browser" {
                             var snapshot = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000)
-                            // 刚打开网址时网页可能仍在加载骨架屏（字数极少），等待 1.3s 重读一次。
+                            // 刚打开网址时网页可能仍在加载骨架屏（字数极少），等待 1.3s 重读一次，且仅在同页时替换。
                             if (snapshot?.text.count ?? 0) < 250 {
                                 try? await Task.sleep(for: .milliseconds(1_300))
                                 if let retried = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000),
-                                   retried.text.count >= (snapshot?.text.count ?? 0) {
+                                   let prev = snapshot,
+                                   AXPageContentReader.samePageIdentity(prev, retried),
+                                   retried.text.count >= prev.text.count {
+                                    snapshot = retried
+                                } else if snapshot == nil, let retried = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000) {
                                     snapshot = retried
                                 }
                             }
@@ -1542,16 +1544,11 @@ final class AppComposition {
                                 return MiniCPMDesktopTools.encodeJSON(["status": "empty", "message": "no active browser page found"])
                             }
                             var source = "browser"
-                            if let currentURL = snapshot.url,
-                               let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: currentURL, maxCharacters: 14_000),
-                               AXPageContentReader.shouldPreferFetchedHTML(axText: snapshot.text, fetchedText: fetched.text) {
-                                snapshot = PageContentSnapshot(
-                                    app: snapshot.app,
-                                    title: (snapshot.title.isEmpty ? fetched.title : snapshot.title),
-                                    url: currentURL,
-                                    text: fetched.text
-                                )
-                                source = "browser+html"
+                            if let currentURL = snapshot.url {
+                                let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: currentURL, maxCharacters: 14_000)
+                                let merged = AXPageContentReader.mergeVerifiedFetchedHTML(base: snapshot, fetched: fetched)
+                                snapshot = merged.snapshot
+                                if merged.usedHTML { source = "browser+html" }
                             }
                             ShortcutTrace.log("minicpm browser read chars=\(snapshot.text.count) hasURL=\(snapshot.url != nil) src=\(source)")
                             return MiniCPMDesktopTools.encodeJSON([
@@ -1568,16 +1565,11 @@ final class AppComposition {
                                 return MiniCPMDesktopTools.encodeJSON(["status": "empty", "message": "no scrollable front page found"])
                             }
                             var source = "scroll_read"
-                            if let currentURL = snapshot.url,
-                               let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: currentURL, maxCharacters: 14_000),
-                               AXPageContentReader.shouldPreferFetchedHTML(axText: snapshot.text, fetchedText: fetched.text) {
-                                snapshot = PageContentSnapshot(
-                                    app: snapshot.app,
-                                    title: (snapshot.title.isEmpty ? fetched.title : snapshot.title),
-                                    url: currentURL,
-                                    text: fetched.text
-                                )
-                                source = "scroll_read+html"
+                            if let currentURL = snapshot.url {
+                                let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: currentURL, maxCharacters: 14_000)
+                                let merged = AXPageContentReader.mergeVerifiedFetchedHTML(base: snapshot, fetched: fetched)
+                                snapshot = merged.snapshot
+                                if merged.usedHTML { source = "scroll_read+html" }
                             }
                             ShortcutTrace.log("minicpm scroll_read chars=\(snapshot.text.count) hasURL=\(snapshot.url != nil) src=\(source)")
                             return MiniCPMDesktopTools.encodeJSON([
@@ -1600,7 +1592,11 @@ final class AppComposition {
                            (snapshot?.text.count ?? 0) < 250 {
                             try? await Task.sleep(for: .milliseconds(1_300))
                             if let retried = AXPageContentReader.readFrontPage(maxCharacters: 14_000),
-                               retried.text.count >= (snapshot?.text.count ?? 0) {
+                               let prev = snapshot,
+                               AXPageContentReader.samePageIdentity(prev, retried),
+                               retried.text.count >= prev.text.count {
+                                snapshot = retried
+                            } else if snapshot == nil, let retried = AXPageContentReader.readFrontPage(maxCharacters: 14_000) {
                                 snapshot = retried
                             }
                         }
@@ -1613,17 +1609,12 @@ final class AppComposition {
                             snapshot = browserSnap
                             source = "background_browser"
                         }
-                        // 只要拿到了公开 https URL，自动抓取干净 HTML 正文并与 AX 择优，避免长网页被截断。
-                        if let currentURL = snapshot?.url,
-                           let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: currentURL, maxCharacters: 14_000),
-                           AXPageContentReader.shouldPreferFetchedHTML(axText: snapshot?.text ?? "", fetchedText: fetched.text) {
-                            snapshot = PageContentSnapshot(
-                                app: snapshot?.app ?? front.name,
-                                title: (snapshot?.title.isEmpty == false ? snapshot!.title : fetched.title),
-                                url: currentURL,
-                                text: fetched.text
-                            )
-                            source += "+html"
+                        // 共用同源补采校验：跨站重定向绝不把异源正文张冠李戴为原网址。
+                        if let baseSnap = snapshot, let currentURL = baseSnap.url {
+                            let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: currentURL, maxCharacters: 14_000)
+                            let merged = AXPageContentReader.mergeVerifiedFetchedHTML(base: baseSnap, fetched: fetched)
+                            snapshot = merged.snapshot
+                            if merged.usedHTML { source += "+html" }
                         }
                         guard let snapshot, !snapshot.text.isEmpty || snapshot.url != nil else {
                             return MiniCPMDesktopTools.encodeJSON(["status": "empty", "app": front.name, "message": "no readable page text found"])
@@ -1704,7 +1695,6 @@ final class AppComposition {
                 )
                 let researchGenerator = (router as? TextGeneratorProviding)?.textGenerator
                 let taskRegistry = self.minicpmTaskRegistry
-                let taskCancels = self.minicpmTaskCancels
                 let connectionControl = self.minicpmConnectionControl
                 let tools = MiniCPMDesktopToolExecutor(
                     log: { ShortcutTrace.log($0) },
@@ -1809,11 +1799,18 @@ final class AppComposition {
                                 }
                             )
                         }
-                        await taskCancels.register(taskID: taskID, executionToken: executionToken) {
+                        let attached = await taskRegistry.attachCancel(taskID: taskID, executionToken: executionToken) {
                             pipelineTask.cancel()
                         }
+                        guard attached else {
+                            return Self.miniCPMToolJSON([
+                                "task_id": taskID,
+                                "status": "cancelled",
+                                "message": "Task was stopped before launch; no model or write call was made.",
+                            ])
+                        }
                         let outcome = await pipelineTask.value
-                        await taskCancels.unregister(taskID: taskID, executionToken: executionToken)
+                        await taskRegistry.detachCancel(taskID: taskID, executionToken: executionToken)
                         let payload: [String: String]
                         switch outcome.status {
                         case .succeeded:
@@ -1859,21 +1856,31 @@ final class AppComposition {
                             "message": "Task was stopped by the user; late result discarded.",
                         ])
                     }
-                    // 分级受控终端执行器：单入口负责执行，按 `(taskID, executionToken)` 独立登记取消句柄。
+                    // 分级受控终端执行器：单入口负责执行，经注册表原子校验资格并登记取消句柄。
                     if taskKind == .shell, let generator = researchGenerator {
                         let shellTask = Task {
                             await ShellTaskPipeline.run(
                                 request: request,
                                 generator: generator,
                                 overlay: assembly.overlay,
-                                locale: locale
+                                locale: locale,
+                                isExecutionStillAuthorized: {
+                                    await taskRegistry.isActive(taskID: taskID, executionToken: executionToken)
+                                }
                             )
                         }
-                        await taskCancels.register(taskID: taskID, executionToken: executionToken) {
+                        let attached = await taskRegistry.attachCancel(taskID: taskID, executionToken: executionToken) {
                             shellTask.cancel()
                         }
+                        guard attached else {
+                            return Self.miniCPMToolJSON([
+                                "task_id": taskID,
+                                "status": "cancelled",
+                                "message": "Task was stopped before launch; no shell command was run.",
+                            ])
+                        }
                         let outcome = await shellTask.value
-                        await taskCancels.unregister(taskID: taskID, executionToken: executionToken)
+                        await taskRegistry.detachCancel(taskID: taskID, executionToken: executionToken)
                         if outcome.status != .unmatched {
                             let payload: [String: String]
                             switch outcome.status {
@@ -2215,7 +2222,6 @@ final class AppComposition {
             minicpmReconnectTask = nil
             isMiniCPMPausedByTakeover = false
             _ = await minicpmConnectionControl.markUserStopped()
-            await minicpmTaskCancels.cancelAll()
             await minicpmTaskRegistry.cancelAllActive()
         }
         minicpmMonitorTask?.cancel()
@@ -2235,7 +2241,8 @@ final class AppComposition {
         stateChanged(.idle)
         if minicpmWakeClaimed {
             minicpmWakeClaimed = false
-            wake?.requestEnded(madeRequest: requestMade)
+            // 第六轮 P2-4：显式停止或 60 秒无语音自动挂断后绝不再开本地免唤醒追问窗口，保持干净彻底结束。
+            wake?.requestEnded(madeRequest: false)
         }
         ShortcutTrace.log("minicpm stopped userInitiated=\(userInitiated)")
     }

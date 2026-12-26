@@ -575,6 +575,8 @@ public actor MiniCPMTaskRegistry {
 
     private var entries: [String: Entry] = [:]
     private var order: [String] = []
+    /// 统一在注册表 actor 内原子持有活动任务的取消句柄，彻底消除“先启 Task 后登记”与“停止清空后迟到登记”的竞态！
+    private var cancelHandlers: [String: (token: UInt64, cancel: @Sendable () -> Void)] = [:]
     private var nextExecutionToken: UInt64 = 1
     private let maxEntries: Int
 
@@ -621,12 +623,44 @@ public actor MiniCPMTaskRegistry {
         return currentToken == executionToken
     }
 
+    /// 原子校验执行资格并登记取消句柄（第六轮 P1-2）：
+    /// 若该任务或代次已失效（例如用户停止已先完成），立即同步调用 `cancel()` 且绝不留存句柄，返回 `false`。
+    @discardableResult
+    public func attachCancel(
+        taskID: String,
+        executionToken: UInt64,
+        cancel: @escaping @Sendable () -> Void
+    ) -> Bool {
+        guard case let .running(_, currentToken, _) = entries[taskID],
+              currentToken == executionToken else {
+            cancel()
+            return false
+        }
+        cancelHandlers[taskID] = (token: executionToken, cancel: cancel)
+        return true
+    }
+
+    /// 仅注销匹配 `(taskID, executionToken)` 的取消句柄，绝不误删其他任务或新代次的句柄。
+    public func detachCancel(taskID: String, executionToken: UInt64) {
+        if let existing = cancelHandlers[taskID], existing.token == executionToken {
+            cancelHandlers.removeValue(forKey: taskID)
+        }
+    }
+
+    /// 当前登记在册的活动取消句柄数（停止后应严格为 0）。
+    public var activeCancelHandlerCount: Int {
+        cancelHandlers.count
+    }
+
     /// 仅当任务仍处于对应 `executionToken` 的运行态时，才允许标记为暂停（停止后迟到的回调会被拒掉）。
     @discardableResult
     public func markPaused(taskID: String, executionToken: UInt64, completedSteps: [String]) -> Bool {
         guard case let .running(kind, currentToken, _) = entries[taskID],
               currentToken == executionToken else {
             return false
+        }
+        if cancelHandlers[taskID]?.token == executionToken {
+            cancelHandlers.removeValue(forKey: taskID)
         }
         entries[taskID] = .paused(kind: kind, completedSteps: Array(completedSteps.suffix(12)))
         return true
@@ -639,13 +673,16 @@ public actor MiniCPMTaskRegistry {
               currentToken == executionToken else {
             return false
         }
+        if cancelHandlers[taskID]?.token == executionToken {
+            cancelHandlers.removeValue(forKey: taskID)
+        }
         var stored = payload
         stored["task_id"] = taskID
         entries[taskID] = .terminal(kind: kind, payload: stored)
         return true
     }
 
-    /// 显式停止会话时同时把所有 `.running` 与 `.paused` 任务置为已取消终态并失效旧代次，防止暂停记录被复活或迟到回调覆盖。
+    /// 显式停止会话时先令所有 `.running` 与 `.paused` 任务失效为已取消终态，再统一触发并清空所有已登记的取消句柄。
     public func cancelAllActive() {
         for (id, entry) in entries {
             switch entry {
@@ -659,6 +696,11 @@ public actor MiniCPMTaskRegistry {
             case .terminal:
                 break
             }
+        }
+        let pendingCancels = Array(cancelHandlers.values.map(\.cancel))
+        cancelHandlers.removeAll()
+        for cancel in pendingCancels {
+            cancel()
         }
     }
 

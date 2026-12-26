@@ -309,10 +309,15 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updated.isHidden = version == nil
         updated.representedObject = version
         if let version { updated.title = UpdateText().updated(version) }
-        let rtKey = app.realtimeShortcut.writtenValue ?? app.model.loadedMiniCPMSettings().shortcut
+        let rtKeySuffix: String
+        if let registered = app.realtimeShortcut.writtenValue {
+            rtKeySuffix = "（\(registered)）"
+        } else {
+            rtKeySuffix = ""
+        }
         minicpmItem.title = app.isMiniCPMLive
-            ? appText("Parar MiniCPM-o 5.5 (\(rtKey))", "Stop MiniCPM-o 5.5 (\(rtKey))", chinese: "停止 MiniCPM-o 5.5 对话（\(rtKey)）")
-            : appText("Conversa MiniCPM-o 5.5 (\(rtKey))", "MiniCPM-o 5.5 Live (\(rtKey))", chinese: "MiniCPM-o 5.5 实时对话（\(rtKey)）")
+            ? appText("Parar MiniCPM-o 5.5\(rtKeySuffix)", "Stop MiniCPM-o 5.5\(rtKeySuffix)", chinese: "停止 MiniCPM-o 5.5 对话\(rtKeySuffix)")
+            : appText("Conversa MiniCPM-o 5.5\(rtKeySuffix)", "MiniCPM-o 5.5 Live\(rtKeySuffix)", chinese: "MiniCPM-o 5.5 实时对话\(rtKeySuffix)")
         resumeControlItem.isHidden = !(app.isMiniCPMLive && app.isMiniCPMPausedByTakeover)
     }
 

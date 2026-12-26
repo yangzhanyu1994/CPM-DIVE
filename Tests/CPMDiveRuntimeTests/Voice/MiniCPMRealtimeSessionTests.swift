@@ -759,6 +759,121 @@ private actor RecordingTools: MiniCPMToolExecuting {
         #expect(await log.closed == true)
         monitor.cancel()
     }
+
+    @Test func idleWatchdogIgnoresSteadyNoiseAndServerThinkButProtectsLongRunningTool() async throws {
+        // 第六轮 P2·04：
+        // 1. 持续稳态背景噪声（非突增人声）+ 服务端定期发 thinkBegin/thinkDelta -> 仍准时触发自动挂断！
+        do {
+            let socket = SessionSocket()
+            socket.enqueue(#"{"type":"session.created","session_id":"sess_noise_think"}"#)
+            let input = FakeAudioInput(staysOpen: true)
+            var settings = MiniCPMRealtimeSettings()
+            settings.mode = .audio
+            settings.generateAudio = false
+            let session = MiniCPMRealtimeSession(
+                settings: settings,
+                apiKey: Secret("fixture-key"),
+                dependencies: .init(audioInput: input, audioOutput: FakeAudioOutput(), tools: RecordingTools()),
+                locale: "zh-CN",
+                paceUnits: false,
+                idleTimeout: .milliseconds(100),
+                idleCheckInterval: .milliseconds(20),
+                speechActivityThreshold: 0.025,
+                open: { _ in socket }
+            )
+            actor EventLog {
+                var timedOut = false
+                var closed = false
+                func record(_ e: MiniCPMRealtimeSessionEvent) {
+                    if case .idleTimedOut = e { timedOut = true }
+                    if case .closed = e { closed = true }
+                }
+            }
+            let log = EventLog()
+            let stream = await session.events
+            let monitor = Task { for await event in stream { await log.record(event) } }
+            try await session.start()
+
+            // 每 25ms 持续送稳态背景底噪（0.045，超过绝对阈值 0.025 但属于平稳环境噪声）并定期发服务端思考事件。
+            let feeder = Task {
+                for _ in 0..<15 {
+                    input.deliver(pcmChunk(samples: 1_600, amplitude: 0.045))
+                    socket.enqueue(#"{"type":"response.think.begin"}"#)
+                    socket.enqueue(#"{"type":"response.think.delta","delta":"..."}"#)
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+            }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while ContinuousClock.now < deadline {
+                if await log.timedOut, await log.closed { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            feeder.cancel()
+            #expect(await log.timedOut == true)
+            #expect(await log.closed == true)
+            monitor.cancel()
+        }
+
+        // 2. 工具执行超过空闲时限：执行期间绝不误挂断，工具完成后才起算空闲并挂断！
+        do {
+            actor SlowTool: MiniCPMToolExecuting {
+                var started = false
+                var continuation: CheckedContinuation<Void, Never>?
+                func execute(_ call: MiniCPMToolCall) async -> String {
+                    started = true
+                    await withCheckedContinuation { continuation = $0 }
+                    return #"{"status":"done"}"#
+                }
+                func finish() {
+                    continuation?.resume()
+                    continuation = nil
+                }
+            }
+            let socket = SessionSocket()
+            socket.enqueue(#"{"type":"session.created","session_id":"sess_tool_protect"}"#)
+            let input = FakeAudioInput(staysOpen: true)
+            let slowTool = SlowTool()
+            var settings = MiniCPMRealtimeSettings()
+            settings.mode = .audio
+            settings.generateAudio = false
+            let session = MiniCPMRealtimeSession(
+                settings: settings,
+                apiKey: Secret("fixture-key"),
+                dependencies: .init(audioInput: input, audioOutput: FakeAudioOutput(), tools: slowTool),
+                locale: "zh-CN",
+                paceUnits: false,
+                idleTimeout: .milliseconds(80),
+                idleCheckInterval: .milliseconds(20),
+                open: { _ in socket }
+            )
+            actor EventLog {
+                var timedOut = false
+                func record(_ e: MiniCPMRealtimeSessionEvent) {
+                    if case .idleTimedOut = e { timedOut = true }
+                }
+            }
+            let log = EventLog()
+            let stream = await session.events
+            let monitor = Task { for await event in stream { await log.record(event) } }
+            try await session.start()
+
+            socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_slow","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"整理长网页\"}"}}"#)
+            try await waitUntil { await slowTool.started }
+            // 工具耗时 160ms（是空闲时限 80ms 的 2 倍），期间绝不能挂断！
+            try await Task.sleep(for: .milliseconds(160))
+            #expect(await log.timedOut == false)
+
+            // 放行工具后重新起算空闲 80ms，随后准时自动挂断。
+            await slowTool.finish()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while ContinuousClock.now < deadline {
+                if await log.timedOut { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(await log.timedOut == true)
+            monitor.cancel()
+        }
+    }
 }
 
 private func pcmChunk(samples: Int, amplitude: Float) -> AudioChunk {

@@ -425,13 +425,18 @@ public final class AXTextInserter: TextInserter, Sendable {
                 return .failed
             }
             if let range = selectedRange {
-                let nsBefore = normBefore as NSString
+                // 第六轮 P2-6：AX 返回的选区坐标基于原始未规范化的 `before`（UTF-16 偏移，含 \r\n），
+                // 必须先在原始字符串上完成替换，再对预期值与回读值统一换行规范，绝不能先转 LF 再套旧坐标！
+                let nsRawBefore = before as NSString
                 guard range.location >= 0, range.length >= 0,
-                      range.location + range.length <= nsBefore.length else {
+                      range.location + range.length <= nsRawBefore.length else {
                     return .unverified
                 }
-                let expected = nsBefore.replacingCharacters(in: range, with: normInserted)
-                return normAfter == expected ? .inserted : .unverified
+                let rawExpected = nsRawBefore.replacingCharacters(in: range, with: insertedText)
+                let normExpected = rawExpected
+                    .replacingOccurrences(of: "\r\n", with: "\n")
+                    .replacingOccurrences(of: "\r", with: "\n")
+                return normAfter == normExpected ? .inserted : .unverified
             }
             if let selectedText, !selectedText.isEmpty {
                 let normSelected = selectedText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")

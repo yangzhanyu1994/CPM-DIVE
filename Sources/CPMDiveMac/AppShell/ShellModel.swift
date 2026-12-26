@@ -200,9 +200,14 @@ public final class ShellModel {
         checkSeparation()
         followSpokenTest()
         takeFirstPicture()
-        if state.currentStep == .completed, let finished = setupFinished {
-            setupFinished = nil
-            finished()
+        if state.currentStep == .completed {
+            if !realtimeShortcutRegistered {
+                registerRealtimeShortcutQuietly(minicpmSettings.shortcut)
+            }
+            if let finished = setupFinished {
+                setupFinished = nil
+                finished()
+            }
         }
     }
 
@@ -337,9 +342,11 @@ public final class ShellModel {
         }
         await update()
         if state.currentStep == .providers { await inspectProviders() }
-        if state.currentStep == .shortcutAndDemo {
+        if state.currentStep == .shortcutAndDemo || state.currentStep == .completed {
             do { try shortcut.register(state.globalShortcut) }
             catch { notice = ShortcutHelp.notRegistered(state.globalShortcut, error: error) }
+            // 第六轮 P2-5：首次配置进入快捷键页或完成配置时同步注册实时对话快捷键，无需重启或再点保存即刻生效。
+            registerRealtimeShortcutQuietly(minicpmSettings.shortcut)
         }
     }
 
