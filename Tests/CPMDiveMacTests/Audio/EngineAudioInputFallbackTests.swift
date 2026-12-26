@@ -182,15 +182,18 @@ private let withVoiceProcessing = AudioInputConfiguration(
     }
 
     @Test func aSecondConfigurationChangeEndsTheCaptureWithAnError() async throws {
+        // 同一轮采集最多自动重启 3 次（兼容蓝牙/外置声卡连续切换），第 4 次变更才抛错结束采集流。
         let fake = FakeEngineDriver(.init())
         let input = makeInput(fake)
         let stream = try await input.start(withVoiceProcessing)
-        let first = try #require(fake.engine)
-        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: first)
-        try await waitUntil { fake.starts.count == 2 }
-        #expect(fake.starts == [true, true])
-        let second = try #require(fake.engine)
-        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: second)
+        for expectedStarts in 2...4 {
+            let current = try #require(fake.engine)
+            NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: current)
+            try await waitUntil { fake.starts.count == expectedStarts }
+        }
+        #expect(fake.starts == [true, true, true, true])
+        let fourth = try #require(fake.engine)
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: fourth)
         var iterator = stream.makeAsyncIterator()
         await #expect(throws: CPMDiveError.self) { _ = try await iterator.next() }
         await input.stop()
