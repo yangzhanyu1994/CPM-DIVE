@@ -1,0 +1,85 @@
+name: Publish verified CPM DIVE v0.1.1
+on:
+  push:
+    branches: [release/v0.1.1]
+    paths: [.github/workflows/publish-0.1.1.yml]
+
+concurrency: publish-cpm-dive-0.1.1
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'yangzhanyu1994/CPM-DIVE' && github.ref == 'refs/heads/release/v0.1.1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_SHA: ae525d25644263dcea0ec959314c563cf530fb05
+      IMAGE_SHA: 8d4cc9181c9a13c07e4ff0d40f52e42d0e623fd8
+      DMG_SHA256: 096a11e2d27cded6df38226cf988aa7acfd76ddb7d639a3d939e4642940912d2
+      TAG: v0.1.1
+      DMG: CPM-DIVE-0.1.1.dmg
+    steps:
+      - name: Verify main, CI, package run and release slot
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$RELEASE_SHA"
+          test "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = v0.1.0
+          test "$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq 'length')" = 0
+          gh api "repos/$GH_REPO/actions/runs/51953831404" | jq -e --arg sha "$RELEASE_SHA" '
+            .head_sha==$sha and .head_branch=="main" and .event=="push" and
+            .path==".github/workflows/ci.yml" and .conclusion=="success"'
+          gh api "repos/$GH_REPO/actions/runs/51953871505" | jq -e --arg sha "$IMAGE_SHA" '
+            .head_sha==$sha and .head_branch=="release/v0.1.1" and .event=="push" and
+            .path==".github/workflows/verify-0.1.1.yml" and .conclusion=="success"'
+          gh api "repos/$GH_REPO/actions/runs/51950804663" | jq -e --arg sha "d194a2634ee760cbdb65dc59edce7af4ad5dbd5e" '
+            .head_sha==$sha and .head_branch=="release/v0.1.1" and .event=="push" and
+            .path==".github/workflows/approval-check-0.1.1.yml" and .conclusion=="success"'
+      - name: Verify the macOS artifact against the build digest
+        run: |
+          set -euo pipefail
+          gh run download 51953871505 -n verified-cpm-dive-0.1.1
+          test -f "$DMG" && test -f "$DMG.sha256"
+          test "$(stat -c %s "$DMG")" -lt 1073741824
+          printf '%s  %s\n' "$DMG_SHA256" "$DMG" | cmp - "$DMG.sha256"
+          sha256sum -c "$DMG.sha256"
+      - name: Upload as draft, download to verify and publish
+        run: |
+          set -euo pipefail
+          cat > notes.md <<'NOTES'
+          ## CPM DIVE v0.1.1 · 发布工具修复
+
+          **已安装 v0.1.0 的用户可以跳过本次升级。** 本版只修复打包与发布流程，未改动客户端源代码。
+
+          - 发布脚本会检查 `CPM DIVE.app` 内声明的可执行文件及实际路径，避免因旧名称而打包失败。
+          - 统一 DMG 和 SHA-256 文件名，使更新检查能识别附件。macOS CI 增加发布脚本回归测试。
+          - 语音确认和 Shell 取消测试单独运行，减少并行测试对计时的影响，保留原有超时和安全断言。
+
+          ### 手动安装 · Apple Silicon · macOS 14 及以上
+
+          这是使用新自签证书构建的开源版本，未经 Apple Developer ID 签名或公证。macOS 默认安全检查会拦截本构建，覆盖安装可能需要重新授权辅助功能、屏幕录制或重新输入 API 密钥。更新前请确认自己仍能取得所需密钥。
+
+          下载下方的 DMG 与同名 `.sha256` 文件，在下载目录运行 `shasum -a 256 -c CPM-DIVE-0.1.1.dmg.sha256`。确认校验通过后，退出旧版，打开镜像并将 `CPM DIVE.app` 拖到「应用程序」。
+
+          [发布脚本修复](https://github.com/yangzhanyu1994/CPM-DIVE/pull/2) · [测试分组](https://github.com/yangzhanyu1994/CPM-DIVE/pull/3) · [主分支测试](https://github.com/yangzhanyu1994/CPM-DIVE/actions/runs/51953831404) · [镜像验证](https://github.com/yangzhanyu1994/CPM-DIVE/actions/runs/51953871505)
+          NOTES
+          printf '\nSHA-256 \x60%s\x60\n' "$DMG_SHA256" >>notes.md
+          gh release create "$TAG" "$DMG" "$DMG.sha256" --target "$RELEASE_SHA" --title 'CPM DIVE v0.1.1' --notes-file notes.md --draft
+          gh api "repos/$GH_REPO/releases?per_page=30" | jq -e --arg sha "$RELEASE_SHA" --arg tag "$TAG" '
+            .[] | select(.tag_name==$tag and .draft and .target_commitish==$sha and (.assets|length)==2)' > draft.json
+          mkdir verified
+          for file in "$DMG" "$DMG.sha256"; do
+            asset=$(jq -er --arg file "$file" '.assets[] | select(.name==$file and .state=="uploaded") | .id' draft.json)
+            [[ "$asset" =~ ^[0-9]+$ ]]
+            gh api -H "Accept: application/octet-stream" "repos/$GH_REPO/releases/assets/$asset" > "verified/$file"
+          done
+          cmp "$DMG" "verified/$DMG"
+          cmp "$DMG.sha256" "verified/$DMG.sha256"
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$RELEASE_SHA"
+          release_id=$(jq -er .id draft.json)
+          gh api --method PATCH "repos/$GH_REPO/releases/$release_id" -F draft=false -f make_latest=true --jq .html_url
+          gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '.html_url, .assets[] | if type=="object" then [.name,.digest] else . end'
