@@ -15,16 +15,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 1715673ff88bd5190c99892e48958185cf0a0ced
+          ref: ae525d25644263dcea0ec959314c563cf530fb05
           persist-credentials: false
       - name: Build the open-source self-signed package on Apple Silicon
         env:
           VERSAILLES_VERSION: 0.1.1
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 1715673ff88bd5190c99892e48958185cf0a0ced
+          test "$(git rev-parse HEAD)" = ae525d25644263dcea0ec959314c563cf530fb05
           test "$(uname -m)" = arm64
           sudo xcode-select -s /Applications/Xcode_27.3.app
+          if ! xcrun metal --version >/dev/null 2>&1 || ! xcrun metallib --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain || echo "::warning::Optional Metal tools unavailable"
+          fi
           export VERSAILLES_SCRATCH_PATH="$RUNNER_TEMP/cpm-release"
           ./scripts/package-app.sh
       - name: Verify the mounted app and installer
@@ -49,6 +52,12 @@ jobs:
           test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = 0.1.1
           test "$(plutil -extract LSMinimumSystemVersion raw "$plist")" = 14.0
           cmp "$original/Contents/MacOS/CPMDive" "$bin"
+          if test -s "$app/Contents/Resources/Mare.metallib"; then
+            cmp "$original/Contents/Resources/Mare.metallib" "$app/Contents/Resources/Mare.metallib"
+            echo "Installer includes Mare.metallib"
+          else
+            echo "::warning::Native glass only"
+          fi
           for file in LICENSE NOTICE; do
             cmp "$GITHUB_WORKSPACE/$file" "$app/Contents/Resources/$file"
           done
