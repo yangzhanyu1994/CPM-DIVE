@@ -46,7 +46,8 @@ struct CometPathTests {
     @Test func thinkingIsLocalAndStaysOnScreen() {
         let target = CGPoint(x: 1437, y: 4)
         let path = CometPath(start: target, target: target, began: 0, screen: screen)
-        #expect(path.tip(at: 0.9, thinkingSince: 0) != target)
+        // 到达目标后思考态稳停于真实落点（不原地画八字制造假拖尾），且始终位于屏内。
+        #expect(path.tip(at: 0.9, thinkingSince: 0) == target)
         for frame in 0...240 {
             let tip = path.tip(at: Double(frame) / 60, thinkingSince: 0)
             #expect(screen.contains(tip))

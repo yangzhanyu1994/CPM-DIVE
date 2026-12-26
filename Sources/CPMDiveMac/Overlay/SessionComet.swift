@@ -62,14 +62,10 @@ struct CometPath {
             return CGPoint(x: min(screen.maxX.nextDown, max(screen.minX, x)),
                            y: min(screen.maxY.nextDown, max(screen.minY, y)))
         }
-        // 到达目标点后保持精准落点，仅在思考或停靠态做局部小幅画八字。
-        guard let thinkingSince else { return target }
-        let t = max(0, now - max(thinkingSince, began + duration + 0.2))
-        let phase = t * 2 * Double.pi / 2.8
-        // 副屏右侧零坐标边界（maxX == 0）下留出 0.5pt 裕度，防止浮点舍入越界到主屏。
-        let rx = max(0, min(44, target.x - screen.minX, screen.maxX.nextDown - target.x - 0.5))
-        let ry = max(0, min(13, target.y - screen.minY, screen.maxY.nextDown - target.y - 0.5))
-        return CGPoint(x: target.x + rx * CGFloat(sin(phase)), y: target.y + ry * CGFloat(sin(2 * phase)))
+        // 到达目标后精准稳停于屏幕边界内的真实操作点，不再原地画八字晃动或制造假拖尾。
+        let clampedX = min(screen.maxX.nextDown, max(screen.minX, target.x))
+        let clampedY = min(screen.maxY.nextDown, max(screen.minY, target.y))
+        return CGPoint(x: clampedX, y: clampedY)
     }
 }
 
@@ -300,8 +296,8 @@ final class SessionComet {
         } else {
             drawing.fadeAlpha = 1
         }
-        let allowWander = (mode == .pointing) && (parked || thinkingSince != nil)
-        let point = path.tip(at: now, thinkingSince: allowWander ? (parked ? path.began : thinkingSince) : nil)
+        let point = path.tip(at: now, thinkingSince: nil)
+        let isFlying = (now - path.began) < path.duration
         tip = point
         samples.append((now, point))
         samples.removeAll { now - $0.time > 0.32 }
@@ -309,6 +305,7 @@ final class SessionComet {
         drawing.points = samples.map { CGPoint(x: center.x + $0.point.x - point.x, y: center.y + $0.point.y - point.y) }
         drawing.phase = CGFloat(now.truncatingRemainder(dividingBy: 1.6) * 2 * .pi / 1.6)
         drawing.caretBlink = CGFloat(0.45 + 0.55 * abs(sin(now * .pi * 1.8)))
+        drawing.isThinking = (mode == .pointing) && !isFlying && (thinkingSince != nil)
         // 靠右边缘时把模型徽章翻到左侧，输入态时上移避开正在输入的行内文字，防止遮字或裁切。
         drawing.placeBadgeLeft = (path.screen.maxX - point.x) < 200
         drawing.placeBadgeAbove = (mode == .typing) || ((point.y - path.screen.minY) < 60)
@@ -335,6 +332,7 @@ private final class CometDrawing: NSView {
     var pulseStart: Double?
     var badge: String?
     var mode: SessionComet.ActivityMode = .pointing
+    var isThinking = false
     var placeBadgeLeft = false
     var placeBadgeAbove = false
 
@@ -385,13 +383,18 @@ private final class CometDrawing: NSView {
             NSColor.systemCyan.withAlphaComponent((0.65 + 0.3 * sin(phase)) * alphaScale).setFill()
             NSBezierPath(ovalIn: CGRect(x: dot.x - 3.5, y: dot.y - 3.5, width: 7, height: 7)).fill()
         case .pointing, .returningHome:
-            for step in 0...12 {
-                let u = CGFloat(step) / 12
-                let angle = phase - (1 - u) * 1.2
-                let spark = CGPoint(x: c.x + 17 * cos(angle), y: c.y + 17 * sin(angle))
-                let radius: CGFloat = 0.4 + 2 * u
-                NSColor.systemCyan.withAlphaComponent(u * alphaScale).setFill()
-                NSBezierPath(ovalIn: CGRect(x: spark.x - radius, y: spark.y - radius, width: 2 * radius, height: 2 * radius)).fill()
+            // 仅在思考等待且静止时于尖端展示克制的呼吸微光，不做旋转转圈或原地晃动；移动轨迹完全忠实于真实操作。
+            if isThinking, mode == .pointing {
+                let breathe = CGFloat(0.5 + 0.5 * sin(phase))
+                let haloRadius = 6.5 + 3.0 * breathe
+                let halo = CGRect(x: c.x - haloRadius, y: c.y - haloRadius,
+                                  width: haloRadius * 2, height: haloRadius * 2)
+                NSColor(calibratedRed: 0.32, green: 0.56, blue: 1, alpha: (0.14 + 0.16 * breathe) * alphaScale).setFill()
+                NSBezierPath(ovalIn: halo).fill()
+                NSColor.systemCyan.withAlphaComponent((0.35 + 0.35 * breathe) * alphaScale).setStroke()
+                let ring = NSBezierPath(ovalIn: halo)
+                ring.lineWidth = 1.25
+                ring.stroke()
             }
         }
 

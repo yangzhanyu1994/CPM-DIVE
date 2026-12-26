@@ -1297,6 +1297,72 @@ public enum WebResearchToNotesPipeline: Sendable {
         return true
     }
 
+    /// 读取 Apple 备忘录正文编辑区内容：优先 `kAXValueAttribute`，其次 `kAXNumberOfCharactersAttribute` +
+    /// `kAXStringForRangeParameterizedAttribute`，最后在 `noValue`/`attributeUnsupported` 时检查子 `AXStaticText`，
+    /// 避免 macOS 新版 Notes 空白新笔记因 `AXValue == noValue` 被误判为不可读，同时防止误把非空旧笔记当成空白。
+    @MainActor
+    private static func readNotesTextAreaValue(_ textArea: AXUIElement) -> (text: String, readable: Bool, diag: String) {
+        AXUIElementSetMessagingTimeout(textArea, 0.14)
+        var valueRef: CFTypeRef?
+        let valueStatus = AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef)
+        if valueStatus == .success, let str = valueRef as? String {
+            return (str, true, "axValue")
+        }
+
+        var numRef: CFTypeRef?
+        let numStatus = AXUIElementCopyAttributeValue(textArea, kAXNumberOfCharactersAttribute as CFString, &numRef)
+        if numStatus == .success, let num = (numRef as? NSNumber)?.intValue, num >= 0 {
+            if num == 0 {
+                return ("", true, "numChars0")
+            }
+            var range = CFRange(location: 0, length: min(num, 100_000))
+            if let axRange = AXValueCreate(.cfRange, &range) {
+                var rangeStrRef: CFTypeRef?
+                let rangeStatus = AXUIElementCopyParameterizedAttributeValue(
+                    textArea,
+                    kAXStringForRangeParameterizedAttribute as CFString,
+                    axRange,
+                    &rangeStrRef
+                )
+                if rangeStatus == .success, let str = rangeStrRef as? String {
+                    return (str, true, "range")
+                }
+            }
+        }
+
+        if valueStatus == .noValue || valueStatus == .attributeUnsupported {
+            var childrenRef: CFTypeRef?
+            let childrenStatus = AXUIElementCopyAttributeValue(textArea, kAXChildrenAttribute as CFString, &childrenRef)
+            if childrenStatus == .success, let rawChildren = childrenRef as? [AnyObject] {
+                var parts: [String] = []
+                for item in rawChildren.prefix(60) where CFGetTypeID(item) == AXUIElementGetTypeID() {
+                    let child = unsafeDowncast(item, to: AXUIElement.self)
+                    var cVal: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(child, kAXValueAttribute as CFString, &cVal) == .success,
+                       let text = cVal as? String, !text.isEmpty {
+                        parts.append(text)
+                    }
+                }
+                if !parts.isEmpty {
+                    return (parts.joined(separator: "\n"), true, "children")
+                }
+                // 子元素均无文字时，再检查选区位置：仅当未指向中段文本（无选区或 location == 0, length == 0）才判为空白可读。
+                var selRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(textArea, kAXSelectedTextRangeAttribute as CFString, &selRef) == .success,
+                   let selRef, CFGetTypeID(selRef) == AXValueGetTypeID() {
+                    var sel = CFRange(location: 0, length: 0)
+                    if AXValueGetValue(unsafeDowncast(selRef, to: AXValue.self), .cfRange, &sel),
+                       sel.location > 0 || sel.length > 0 {
+                        return ("", false, "childrenEmptyButSel=\(sel.location),\(sel.length)")
+                    }
+                }
+                return ("", true, "emptyChildren")
+            }
+        }
+
+        return ("", false, "valErr=\(valueStatus.rawValue),numErr=\(numStatus.rawValue)")
+    }
+
     @MainActor
     private static func captureAndFocusNotesBodyIdentity(pid: pid_t, clickIfNeeded: Bool) -> NotesBodyIdentity? {
         guard let (windowTitle, textArea) = findNotesBodyTextAreaAndWindow(pid: pid) else { return nil }
@@ -1310,10 +1376,10 @@ public enum WebResearchToNotesPipeline: Sendable {
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
         }
-        var valueRef: CFTypeRef?
-        let valueReadStatus = AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef)
-        let readableValue = (valueReadStatus == .success) ? (valueRef as? String) : nil
-        let value = readableValue ?? ""
+        let body = readNotesTextAreaValue(textArea)
+        if !body.readable {
+            ShortcutTrace.log("web-pipeline notes body unreadable (\(body.diag))")
+        }
         var focusedRef: CFTypeRef?
         let isFocused = (AXUIElementCopyAttributeValue(textArea, kAXFocusedAttribute as CFString, &focusedRef) == .success)
             && ((focusedRef as? Bool) == true)
@@ -1321,21 +1387,18 @@ public enum WebResearchToNotesPipeline: Sendable {
             pid: pid,
             windowTitle: windowTitle,
             elementHash: CFHash(textArea),
-            textLength: value.count,
-            prefixSnippet: String(value.prefix(48)),
-            fullText: value,
+            textLength: body.text.count,
+            prefixSnippet: String(body.text.prefix(48)),
+            fullText: body.text,
             isFocused: isFocused,
-            valueReadable: readableValue != nil
+            valueReadable: body.readable
         )
     }
 
     @MainActor
     private static func readNotesBodyIdentity(pid: pid_t) -> NotesBodyIdentity? {
         guard let (windowTitle, textArea) = findNotesBodyTextAreaAndWindow(pid: pid) else { return nil }
-        var valueRef: CFTypeRef?
-        let valueReadStatus = AXUIElementCopyAttributeValue(textArea, kAXValueAttribute as CFString, &valueRef)
-        let readableValue = (valueReadStatus == .success) ? (valueRef as? String) : nil
-        let value = readableValue ?? ""
+        let body = readNotesTextAreaValue(textArea)
         var focusedRef: CFTypeRef?
         let isFocused = (AXUIElementCopyAttributeValue(textArea, kAXFocusedAttribute as CFString, &focusedRef) == .success)
             && ((focusedRef as? Bool) == true)
@@ -1343,11 +1406,11 @@ public enum WebResearchToNotesPipeline: Sendable {
             pid: pid,
             windowTitle: windowTitle,
             elementHash: CFHash(textArea),
-            textLength: value.count,
-            prefixSnippet: String(value.prefix(48)),
-            fullText: value,
+            textLength: body.text.count,
+            prefixSnippet: String(body.text.prefix(48)),
+            fullText: body.text,
             isFocused: isFocused,
-            valueReadable: readableValue != nil
+            valueReadable: body.readable
         )
     }
 

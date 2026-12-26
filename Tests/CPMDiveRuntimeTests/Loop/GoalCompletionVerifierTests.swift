@@ -92,6 +92,29 @@ struct GoalCompletionVerifierTests {
             Issue.record("Expected incomplete when nothing was written, got \(premature)")
         }
 
+        // 已在 Chrome 浏览器内通过点击链接进入目标页后，不再要求重复调用 open-url 导致多开网页。
+        let browseChrome = AppRef(bundleID: "com.google.Chrome", name: "Google Chrome", pid: 402)
+        let chromeSnap = AccessibilitySnapshot(
+            app: browseChrome,
+            windowTitle: "Aqara 产品列表",
+            elements: [],
+            capturedAt: Date(), truncated: false, focusedElement: nil
+        )
+        var browseChecklist = GoalChecklist.build(for: "打开产品页查看产品列表")
+        let browseHistory = [entry("click @e259"), entry("click @e256")]
+        browseChecklist?.update(history: browseHistory, snapshot: chromeSnap)
+        let browseVerdict = GoalCompletionVerifier.verifyDeterministic(
+            request: "打开产品页查看产品列表",
+            checklist: browseChecklist,
+            history: browseHistory,
+            snapshot: chromeSnap,
+            lastScreenChanged: true
+        )
+        if case .verified = browseVerdict {
+        } else {
+            Issue.record("Expected .verified after in-tab browser clicks without duplicate open-url, got \(browseVerdict)")
+        }
+
         // 2048 画面仍在变化且未出现 Game Over 时拦下过早的 done。
         let gameIncomplete = GoalCompletionVerifier.verifyDeterministic(
             request: "帮我一直玩2048直到游戏结束",
