@@ -31,6 +31,8 @@ jobs:
           swift --version
       - name: Check portable imports
         run: ./scripts/check-portable.sh
+      - name: Test release packaging with stub signing tools
+        run: ./scripts/tests/release-test.sh
       - name: Build
         run: swift build -Xswiftc -warnings-as-errors
       # Which tests stay out of the runner, and why, is in the script.
