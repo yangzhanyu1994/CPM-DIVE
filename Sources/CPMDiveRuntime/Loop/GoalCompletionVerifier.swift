@@ -465,25 +465,40 @@ public enum WebNavigationOutcome: Equatable, Sendable {
 public actor MiniCPMConnectionControl {
     public private(set) var userStopped = false
     public private(set) var pausedByTakeover = false
+    public private(set) var isReconnecting = false
     public private(set) var reconnectGeneration: UInt64 = 0
 
     public init() {}
 
-    /// 用户主动新开实时会话（非自动重连）时重置停止与接管态。
+    /// 用户主动新开实时会话（非自动重连）时重置停止、重连与接管态。
     public func beginNewUserSession() -> UInt64 {
         userStopped = false
         pausedByTakeover = false
+        isReconnecting = false
         reconnectGeneration &+= 1
         return reconnectGeneration
     }
 
-    /// 任何时候用户点击停止（即使正处于断线后 600ms 等待重连窗口，`minicpmLive == false`）：
-    /// 立刻置位停止并推进代次，确保待重连任务绝不会发起新连接。
+    /// 任何时候用户点击停止（包括断线清理、显示重连浮窗以及 600ms 等待重连的任一瞬间）：
+    /// 立刻置位停止、清除重连态并推进代次，确保待重连流程绝不会发起新连接。
     public func markUserStopped() -> UInt64 {
         userStopped = true
         pausedByTakeover = false
+        isReconnecting = false
         reconnectGeneration &+= 1
         return reconnectGeneration
+    }
+
+    /// 断线瞬间进入重连态（早于清理与重连浮窗 await），返回当前重连代次供全程复核。
+    public func beginDisconnectReconnect() -> UInt64? {
+        guard !userStopped else { return nil }
+        isReconnecting = true
+        return reconnectGeneration
+    }
+
+    /// 重连成功启动或放弃时收尾重连标记。
+    public func finishReconnect() {
+        isReconnecting = false
     }
 
     /// 记录人工接管：跨断线/重连持续保留暂停态，直到用户明确调用 `markExplicitResume()`。
@@ -496,9 +511,26 @@ public actor MiniCPMConnectionControl {
         pausedByTakeover = false
     }
 
-    /// 校验在 600ms 等待之后是否仍允许发起自动重连。
+    /// 校验在浮窗展示与等待之后是否仍允许发起自动重连。
     public func shouldProceedReconnect(expectedGeneration: UInt64) -> Bool {
-        !userStopped && reconnectGeneration == expectedGeneration
+        !userStopped && isReconnecting && reconnectGeneration == expectedGeneration
+    }
+
+    /// 统一可测试的断线重连编排：无论用户在浮窗显示阻塞期还是延迟等待期触发 `markUserStopped()`，
+    /// 都会被代次校验拦截，保证 `connect` 发起的新连接数为 0。
+    public func runReconnectFlow(
+        expectedGeneration: UInt64,
+        showReconnectingOverlay: @Sendable () async -> Void,
+        waitBeforeReconnect: @Sendable () async -> Void,
+        connect: @Sendable () async -> Void
+    ) async {
+        guard shouldProceedReconnect(expectedGeneration: expectedGeneration) else { return }
+        await showReconnectingOverlay()
+        guard shouldProceedReconnect(expectedGeneration: expectedGeneration) else { return }
+        await waitBeforeReconnect()
+        guard shouldProceedReconnect(expectedGeneration: expectedGeneration) else { return }
+        isReconnecting = false
+        await connect()
     }
 }
 
@@ -581,6 +613,14 @@ public actor MiniCPMTaskRegistry {
         return .startNew(taskID: newID, executionToken: token)
     }
 
+    /// 核对指定任务与执行代次目前是否仍处于合法运行态（用于在执行写入或展示成功结果前做最终资格复核）。
+    public func isActive(taskID: String, executionToken: UInt64) -> Bool {
+        guard case let .running(_, currentToken, _) = entries[taskID] else {
+            return false
+        }
+        return currentToken == executionToken
+    }
+
     /// 仅当任务仍处于对应 `executionToken` 的运行态时，才允许标记为暂停（停止后迟到的回调会被拒掉）。
     @discardableResult
     public func markPaused(taskID: String, executionToken: UInt64, completedSteps: [String]) -> Bool {
@@ -636,6 +676,44 @@ public actor MiniCPMTaskRegistry {
                 break
             }
             entries.removeValue(forKey: oldest)
+        }
+    }
+}
+
+/// 按 `(taskID, executionToken)` 隔离保存每个独立后台任务的取消句柄（第五轮 P1-3）：
+/// 1. 断线重连后新请求 B 进入同一管道不会覆盖正在运行的旧任务 A 的取消引用；
+/// 2. B 因 busy 返回并清理自身时只移除 B 自己的键，绝不清空 A 的引用；
+/// 3. 用户点击停止时 `cancelAll()` 一次性取消所有仍登记的后台任务。
+public actor MiniCPMTaskCancellationStore {
+    public struct Key: Hashable, Sendable {
+        public let taskID: String
+        public let executionToken: UInt64
+
+        public init(taskID: String, executionToken: UInt64) {
+            self.taskID = taskID
+            self.executionToken = executionToken
+        }
+    }
+
+    private var cancelHandlers: [Key: @Sendable () -> Void] = [:]
+
+    public init() {}
+
+    public func register(taskID: String, executionToken: UInt64, cancel: @escaping @Sendable () -> Void) {
+        cancelHandlers[Key(taskID: taskID, executionToken: executionToken)] = cancel
+    }
+
+    public func unregister(taskID: String, executionToken: UInt64) {
+        cancelHandlers.removeValue(forKey: Key(taskID: taskID, executionToken: executionToken))
+    }
+
+    public var activeCount: Int { cancelHandlers.count }
+
+    public func cancelAll() {
+        let handlers = Array(cancelHandlers.values)
+        cancelHandlers.removeAll()
+        for cancel in handlers {
+            cancel()
         }
     }
 }

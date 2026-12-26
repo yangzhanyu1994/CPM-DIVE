@@ -83,8 +83,53 @@ public enum WebResearchToNotesPipeline: Sendable {
             && writeSignals.contains(where: { lower.contains($0) })
     }
 
-    /// 判断当前浏览器是否已停在用户指明的目标站点上；若请求明确点名了某个品牌/站点而当前页明显无关，
-    /// 则返回 `true` 提示先执行一次导航打开目标网页。
+    /// 判断请求是否明确只针对“当前正在看的网页”（即使正文主题里提到英文术语如 Matter，也不应误触发跳转导航）。
+    public static func isExplicitCurrentPageRequest(_ request: String) -> Bool {
+        let lower = request.lowercased()
+        let currentPageCues = [
+            "当前网页", "当前页", "当前页面", "这个网页", "这个页面", "这篇网页", "这篇文章", "整篇网页",
+            "current page", "this page", "this webpage", "this article",
+        ]
+        guard currentPageCues.contains(where: { lower.contains($0) }) else { return false }
+        // 若用户同时明确要求去打开某个官网/网站，则仍需导航。
+        let explicitNavSite = (try? NSRegularExpression(pattern: #"(?:去|打开|访问|进入)\s*(?:[a-z0-9.-]{2,}|[\u4e00-\u9fff]{2,6})(?:官网|网站|主页|商城|\.(?:com|cn|org|net|io|ai))"#))?
+            .firstMatch(in: lower, range: NSRange(location: 0, length: (lower as NSString).length)) != nil
+        return !explicitNavSite
+    }
+
+    /// 判断快照是否为搜索引擎结果页（避免把“Aqara 官网 - 搜索结果”误当作真正的目标官网！）。
+    public static func isSearchEngineResultPage(_ page: PageContentSnapshot) -> Bool {
+        let titleLower = page.title.lowercased()
+        let titleHints = [
+            "搜索结果", "- google 搜索", "- google search", "- 必应", "- bing", "_百度搜索", "- 百度",
+            "search results", "- duckduckgo", "- 搜狗搜索",
+        ]
+        if titleHints.contains(where: { titleLower.contains($0) }) {
+            return true
+        }
+        guard let rawURL = page.url, let comps = URLComponents(string: rawURL),
+              let host = comps.host?.lowercased() else {
+            return false
+        }
+        let pathLower = comps.path.lowercased()
+        let queryNames = Set((comps.queryItems ?? []).map { $0.name.lowercased() })
+        let isSearchHost = host.contains("google.")
+            || host.contains("bing.com")
+            || host.contains("baidu.com")
+            || host.contains("duckduckgo.com")
+            || host.contains("sogou.com")
+            || host.contains("so.com")
+            || host.contains("search.yahoo.")
+        if isSearchHost,
+           pathLower.contains("/search") || pathLower == "/s" || queryNames.contains("q") || queryNames.contains("wd") || queryNames.contains("query") {
+            return true
+        }
+        return false
+    }
+
+    /// 判断当前浏览器是否已停在用户指明的目标站点上（第五轮 P2-4 加强）：
+    /// 1. 明确说“整理当前网页...”时，只要当前页有可读正文就直接采集，绝不因主题英文词（如 Matter）误判需导航；
+    /// 2. 明确点名某品牌官网或域名时，**拒绝搜索引擎结果页**，并优先校验 URL 主机名（host）与目标品牌/域名匹配！
     public static func needsBrowserNavigationFirst(
         request: String,
         currentPage: PageContentSnapshot?
@@ -92,43 +137,91 @@ public enum WebResearchToNotesPipeline: Sendable {
         guard let currentPage, currentPage.text.count >= 80 || currentPage.url != nil else {
             return true
         }
-        let haystack = (currentPage.title + " " + (currentPage.url ?? "")).lowercased()
-        let mentionedBrands = extractMentionedSiteTokens(from: request)
-        if mentionedBrands.isEmpty {
+        if isExplicitCurrentPageRequest(request) {
             return false
         }
-        return !mentionedBrands.contains(where: { haystack.contains($0) })
+        let targetSpec = extractMentionedSiteSpec(from: request)
+        if targetSpec.domains.isEmpty && targetSpec.brands.isEmpty {
+            return false
+        }
+        // 明确请求某个官网/站点时，搜索结果页绝不能算已落地目标官网！
+        if isSearchEngineResultPage(currentPage) {
+            return true
+        }
+        let host = currentPage.url.flatMap { URL(string: $0)?.host?.lowercased() } ?? ""
+        if !targetSpec.domains.isEmpty {
+            return !targetSpec.domains.contains(where: { domain in
+                host == domain || host.hasSuffix("." + domain)
+            })
+        }
+        if !host.isEmpty {
+            if targetSpec.brands.contains(where: { host.contains($0) }) {
+                return false
+            }
+            // 中文品牌名可能对应英文官方域（例如“绿米”在 aqara.cn 标题里出现），仅在非搜索页且非空域时允许标题佐证。
+            let hasChineseBrand = targetSpec.brands.contains(where: { $0.range(of: #"[\u4e00-\u9fff]"#, options: .regularExpression) != nil })
+            if hasChineseBrand {
+                return !targetSpec.brands.contains(where: { currentPage.title.lowercased().contains($0) })
+            }
+            return true
+        }
+        let titleLower = currentPage.title.lowercased()
+        return !targetSpec.brands.contains(where: { titleLower.contains($0) })
     }
 
-    /// 提取请求中显式点名的网站/品牌英文词或中文常见词（用于核对当前浏览器是否已经在目标官网）。
-    static func extractMentionedSiteTokens(from request: String) -> [String] {
+    struct MentionedSiteSpec: Equatable {
+        var domains: [String]
+        var brands: [String]
+    }
+
+    /// 区分提取请求中的显式域名与品牌官网词（仅当句子在表达去/打开某站点或含域名/官网关键词时提取，避免把话题词如 Matter 误当网站）。
+    static func extractMentionedSiteSpec(from request: String) -> MentionedSiteSpec {
         let lower = request.lowercased()
-        let ignoreLatin: Set<String> = [
-            "mac", "app", "web", "url", "http", "https", "www", "com", "cn", "org", "net",
-            "notes", "note", "chrome", "safari", "edge", "arc", "browser", "cpm", "dive",
-            "pdf", "doc", "wps", "excel", "word", "html", "json", "ai", "gpt",
-        ]
-        var tokens: [String] = []
-        if let regex = try? NSRegularExpression(pattern: #"[a-z][a-z0-9-]{2,}"#) {
+        var domains: [String] = []
+        if let domainRegex = try? NSRegularExpression(pattern: #"\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|cn|org|net|io|ai|co|dev|app|gov|edu))\b"#) {
             let ns = lower as NSString
-            for match in regex.matches(in: lower, range: NSRange(location: 0, length: ns.length)) {
-                let word = ns.substring(with: match.range)
-                if !ignoreLatin.contains(word) {
-                    tokens.append(word)
+            for match in domainRegex.matches(in: lower, range: NSRange(location: 0, length: ns.length)) where match.numberOfRanges > 1 {
+                let d = ns.substring(with: match.range(at: 1))
+                if !domains.contains(d) { domains.append(d) }
+            }
+        }
+        var brands: [String] = []
+        // 仅在带有“官网/网站/主页/商城”或“去/打开/访问 + 品牌”等导航意图时提取品牌词。
+        let hasSiteIntent = lower.contains("官网") || lower.contains("网站") || lower.contains("主页") || lower.contains("商城")
+            || lower.contains("official") || lower.contains("website") || lower.contains("site")
+            || (try? NSRegularExpression(pattern: #"(?:去|打开|进入|访问)\s*[a-z\u4e00-\u9fff]"#))?.firstMatch(in: lower, range: NSRange(location: 0, length: (lower as NSString).length)) != nil
+        if hasSiteIntent {
+            let ignoreLatin: Set<String> = [
+                "mac", "app", "web", "url", "http", "https", "www", "com", "cn", "org", "net",
+                "notes", "note", "chrome", "safari", "edge", "arc", "browser", "cpm", "dive",
+                "pdf", "doc", "wps", "excel", "word", "html", "json", "ai", "gpt", "site", "website", "official",
+            ]
+            if let regex = try? NSRegularExpression(pattern: #"[a-z][a-z0-9-]{2,}"#) {
+                let ns = lower as NSString
+                for match in regex.matches(in: lower, range: NSRange(location: 0, length: ns.length)) {
+                    let word = ns.substring(with: match.range)
+                    if !ignoreLatin.contains(word), !brands.contains(word) {
+                        brands.append(word)
+                    }
+                }
+            }
+            if let regex = try? NSRegularExpression(pattern: #"(?:去|打开|进|看下|看看|查下|访问)\s*([\u4e00-\u9fff]{2,6})(?:官网|网站|主页|商城)"#) {
+                let ns = lower as NSString
+                for match in regex.matches(in: lower, range: NSRange(location: 0, length: ns.length)) where match.numberOfRanges > 1 {
+                    let brand = ns.substring(with: match.range(at: 1))
+                    if !["谷歌", "浏览", "这个", "当前", "这个网"].contains(brand), !brands.contains(brand) {
+                        brands.append(brand)
+                    }
                 }
             }
         }
-        // 提取“去/打开/看下 + XX官网”中的中文品牌名。
-        if let regex = try? NSRegularExpression(pattern: #"(?:去|打开|进|看下|看看|查下|访问)\s*([\u4e00-\u9fff]{2,6})(?:官网|网站|主页|商城)"#) {
-            let ns = lower as NSString
-            for match in regex.matches(in: lower, range: NSRange(location: 0, length: ns.length)) where match.numberOfRanges > 1 {
-                let brand = ns.substring(with: match.range(at: 1))
-                if !["谷歌", "浏览", "这个", "当前", "这个网"].contains(brand) {
-                    tokens.append(brand)
-                }
-            }
-        }
-        return tokens
+        return MentionedSiteSpec(domains: domains, brands: brands)
+    }
+
+    /// 提取请求中显式点名的网站/品牌英文词或中文常见词（兼容既有调用点）。
+    static func extractMentionedSiteTokens(from request: String) -> [String] {
+        let spec = extractMentionedSiteSpec(from: request)
+        return spec.domains + spec.brands
     }
 
     /// 将导航子目标从复合请求中剥离出来（只负责把浏览器带到目标网页/产品列表，不让规划器去碰备忘录）。
@@ -198,6 +291,9 @@ public enum WebResearchToNotesPipeline: Sendable {
         onStatus: (@Sendable (String) async -> Void)? = nil,
         navigateToTargetPage: (@Sendable (String) async -> WebNavigationOutcome)? = nil,
         readActiveBrowser: (@Sendable () async -> PageContentSnapshot?)? = nil,
+        scrollCollectPage: (@Sendable (PageContentSnapshot) async -> PageContentSnapshot?)? = nil,
+        fetchPublicWeb: (@Sendable (String) async -> PageContentSnapshot?)? = nil,
+        isExecutionStillAuthorized: (@Sendable () async -> Bool)? = nil,
         writeNotes: (@Sendable (String) async -> WriteResult)? = nil
     ) async -> Outcome {
         let zh = locale.lowercased().hasPrefix("zh")
@@ -284,10 +380,23 @@ public enum WebResearchToNotesPipeline: Sendable {
             }
         }
 
-        // 2. 将目标浏览器切到前台展示，让用户亲眼看到正在采集的网页并触发前台平滑滚屏刷出懒加载内容。
+        // 2. 将目标浏览器切到前台展示，触发前台滚屏采集；若滚动途中同浏览器切标签页导致返回 nil，立即终止并丢弃混合结果！
         await onStatus?(zh ? "正在切到浏览器并采集网页内容…" : "Bringing browser to front and collecting content…")
         var axSnapshot: PageContentSnapshot?
-        if let readActiveBrowser {
+        var scrollAbortedByPageChange = false
+        if let scrollCollectPage {
+            guard let seed = initialBrowser else {
+                return Outcome(
+                    status: .failed, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: 0, writtenChars: 0,
+                    message: zh ? "未检测到可读取的浏览器网页，请先打开目标网页。" : "No readable browser webpage found."
+                )
+            }
+            if let collected = await scrollCollectPage(seed) {
+                axSnapshot = collected
+            } else {
+                scrollAbortedByPageChange = true
+            }
+        } else if let readActiveBrowser {
             if let initialBrowser {
                 axSnapshot = initialBrowser
             } else {
@@ -299,18 +408,37 @@ public enum WebResearchToNotesPipeline: Sendable {
                 AXPageContentReader.isBrowserBundleID(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
             }
             if frontIsBrowser {
-                axSnapshot = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 5)
-                // 若页面刚点击跳转尚未渲染完全，再等 1.5 秒补采一次。
-                if (axSnapshot?.text.count ?? 0) < 2_500 {
-                    try? await Task.sleep(for: .milliseconds(1_500))
-                    if let retrySnap = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 5),
-                       retrySnap.text.count > (axSnapshot?.text.count ?? 0) {
-                        axSnapshot = retrySnap
+                if let scrolled = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 5) {
+                    axSnapshot = scrolled
+                    // 若页面刚点击跳转尚未渲染完全，再等 1.5 秒补采一次（同样校验同页身份）。
+                    if scrolled.text.count < 2_500 {
+                        try? await Task.sleep(for: .milliseconds(1_500))
+                        if let retrySnap = await AXPageContentReader.readFrontPageWithScrolling(maxCharacters: 14_000, maxScrollSteps: 5) {
+                            if AXPageContentReader.samePageIdentity(scrolled, retrySnap),
+                               retrySnap.text.count > scrolled.text.count {
+                                axSnapshot = retrySnap
+                            } else if !AXPageContentReader.samePageIdentity(scrolled, retrySnap) {
+                                axSnapshot = nil
+                                scrollAbortedByPageChange = true
+                            }
+                        } else {
+                            axSnapshot = nil
+                            scrollAbortedByPageChange = true
+                        }
                     }
+                } else {
+                    scrollAbortedByPageChange = true
                 }
             } else {
                 axSnapshot = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000)
             }
+        }
+        if scrollAbortedByPageChange {
+            return Outcome(
+                status: .failed, succeeded: false, pageTitle: initialBrowser?.title ?? "", pageURL: initialBrowser?.url,
+                sourceChars: 0, writtenChars: 0,
+                message: zh ? "采集期间检测到切换了浏览器标签页或窗口，已丢弃混合内容并停止写入。" : "Browser tab or window changed during collection; discarded mixed content and aborted."
+            )
         }
         guard let baseSnap = axSnapshot ?? initialBrowser else {
             return Outcome(
@@ -318,7 +446,7 @@ public enum WebResearchToNotesPipeline: Sendable {
                 message: zh ? "未检测到可读取的浏览器网页，请先打开目标网页。" : "No readable browser webpage found."
             )
         }
-        // 采集后最后一次校验来源与请求目标一致，彻底杜绝采集途中切回旧标签页后继续送给模型。
+        // 采集后最后一次校验来源与请求目标一致，彻底杜绝采集途中切回旧标签页或落入搜索页后继续送给模型。
         if needsBrowserNavigationFirst(request: request, currentPage: baseSnap) {
             return Outcome(
                 status: .failed, succeeded: false, pageTitle: baseSnap.title, pageURL: baseSnap.url,
@@ -329,11 +457,22 @@ public enum WebResearchToNotesPipeline: Sendable {
 
         var htmlText: String?
         var finalTitle = baseSnap.title
-        if readActiveBrowser == nil,
-           let url = baseSnap.url,
-           let fetched = await AXPageContentReader.fetchPublicWebPage(urlString: url, maxCharacters: 14_000) {
-            htmlText = fetched.text
-            if finalTitle.isEmpty { finalTitle = fetched.title }
+        if let url = baseSnap.url {
+            let fetched: PageContentSnapshot?
+            if let fetchPublicWeb {
+                fetched = await fetchPublicWeb(url)
+            } else if readActiveBrowser == nil && scrollCollectPage == nil {
+                fetched = await AXPageContentReader.fetchPublicWebPage(urlString: url, maxCharacters: 14_000)
+            } else {
+                fetched = nil
+            }
+            // 合并网页补采内容前必须核实最终重定向 URL 仍与当前页同源，绝不混入跳转到第三方站点的异源正文！
+            if let fetched,
+               AXPageContentReader.sameOriginHost(urlA: url, urlB: fetched.url),
+               !needsBrowserNavigationFirst(request: request, currentPage: fetched) {
+                htmlText = fetched.text
+                if finalTitle.isEmpty { finalTitle = fetched.title }
+            }
         }
         let mergedText = mergePageTexts(axText: baseSnap.text, htmlText: htmlText, maxCharacters: 14_000)
         let fullSnapshot = PageContentSnapshot(
@@ -378,7 +517,8 @@ public enum WebResearchToNotesPipeline: Sendable {
         }
 
         // 4. 自动打开 Apple 备忘录（重建主窗口）→ 新建笔记 → 一次性完整粘贴并回读验证。
-        if Task.isCancelled {
+        let stillAuthorized = await isExecutionStillAuthorized?() ?? true
+        if Task.isCancelled || !stillAuthorized {
             return Outcome(
                 status: .cancelled, succeeded: false, pageTitle: fullSnapshot.title, pageURL: fullSnapshot.url,
                 sourceChars: fullSnapshot.text.count, writtenChars: 0,
@@ -661,8 +801,8 @@ public enum WebResearchToNotesPipeline: Sendable {
         try? await Task.sleep(for: .milliseconds(120))
         if Task.isCancelled { return .cancelled }
 
-        // 2. 写剪贴板前先做多类型快照备份，并在同一主线程原子确认未取消、目标正文仍聚焦且值可读。
-        let pastePrep = await MainActor.run { () -> (ok: Bool, snapshot: AXTextInserter.ClipboardSnapshot?, ourChangeCount: Int) in
+        // 2. 写剪贴板前使用共用保护逻辑：若原剪贴板含不可完整备份的格式则绝不清空改写，并原子确认未取消、目标正文聚焦可读。
+        let pastePrep = await MainActor.run { () -> (ok: Bool, incompleteClipboard: Bool, snapshot: AXTextInserter.ClipboardSnapshot?, ourChangeCount: Int) in
             let currentIdentity = readNotesBodyIdentity(pid: pid)
             let focusedHash = readFocusedElementHash(pid: pid)
             guard canSendPasteToNotes(
@@ -675,15 +815,19 @@ public enum WebResearchToNotesPipeline: Sendable {
                 currentIdentity: currentIdentity,
                 actualFocusedElementHash: focusedHash
             ) else {
-                return (false, nil, 0)
+                return (false, false, nil, 0)
             }
             let pb = NSPasteboard.general
-            let snapshot = AXTextInserter.ClipboardSnapshot.capture(from: pb)
-            pb.clearContents()
-            pb.setString(text, forType: .string)
-            return (true, snapshot, pb.changeCount)
+            guard let prepared = AXTextInserter.ClipboardSnapshot.prepareTemporaryWrite(text, on: pb) else {
+                return (false, true, nil, 0)
+            }
+            return (true, false, prepared.snapshot, prepared.changeCount)
         }
         guard pastePrep.ok else {
+            if pastePrep.incompleteClipboard {
+                ShortcutTrace.log("web-pipeline notes abort before clipboard: incomplete clipboard snapshot protected")
+                return .failed(reason: "当前剪贴板含不可完整备份的格式，已保护原剪贴板未执行粘贴")
+            }
             ShortcutTrace.log("web-pipeline notes abort before clipboard: target unfocused/changed/unreadable")
             return .failed(reason: "粘贴前备忘录正文失焦、值不可读或目标已切换")
         }

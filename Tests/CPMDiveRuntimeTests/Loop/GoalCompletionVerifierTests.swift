@@ -346,10 +346,203 @@ struct GoalCompletionVerifierTests {
         let activeGen = await control.beginNewUserSession()
         await control.markUserTakeover()
         #expect(await control.pausedByTakeover == true)
+        let reconnectGen = await control.beginDisconnectReconnect()
+        #expect(reconnectGen == activeGen)
         #expect(await control.shouldProceedReconnect(expectedGeneration: activeGen) == true)
         #expect(await control.pausedByTakeover == true)
         await control.markExplicitResume()
         #expect(await control.pausedByTakeover == false)
+    }
+
+    @Test func stopWhileReconnectingOverlayIsBlockedProducesZeroNewConnections() async {
+        // 第五轮 P1·02：模拟浮窗阻塞在显示“重连中”，在此期间用户调用停止，释放浮窗并推进等待，断言新连接次数严格为 0。
+        let control = MiniCPMConnectionControl()
+        _ = await control.beginNewUserSession()
+        guard let reconnectGen = await control.beginDisconnectReconnect() else {
+            Issue.record("Expected reconnect generation")
+            return
+        }
+        actor OverlayGate {
+            var shown = false
+            var continuation: CheckedContinuation<Void, Never>?
+            func waitUntilReleased() async {
+                shown = true
+                await withCheckedContinuation { continuation = $0 }
+            }
+            func release() {
+                continuation?.resume()
+                continuation = nil
+            }
+        }
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _value = 0
+            var value: Int { lock.withLock { _value } }
+            func inc() { lock.withLock { _value += 1 } }
+        }
+        let gate = OverlayGate()
+        let newConnections = Counter()
+
+        let flowTask = Task {
+            await control.runReconnectFlow(
+                expectedGeneration: reconnectGen,
+                showReconnectingOverlay: { await gate.waitUntilReleased() },
+                waitBeforeReconnect: { /* 可控零延迟模拟推进 600ms */ },
+                connect: { newConnections.inc() }
+            )
+        }
+        for _ in 0..<2_000 {
+            if await gate.shown { break }
+            await Task.yield()
+        }
+        #expect(await gate.shown == true)
+        // 模拟在重连浮窗显示阻塞期触发真实停止条件（isReconnecting == true）
+        #expect(await control.isReconnecting == true)
+        _ = await control.markUserStopped()
+        await gate.release()
+        await flowTask.value
+        #expect(newConnections.value == 0)
+        #expect(await control.isReconnecting == false)
+    }
+
+    @Test func busySecondTaskDoesNotClearFirstTaskCancellationHandle() async {
+        // 第五轮 P1·03：卡住任务 A，断线重连后提交任务 B；B 因 busy 返回并只注销 B 自身；
+        // 随后点击停止取消全部活动任务，释放 A，断言 A 被取消、不再具备写入资格、不显示成功、重放仍为 cancelled。
+        let registry = MiniCPMTaskRegistry()
+        let cancels = MiniCPMTaskCancellationStore()
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _v = false
+            var value: Bool { lock.withLock { _v } }
+            func set() { lock.withLock { _v = true } }
+        }
+
+        guard case let .startNew(idA, tokA) = await registry.begin(kind: .webResearch, resumeTaskID: nil) else {
+            Issue.record("Expected startNew for A"); return
+        }
+        let cancelledA = Flag()
+        await cancels.register(taskID: idA, executionToken: tokA) { cancelledA.set() }
+
+        // 断线重连后提交 B，B 返回忙碌并注销自身，绝不破坏 A 的取消引用！
+        guard case let .startNew(idB, tokB) = await registry.begin(kind: .webResearch, resumeTaskID: nil) else {
+            Issue.record("Expected startNew for B"); return
+        }
+        await cancels.register(taskID: idB, executionToken: tokB) {}
+        await cancels.unregister(taskID: idB, executionToken: tokB)
+        #expect(await cancels.activeCount == 1)
+
+        // 用户点击停止：取消所有活动任务 + 失效注册表全部活动项。
+        await cancels.cancelAll()
+        await registry.cancelAllActive()
+
+        #expect(cancelledA.value == true)
+        #expect(await registry.isActive(taskID: idA, executionToken: tokA) == false)
+        #expect(await registry.markTerminal(taskID: idA, executionToken: tokA, payload: ["status": "done"]) == false)
+        if case let .replayTerminal(_, payload) = await registry.begin(kind: .webResearch, resumeTaskID: idA) {
+            #expect(payload["status"] == "cancelled")
+        } else {
+            Issue.record("Expected cancelled replay for A")
+        }
+    }
+
+    @Test func interruptingDuringWebNavigationEmitsSingleParentOutcomeAndAllowsNextTurn() async {
+        // 第五轮 P2·06：导航中途触发外部中断停止，验证父任务不漏发终态且仅产生 1 次正确终态；
+        // 紧接着发起第二个正常请求，验证第二个父任务也严格产生 1 次正确终态。
+        actor NavBlocker {
+            var entered = false
+            var continuation: CheckedContinuation<Void, Never>?
+            func block() async {
+                entered = true
+                await withCheckedContinuation { continuation = $0 }
+            }
+            func release() {
+                continuation?.resume()
+                continuation = nil
+            }
+        }
+        let blocker = NavBlocker()
+        let openStep = LoopTestFixtures.step(.openApplication(name: "Google Chrome"), origin: .fastPath)
+        final class TurnCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _n = 0
+            func next() -> Int { lock.withLock { _n += 1; return _n } }
+        }
+        let routerCalls = TurnCounter()
+        let router = FakeTurnRouter { _, _ in
+            if routerCalls.next() == 1 {
+                await blocker.block()
+            }
+            return .local(steps: [openStep])
+        }
+        let coordinator = SessionCoordinator(dependencies: .init(
+            router: router,
+            gate: FakeStepGate(),
+            executor: FakeStepExecutor(),
+            observer: FakeObserver(),
+            voice: FakeVoiceIO(),
+            overlay: LoopFakeOverlay(),
+            journal: ActionJournal(),
+            eventBus: EventBus(),
+            webResearchHandler: { request, _, navigate in
+                if request.contains("第一个") {
+                    _ = await navigate("打开谷歌浏览器进入Aqara官网")
+                    return DedicatedTaskResult(outcome: .completed, message: "ok")
+                }
+                return DedicatedTaskResult(outcome: .completed, message: "second ok")
+            }
+        ))
+
+        let timingStream = await coordinator.subscribeTiming()
+        actor Collector {
+            var finishes: [LoopTimingEvent] = []
+            func add(_ e: LoopTimingEvent) { finishes.append(e) }
+        }
+        let collector = Collector()
+        let listener = Task {
+            for await event in timingStream where event.stage == .turnFinished {
+                await collector.add(event)
+            }
+        }
+
+        await coordinator.start(monitorVoice: false)
+        let t1 = Transcript(
+            id: UUID(), text: "第一个：去Aqara官网整理到备忘录", isFinal: true, locale: "zh-CN",
+            confidence: 1, startedAt: Date(), updatedAt: Date(),
+            providerID: FastPathEngine.typedProviderID, origin: .typed
+        )
+        let turn1Task = Task { await coordinator.runTurn(transcript: t1) }
+        for _ in 0..<4_000 {
+            if await blocker.entered { break }
+            await Task.yield()
+        }
+        #expect(await blocker.entered == true)
+        let interruptTask = Task { await coordinator.interrupt(source: .ui) }
+        for _ in 0..<20 { await Task.yield() }
+        await blocker.release()
+        await interruptTask.value
+        await turn1Task.value
+        for _ in 0..<40 { await Task.yield() }
+
+        let finishesAfterFirst = await collector.finishes
+        #expect(finishesAfterFirst.count == 1)
+        #expect(await coordinator.lastTurnOutcome == .cancelled)
+
+        // 紧接着发起第二个新请求，必须也准确且仅产出 1 次终态（总计 2 次，彼此不同 turnID）。
+        let t2 = Transcript(
+            id: UUID(), text: "第二个：整理当前页到备忘录", isFinal: true, locale: "zh-CN",
+            confidence: 1, startedAt: Date(), updatedAt: Date(),
+            providerID: FastPathEngine.typedProviderID, origin: .typed
+        )
+        await coordinator.runTurn(transcript: t2)
+        for _ in 0..<40 { await Task.yield() }
+
+        let finishesAfterSecond = await collector.finishes
+        #expect(finishesAfterSecond.count == 2)
+        #expect(finishesAfterSecond[0].turnID != finishesAfterSecond[1].turnID)
+        #expect(await coordinator.lastTurnOutcome == .completed)
+
+        listener.cancel()
+        await coordinator.stop()
     }
 
     @Test func webResearchNavigationSubTurnDoesNotFinishOuterTurnPrematurely() async {

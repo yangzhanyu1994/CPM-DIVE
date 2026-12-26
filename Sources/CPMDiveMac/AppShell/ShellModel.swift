@@ -31,6 +31,7 @@ public final class ShellModel {
     var claudeState: ClaudeCodeSubscriptionModel.State?
     let defaults: UserDefaults
     private let shortcut: GlobalShortcut
+    private let realtimeShortcut: GlobalShortcut?
     private let runDemo: @MainActor (String) async -> CalculatorDemoResult
     private let onMute: @MainActor (Bool) -> Void
     private let appleSpeechAssets: AppleSpeechAssets
@@ -81,6 +82,10 @@ public final class ShellModel {
     var shortcutDraft = "Option+Space"
     var shortcutPressed: Bool { shortcut.feedback.pressed }
     var shortcutRegistered: Bool { shortcut.value == state.globalShortcut }
+    var realtimeShortcutRegistered: Bool {
+        guard let realtimeShortcut else { return false }
+        return realtimeShortcut.value == minicpmSettings.shortcut
+    }
     var canContinue: Bool {
         switch state.currentStep {
         case .welcome: return true
@@ -101,6 +106,7 @@ public final class ShellModel {
     public init(permissions: any PermissionsProvider, hardware: any HardwareProfileProvider,
                 secrets: any SecretStore, transport: any HTTPTransport,
                 factories: PlatformProviderFactories, shortcut: GlobalShortcut,
+                realtimeShortcut: GlobalShortcut? = nil,
                 store: ConfigurationStore = .init(), progress: OnboardingStateStore? = .init(),
                 defaults: UserDefaults = .standard, parakeetManager: ParakeetModelManager = .init(),
                 appleSpeechAssets: AppleSpeechAssets = .system,
@@ -113,6 +119,7 @@ public final class ShellModel {
         self.secrets = secrets
         modelTransport = transport
         self.shortcut = shortcut
+        self.realtimeShortcut = realtimeShortcut
         self.store = store
         self.defaults = defaults
         claudeState = ClaudeCodeRiskConsent(defaults: defaults).isAccepted ? nil : .riskNotAccepted
@@ -165,6 +172,7 @@ public final class ShellModel {
                     ShortcutTrace.log("load: shortcut not registered: \(ShortcutTrace.describe(error))", level: .error)
                     notice = ShortcutHelp.notRegistered(state.globalShortcut, error: error)
                 }
+                registerRealtimeShortcutQuietly(minicpmSettings.shortcut)
             } else {
                 ShortcutTrace.log("load: shortcut not registered: onboarding before the shortcut step", level: .warning)
             }
@@ -430,6 +438,42 @@ public final class ShellModel {
     /// The shortcut recorder holds the hot key while it listens, so ⌥Espaço does not start a session.
     func suspendShortcut() { shortcut.suspend() }
     func resumeShortcut() throws { try shortcut.resume() }
+
+    func suspendRealtimeShortcut() { realtimeShortcut?.suspend() }
+    func resumeRealtimeShortcut() throws { try realtimeShortcut?.resume() }
+
+    private func registerRealtimeShortcutQuietly(_ raw: String) {
+        guard let realtimeShortcut else { return }
+        let spelled = GlobalShortcut.spelling(raw)
+        if let mainCombo = try? GlobalShortcut.Combination(state.globalShortcut),
+           let liveCombo = try? GlobalShortcut.Combination(spelled),
+           mainCombo == liveCombo {
+            ShortcutTrace.log("realtime shortcut skipped: conflicts with main shortcut", level: .warning)
+            return
+        }
+        do {
+            try realtimeShortcut.register(spelled)
+        } catch {
+            ShortcutTrace.log("realtime shortcut not registered: \(ShortcutTrace.describe(error))", level: .warning)
+        }
+    }
+
+    func applyRealtimeShortcut(_ raw: String) async throws {
+        let spelled = GlobalShortcut.spelling(raw)
+        if let mainCombo = try? GlobalShortcut.Combination(state.globalShortcut),
+           let liveCombo = try? GlobalShortcut.Combination(spelled),
+           mainCombo == liveCombo {
+            throw GlobalShortcut.ShortcutError.unavailable
+        }
+        if let realtimeShortcut {
+            try realtimeShortcut.register(spelled)
+        }
+        var updated = MiniCPMRealtimeSettings.load(from: defaults)
+        updated.shortcut = spelled
+        updated.save(to: defaults)
+        await refreshMiniCPM()
+        notice = appText("Atalho da conversa em tempo real ativo.", "Realtime conversation shortcut on.", chinese: "实时对话快捷键已生效。")
+    }
 
     func applyShortcut() async throws {
         let prior = shortcut.value
@@ -781,6 +825,7 @@ public final class ShellModel {
         do {
             _ = try settings.validatedEndpoint()
             settings.save(to: defaults)
+            registerRealtimeShortcutQuietly(settings.shortcut)
             let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 try await secrets.setSecret(Secret(trimmed), for: MiniCPMRealtimeSettings.secretRef)

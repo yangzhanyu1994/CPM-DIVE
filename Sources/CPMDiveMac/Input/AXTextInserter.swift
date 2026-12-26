@@ -133,6 +133,16 @@ public final class AXTextInserter: TextInserter, Sendable {
         return value as? String
     }
 
+    private static func selectedRange(_ element: AXUIElement) -> NSRange? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var cfRange = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(unsafeDowncast(value, to: AXValue.self), .cfRange, &cfRange),
+              cfRange.location >= 0, cfRange.length >= 0 else { return nil }
+        return NSRange(location: cfRange.location, length: cfRange.length)
+    }
+
     /// Reads the currently selected text in the frontmost external application, if any.
     /// Never reads password fields, password managers, or Versailles itself, and caps length for prompt safety.
     public static func readSelectedTextInFrontApp(maxCharacters: Int = 4_000) -> String? {
@@ -225,6 +235,28 @@ public final class AXTextInserter: TextInserter, Sendable {
             }
             pasteboard.writeObjects(restoredItems)
         }
+
+        /// 共用的安全临时剪贴板写入（供 `AXTextInserter` 与备忘录管道共同调用）：
+        /// 若现有剪贴板非空且快照不完整（存在不可读取的格式），绝不清空或改动原剪贴板，直接返回 `nil`；
+        /// 若写入临时文本失败，立即还原原剪贴板并返回 `nil`。
+        @MainActor
+        public static func prepareTemporaryWrite(
+            _ text: String,
+            on pasteboard: NSPasteboard,
+            overrideSnapshot: ClipboardSnapshot? = nil
+        ) -> (snapshot: ClipboardSnapshot, changeCount: Int)? {
+            let snapshot = overrideSnapshot ?? capture(from: pasteboard)
+            let hasExistingItems = !(pasteboard.pasteboardItems ?? []).isEmpty
+            if !snapshot.isComplete && hasExistingItems {
+                return nil
+            }
+            pasteboard.clearContents()
+            guard pasteboard.setString(text, forType: .string) else {
+                snapshot.restore(to: pasteboard)
+                return nil
+            }
+            return (snapshot, pasteboard.changeCount)
+        }
     }
 
     /// 直接光标写入的详细结果：区分已核实写入、未核实（目标控件不支持回读）与失败。
@@ -268,6 +300,7 @@ public final class AXTextInserter: TextInserter, Sendable {
         var focusedElement: AXUIElement?
         var beforeValue: String?
         var beforeSelectedText: String?
+        var beforeSelectedRange: NSRange?
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
            let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
@@ -276,6 +309,7 @@ public final class AXTextInserter: TextInserter, Sendable {
             AXUIElementSetMessagingTimeout(focused, 0.15)
             beforeValue = string(focused, kAXValueAttribute)
             beforeSelectedText = string(focused, kAXSelectedTextAttribute)
+            beforeSelectedRange = Self.selectedRange(focused)
             let refusal = AXTextInsertionPolicy.refusal(
                 bundleID: bundleID,
                 role: string(focused, kAXRoleAttribute),
@@ -289,10 +323,11 @@ public final class AXTextInserter: TextInserter, Sendable {
                 if AXUIElementIsAttributeSettable(focused, kAXSelectedTextAttribute as CFString, &settable) == .success,
                    settable.boolValue,
                    AXUIElementSetAttributeValue(focused, kAXSelectedTextAttribute as CFString, text as CFString) == .success {
-                    // 结合原文本、原选区与完整插入文本校验结果，避免仅检前 24 字漏掉中段截断。
+                    // 按精确选区位置与完整预期正文核验，防止错位替换被误判成功。
                     if let afterValue = string(focused, kAXValueAttribute) {
                         return Self.verifyDirectValueChange(
                             before: beforeValue,
+                            selectedRange: beforeSelectedRange,
                             selectedText: beforeSelectedText,
                             after: afterValue,
                             insertedText: text
@@ -320,14 +355,12 @@ public final class AXTextInserter: TextInserter, Sendable {
             return .failed
         }
         let pasteboard = NSPasteboard.general
-        let snapshot = ClipboardSnapshot.capture(from: pasteboard)
-        if !snapshot.isComplete, !(pasteboard.pasteboardItems ?? []).isEmpty {
-            // 原剪贴板包含不可无损备份的格式，拒绝在回退路径中覆盖用户剪贴板。
+        guard let prepared = ClipboardSnapshot.prepareTemporaryWrite(text, on: pasteboard) else {
+            // 原剪贴板包含不可无损备份的格式或写入失败，拒绝覆盖用户剪贴板。
             return .failed
         }
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        let ourChangeCount = pasteboard.changeCount
+        let snapshot = prepared.snapshot
+        let ourChangeCount = prepared.changeCount
         guard matchesFrontTarget(),
               pasteboard.changeCount == ourChangeCount,
               let source = CGEventSource(stateID: .combinedSessionState),
@@ -351,6 +384,7 @@ public final class AXTextInserter: TextInserter, Sendable {
             if let afterValue = string(focusedElement, kAXValueAttribute) {
                 outcome = Self.verifyDirectValueChange(
                     before: beforeValue,
+                    selectedRange: beforeSelectedRange,
                     selectedText: beforeSelectedText,
                     after: afterValue,
                     insertedText: text
@@ -371,10 +405,13 @@ public final class AXTextInserter: TextInserter, Sendable {
         return outcome
     }
 
-    /// 核对直接写入/选区替换后的完整文本变化：
-    /// 结合原文本、原选区与完整预期插入文本比对，彻底解决“仅查前 24 字漏掉中段截断/重复粘贴”以及“等长替换误报失败”。
+    /// 核对直接写入/选区替换后的完整文本变化（第五轮 P2-7 加强）：
+    /// 1. 优先使用精确 `selectedRange` 构造唯一预期正文 `before.replacingCharacters(in: range, with: inserted)`；
+    /// 2. 若无 `selectedRange` 但有唯一匹配的 `selectedText`，按唯一位置构造预期正文（如原文“甲乙丙”选“乙”替“新”只能是“甲新丙”，“新乙丙”必拒！）；
+    /// 3. 选区位置未知且结果有歧义时返回 `.unverified`，绝不把错位替换判成成功。
     public static func verifyDirectValueChange(
         before: String?,
+        selectedRange: NSRange? = nil,
         selectedText: String? = nil,
         after: String,
         insertedText: String
@@ -387,21 +424,45 @@ public final class AXTextInserter: TextInserter, Sendable {
             if normAfter == normBefore {
                 return .failed
             }
+            if let range = selectedRange {
+                let nsBefore = normBefore as NSString
+                guard range.location >= 0, range.length >= 0,
+                      range.location + range.length <= nsBefore.length else {
+                    return .unverified
+                }
+                let expected = nsBefore.replacingCharacters(in: range, with: normInserted)
+                return normAfter == expected ? .inserted : .unverified
+            }
+            if let selectedText, !selectedText.isEmpty {
+                let normSelected = selectedText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                let nsBefore = normBefore as NSString
+                let firstRange = nsBefore.range(of: normSelected)
+                guard firstRange.location != NSNotFound else { return .unverified }
+                let searchTailStart = firstRange.location + firstRange.length
+                let secondRange = nsBefore.range(
+                    of: normSelected,
+                    options: [],
+                    range: NSRange(location: searchTailStart, length: max(0, nsBefore.length - searchTailStart))
+                )
+                // 原选区在原文中出现多次且未读到精确位置时存在歧义，fail-closed 返回 .unverified。
+                guard secondRange.location == NSNotFound else { return .unverified }
+                let expected = nsBefore.replacingCharacters(in: firstRange, with: normInserted)
+                return normAfter == expected ? .inserted : .unverified
+            }
             guard normAfter.contains(normInserted) else {
                 return .unverified
             }
-            if let selectedText {
-                let normSelected = selectedText.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-                let expectedCount = normBefore.count - normSelected.count + normInserted.count
-                return normAfter.count == expectedCount ? .inserted : .unverified
-            }
-            // 未读到选区时，允许纯追加（before + inserted）或整段替换（after == inserted），拒绝明显截断或重复粘贴。
-            if normAfter == normInserted || normAfter.count == normBefore.count + normInserted.count {
+            // 无选区且为整段替换（例如全选替换）或纯插入（无删改，长度恰好相加）。
+            if normAfter == normInserted {
                 return .inserted
             }
-            // 部分选区替换场景：after 长度不能小于 inserted，也不应超过 before + inserted。
-            if normAfter.count > normInserted.count && normAfter.count < normBefore.count + normInserted.count {
-                return .inserted
+            if normAfter.count == normBefore.count + normInserted.count,
+               let range = normAfter.range(of: normInserted) {
+                var stripped = normAfter
+                stripped.removeSubrange(range)
+                if stripped == normBefore {
+                    return .inserted
+                }
             }
             return .unverified
         }

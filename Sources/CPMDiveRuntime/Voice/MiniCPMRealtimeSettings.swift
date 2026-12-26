@@ -10,27 +10,44 @@ public struct MiniCPMRealtimeSettings: Hashable, Sendable {
     public static let endpointKey = "Versailles.minicpmRealtime.endpoint"
     public static let maxSliceNumsKey = "Versailles.minicpmRealtime.maxSliceNums"
     public static let generateAudioKey = "Versailles.minicpmRealtime.generateAudio"
+    public static let shortcutKey = "Versailles.minicpmRealtime.shortcut"
+    public static let idleHangupSecondsKey = "Versailles.minicpmRealtime.idleHangupSeconds"
     public static let diagnosticKey = "Versailles.minicpmRealtime.diagnostic"
     public static let secretRef = SecretRef(name: "provider.minicpm-realtime.apiKey")
+
+    /// 实时对话默认独立快捷键（与主单次唤醒快捷键 `Option+Space` 分离，互不冲突）。
+    public static let defaultShortcut = "Option+Shift+Space"
+    /// 实时对话默认无语音输入自动挂断时长（秒）。
+    public static let defaultIdleHangupSeconds = 60
+    public static let idleHangupSecondsRange: ClosedRange<Int> = 15...600
 
     public var enabled: Bool
     public var mode: MiniCPMRealtimeMode
     public var endpoint: String
     public var maxSliceNums: Int
     public var generateAudio: Bool
+    /// 实时对话专用全局快捷键（独立于主单次唤醒快捷键）。
+    public var shortcut: String
+    /// 实时对话连续无语音输入自动挂断秒数（默认 60 秒）。
+    public var idleHangupSeconds: Int
 
     public init(
         enabled: Bool = false,
         mode: MiniCPMRealtimeMode = .omni,
         endpoint: String = MiniCPMRealtimeProtocol.officialEndpoint,
         maxSliceNums: Int = MiniCPMRealtimeProtocol.defaultMaxSliceNums,
-        generateAudio: Bool = true
+        generateAudio: Bool = true,
+        shortcut: String = MiniCPMRealtimeSettings.defaultShortcut,
+        idleHangupSeconds: Int = MiniCPMRealtimeSettings.defaultIdleHangupSeconds
     ) {
         self.enabled = enabled
         self.mode = mode
         self.endpoint = endpoint
         self.maxSliceNums = min(4, max(1, maxSliceNums))
         self.generateAudio = generateAudio
+        let trimmedShortcut = shortcut.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.shortcut = trimmedShortcut.isEmpty ? Self.defaultShortcut : trimmedShortcut
+        self.idleHangupSeconds = min(Self.idleHangupSecondsRange.upperBound, max(Self.idleHangupSecondsRange.lowerBound, idleHangupSeconds))
     }
 
     public static func load(from defaults: UserDefaults = .standard) -> MiniCPMRealtimeSettings {
@@ -39,12 +56,16 @@ public struct MiniCPMRealtimeSettings: Hashable, Sendable {
         let endpoint = defaults.string(forKey: endpointKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let slices = defaults.object(forKey: maxSliceNumsKey) as? Int ?? MiniCPMRealtimeProtocol.defaultMaxSliceNums
         let generateAudio = defaults.object(forKey: generateAudioKey) as? Bool ?? true
+        let shortcut = defaults.string(forKey: shortcutKey) ?? defaultShortcut
+        let idleHangupSeconds = defaults.object(forKey: idleHangupSecondsKey) as? Int ?? defaultIdleHangupSeconds
         return MiniCPMRealtimeSettings(
             enabled: enabled,
             mode: mode,
             endpoint: (endpoint?.isEmpty == false) ? endpoint! : MiniCPMRealtimeProtocol.officialEndpoint,
             maxSliceNums: slices,
-            generateAudio: generateAudio
+            generateAudio: generateAudio,
+            shortcut: shortcut,
+            idleHangupSeconds: idleHangupSeconds
         )
     }
 
@@ -54,6 +75,8 @@ public struct MiniCPMRealtimeSettings: Hashable, Sendable {
         defaults.set(endpoint, forKey: Self.endpointKey)
         defaults.set(maxSliceNums, forKey: Self.maxSliceNumsKey)
         defaults.set(generateAudio, forKey: Self.generateAudioKey)
+        defaults.set(shortcut, forKey: Self.shortcutKey)
+        defaults.set(idleHangupSeconds, forKey: Self.idleHangupSecondsKey)
     }
 
     public static func loadDiagnostic(from defaults: UserDefaults = .standard) -> String {

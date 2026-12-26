@@ -309,9 +309,10 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updated.isHidden = version == nil
         updated.representedObject = version
         if let version { updated.title = UpdateText().updated(version) }
+        let rtKey = app.realtimeShortcut.writtenValue ?? app.model.loadedMiniCPMSettings().shortcut
         minicpmItem.title = app.isMiniCPMLive
-            ? appText("Parar MiniCPM-o 5.5", "Stop MiniCPM-o 5.5", chinese: "停止 MiniCPM-o 5.5 对话")
-            : appText("Conversa MiniCPM-o 5.5", "MiniCPM-o 5.5 Live", chinese: "MiniCPM-o 5.5 实时对话")
+            ? appText("Parar MiniCPM-o 5.5 (\(rtKey))", "Stop MiniCPM-o 5.5 (\(rtKey))", chinese: "停止 MiniCPM-o 5.5 对话（\(rtKey)）")
+            : appText("Conversa MiniCPM-o 5.5 (\(rtKey))", "MiniCPM-o 5.5 Live (\(rtKey))", chinese: "MiniCPM-o 5.5 实时对话（\(rtKey)）")
         resumeControlItem.isHidden = !(app.isMiniCPMLive && app.isMiniCPMPausedByTakeover)
     }
 
@@ -325,11 +326,11 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ShortcutTrace.log("toggleListening demo=\(demo != nil) invoking=\(app.invoking) running=\(app.running) "
             + "configured=\(configured)")
         if demo != nil { stop(); return }
-        if app.invoking { app.toggleInvocation(); return }
+        if app.invoking { app.toggleInvocation(singleShot: true); return }
         if app.running { app.stop(); return }
         guard configured else { preferences(); return }
         app.model.notice = nil
-        app.toggleInvocation()
+        app.toggleInvocation(singleShot: true)
     }
 
     @objc private func typeCommand() {

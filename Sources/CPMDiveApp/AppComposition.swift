@@ -59,19 +59,22 @@ final class AppComposition {
     private var minicpmMonitorTask: Task<Void, Never>?
     private var minicpmStepLogTask: Task<Void, Never>?
     private var minicpmReconnectTask: Task<Void, Never>?
-    private var minicpmPipelineTask: Task<WebResearchToNotesPipeline.Outcome, Never>?
-    private var minicpmShellTask: Task<ShellTaskPipeline.Outcome, Never>?
+    /// 按 `(taskID, executionToken)` 独立登记所有后台管道任务的取消句柄（第五轮 P1-3），防止 B 的 busy 返回清空 A 的引用。
+    private let minicpmTaskCancels = MiniCPMTaskCancellationStore()
     /// 幂等任务注册表：先校验 `task_id`、原任务类型与执行代次再路由，杜绝过期 ID 重跑与停止后迟到回调改写终态。
     private let minicpmTaskRegistry = MiniCPMTaskRegistry()
-    /// 跨断线重连持久化的显式停止与人工接管状态机（等待重连期点停止 0 重连；接管后重连仍保持暂停）。
+    /// 跨断线重连持久化的显式停止、重连与人工接管状态机（浮窗显示期及等待重连期点停止均为 0 重连；接管后重连仍保持暂停）。
     private let minicpmConnectionControl = MiniCPMConnectionControl()
     /// 供菜单栏与浮窗展示“恢复桌面操控”明确入口的状态镜像。
     var isMiniCPMPausedByTakeover = false
     private var minicpmLive = false
+    private var minicpmReconnecting = false
     private var minicpmWakeClaimed = false
     private var minicpmUserStopped = false
     private var minicpmReconnectAttempts = 0
     private var minicpmConnectedAt: ContinuousClock.Instant?
+    /// 主快捷键唤起的单次任务标记：执行完本次任务即彻底结束，不自动弹出 60 秒追问窗口继续收音。
+    private var singleShotShortcut = false
     /// Agent test mode drives the panel itself and holds this while it runs.
     private var invocationPreparing = false
     /// Shortcut invocations: one preparation at a time, never stuck (see `InvocationGate`).
@@ -129,6 +132,10 @@ final class AppComposition {
         shortcut.phaseHandler = { [weak self] in self?.shortcutPhase($0) }
         return shortcut
     }()
+    /// 实时对话独立全局快捷键（默认 `Option+Shift+Space`），按下即切换开启或停止 MiniCPM-o 5.5 实时对话。
+    private(set) lazy var realtimeShortcut: GlobalShortcut = {
+        GlobalShortcut(action: { [weak self] in self?.toggleMiniCPMDirect() })
+    }()
     private var hold: ShortcutHold {
         get { opening.hold }
         set { opening.hold = newValue }
@@ -178,6 +185,7 @@ final class AppComposition {
         let model = ShellModel(
             permissions: permissions, hardware: MacHardwareProfileProvider(), secrets: secretStore,
             transport: httpTransport, factories: Self.factories, shortcut: shortcut,
+            realtimeShortcut: realtimeShortcut,
             runDemo: { [weak self] command in
                 guard let self else { return .actionDidNotRun }
                 _ = await self.run(.calculator(command))
@@ -270,7 +278,7 @@ final class AppComposition {
                 if overTyping {
                     listenInsteadOfTyping(holdToTalk: true)
                 } else {
-                    toggleInvocation(holdToTalk: true, practice: practises)
+                    toggleInvocation(holdToTalk: true, practice: practises, singleShot: !practises)
                 }
             case .answer:
                 ShortcutTrace.log("hold pressed: answering the question")
@@ -550,25 +558,21 @@ final class AppComposition {
 
     /// `said`: a request already heard with the shortcut held; no microphone opens for it.
     /// `practice`: the setup's spoken test. The same pill, microphone and voice, and only Calculator can open.
+    /// `singleShot`: 主快捷键唤起的单次任务——执行完即彻底结束，不进入实时对话也不自动打开追问窗口。
     func toggleInvocation(textOnly: Bool = false, holdToTalk: Bool = false, wake activation: WakeActivation? = nil,
-                          said: String? = nil, practice: Bool = false) {
+                          said: String? = nil, practice: Bool = false, singleShot: Bool = false) {
         // 开始新指令/打开输入框时立即收起唤醒追问小窗，防止同时出现两个浮窗。
         openMicrophone.hide()
         wake?.endWindow()
-        if minicpmLive {
-            ShortcutTrace.log("minicpm: shortcut while open, closing")
-            Task { await stopMiniCPM() }
+        if minicpmLive || minicpmReconnecting {
+            ShortcutTrace.log("minicpm: main shortcut pressed while realtime live; stopping realtime first")
+            Task { await stopMiniCPM(userInitiated: true) }
             if holdToTalk { hold.closed() }
             return
         }
         if let invocation, invocation.isActive {
             ShortcutTrace.log("invocation: shortcut while open, closing")
             invocation.shortcutPressed()
-            return
-        }
-        let minicpm = model.loadedMiniCPMSettings()
-        if minicpm.enabled, !textOnly, said == nil, !practice, voiceTest == nil {
-            startMiniCPM(settings: minicpm, holdToTalk: holdToTalk)
             return
         }
         guard !running, !invocationPreparing else {
@@ -581,6 +585,7 @@ final class AppComposition {
             if holdToTalk { hold.closed() }
             return
         }
+        singleShotShortcut = singleShot || (activation == nil && !practice)
         opening.begins(held: holdToTalk)
         let voiceSkipped = textOnly || model.state.selectedSpeechEngine == nil || model.state.skippedSteps.contains(.voice)
         // Called by voice with the request already said: its words are here and no microphone opens.
@@ -1175,7 +1180,11 @@ final class AppComposition {
         invocationWindow.hide()
         stateChanged(.idle)
         shortcut.revalidate()
-        wake?.requestEnded(madeRequest: OpenWindowAfter.follows(madeRequest: requestMade, isTest: practice, endedByThePerson: endedListening))
+        realtimeShortcut.revalidate()
+        // 主快捷键触发的是单次任务：执行完即彻底结束，不自动弹出追问窗口继续收音。
+        let keepEnded = endedListening || singleShotShortcut
+        singleShotShortcut = false
+        wake?.requestEnded(madeRequest: OpenWindowAfter.follows(madeRequest: requestMade, isTest: practice, endedByThePerson: keepEnded))
         if requestMade, !practice { notListening.aRequestEnded() }
         calledByVoice = false
         ShortcutTrace.log("invocation finished; back to idle")
@@ -1186,14 +1195,13 @@ final class AppComposition {
         openMicrophone.hide()
         wake?.endWindow()
         invocation?.cancel()
-        minicpmPipelineTask?.cancel()
-        minicpmPipelineTask = nil
-        minicpmShellTask?.cancel()
-        minicpmShellTask = nil
-        // 关键修补（第四轮 P1-1）：即便正处于断线 600ms 等待重连窗口（minicpmLive == false），
-        // 只要存在待重连任务或活动实时会话，点击停止必须立刻置位 userStopped 并取消重连！
-        if minicpmLive || minicpmReconnectTask != nil || minicpmSession != nil {
+        Task { await minicpmTaskCancels.cancelAll() }
+        // 关键修补（第五轮 P1-2）：无论实时会话在线、正在清理、正在显示“重连中”浮窗还是处于 600ms 等待重连窗口，
+        // 只要进入过实时/重连生命周期，点击停止立刻同步置位 userStopped 并清掉重连态，保证 0 新连接！
+        let hadRealtimeLifecycle = minicpmLive || minicpmReconnecting || minicpmReconnectTask != nil || minicpmSession != nil
+        if hadRealtimeLifecycle {
             minicpmUserStopped = true
+            minicpmReconnecting = false
             minicpmReconnectTask?.cancel()
             minicpmReconnectTask = nil
             Task { await stopMiniCPM(userInitiated: true) }
@@ -1203,7 +1211,7 @@ final class AppComposition {
         if let session {
             if running { stopping = true }
             interruption = Task { await session.interrupt(source: .ui) }
-        } else if !minicpmLive && minicpmReconnectTask == nil {
+        } else if !hadRealtimeLifecycle {
             Task { await overlay.hide() }
         }
     }
@@ -1370,9 +1378,13 @@ final class AppComposition {
     }
 
     func toggleMiniCPMDirect() {
-        if minicpmLive {
-            Task { await stopMiniCPM() }
+        if minicpmLive || minicpmReconnecting || minicpmReconnectTask != nil {
+            stop()
             return
+        }
+        guard model.ready, model.state.currentStep == .completed else { return }
+        if invocation?.isActive == true {
+            invocation?.cancel()
         }
         let settings = model.loadedMiniCPMSettings()
         startMiniCPM(settings: settings, holdToTalk: false)
@@ -1389,6 +1401,7 @@ final class AppComposition {
             return
         }
         minicpmLive = true
+        minicpmReconnecting = false
         if !isReconnect {
             minicpmUserStopped = false
             minicpmReconnectAttempts = 0
@@ -1691,6 +1704,7 @@ final class AppComposition {
                 )
                 let researchGenerator = (router as? TextGeneratorProviding)?.textGenerator
                 let taskRegistry = self.minicpmTaskRegistry
+                let taskCancels = self.minicpmTaskCancels
                 let connectionControl = self.minicpmConnectionControl
                 let tools = MiniCPMDesktopToolExecutor(
                     log: { ShortcutTrace.log($0) },
@@ -1749,6 +1763,7 @@ final class AppComposition {
                                 generator: generator,
                                 locale: locale,
                                 onStatus: { status in
+                                    guard await taskRegistry.isActive(taskID: taskID, executionToken: executionToken) else { return }
                                     await assembly.overlay.show(state: .acting, detail: "CPM DIVE · \(status)")
                                 },
                                 navigateToTargetPage: { navGoal in
@@ -1788,17 +1803,20 @@ final class AppComposition {
                                     case .noAction:
                                         return .failed("未执行导航操作")
                                     }
+                                },
+                                isExecutionStillAuthorized: {
+                                    await taskRegistry.isActive(taskID: taskID, executionToken: executionToken)
                                 }
                             )
                         }
-                        await MainActor.run { self?.minicpmPipelineTask = pipelineTask }
+                        await taskCancels.register(taskID: taskID, executionToken: executionToken) {
+                            pipelineTask.cancel()
+                        }
                         let outcome = await pipelineTask.value
-                        await MainActor.run { self?.minicpmPipelineTask = nil }
+                        await taskCancels.unregister(taskID: taskID, executionToken: executionToken)
                         let payload: [String: String]
                         switch outcome.status {
                         case .succeeded:
-                            await MainActor.run { self?.requestMade = true }
-                            await assembly.overlay.showAnswer(outcome.message, isComplete: true)
                             payload = [
                                 "task_id": taskID,
                                 "status": "done",
@@ -1807,14 +1825,12 @@ final class AppComposition {
                                 "written_chars": "\(outcome.writtenChars)",
                             ]
                         case .cancelled:
-                            await assembly.overlay.showAnswer(outcome.message, isComplete: true)
                             payload = [
                                 "task_id": taskID,
                                 "status": "cancelled",
                                 "message": outcome.message,
                             ]
                         case .unverified:
-                            await assembly.overlay.showAnswer(outcome.message, isComplete: true)
                             payload = [
                                 "task_id": taskID,
                                 "status": "unverified",
@@ -1823,17 +1839,27 @@ final class AppComposition {
                             ]
                         case .failed:
                             ShortcutTrace.log("minicpm web-pipeline did not finish reason=\(outcome.message)", level: .warning)
-                            await assembly.overlay.showAnswer(outcome.message, isComplete: true)
                             payload = [
                                 "task_id": taskID,
                                 "status": "failed",
                                 "message": outcome.message + " Do NOT retry automatically; tell the user directly.",
                             ]
                         }
-                        await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
-                        return Self.miniCPMToolJSON(payload)
+                        let accepted = await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
+                        if accepted {
+                            if outcome.status == .succeeded {
+                                await MainActor.run { self?.requestMade = true }
+                            }
+                            await assembly.overlay.showAnswer(outcome.message, isComplete: true)
+                            return Self.miniCPMToolJSON(payload)
+                        }
+                        return Self.miniCPMToolJSON([
+                            "task_id": taskID,
+                            "status": "cancelled",
+                            "message": "Task was stopped by the user; late result discarded.",
+                        ])
                     }
-                    // 分级受控终端执行器：单入口负责执行，只要命中即原地返回明确状态，绝不穿透到 runTurn 导致重复执行。
+                    // 分级受控终端执行器：单入口负责执行，按 `(taskID, executionToken)` 独立登记取消句柄。
                     if taskKind == .shell, let generator = researchGenerator {
                         let shellTask = Task {
                             await ShellTaskPipeline.run(
@@ -1843,14 +1869,15 @@ final class AppComposition {
                                 locale: locale
                             )
                         }
-                        await MainActor.run { self?.minicpmShellTask = shellTask }
+                        await taskCancels.register(taskID: taskID, executionToken: executionToken) {
+                            shellTask.cancel()
+                        }
                         let outcome = await shellTask.value
-                        await MainActor.run { self?.minicpmShellTask = nil }
+                        await taskCancels.unregister(taskID: taskID, executionToken: executionToken)
                         if outcome.status != .unmatched {
                             let payload: [String: String]
                             switch outcome.status {
                             case .succeeded:
-                                await MainActor.run { self?.requestMade = true }
                                 payload = ["task_id": taskID, "status": "done", "result": outcome.message]
                             case .blocked:
                                 payload = ["task_id": taskID, "status": "blocked", "message": outcome.message + " Do NOT retry automatically."]
@@ -1861,8 +1888,18 @@ final class AppComposition {
                             case .failed, .planFailed, .unmatched:
                                 payload = ["task_id": taskID, "status": "failed", "message": outcome.message + " Do NOT retry automatically."]
                             }
-                            await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
-                            return Self.miniCPMToolJSON(payload)
+                            let accepted = await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
+                            if accepted {
+                                if outcome.status == .succeeded {
+                                    await MainActor.run { self?.requestMade = true }
+                                }
+                                return Self.miniCPMToolJSON(payload)
+                            }
+                            return Self.miniCPMToolJSON([
+                                "task_id": taskID,
+                                "status": "cancelled",
+                                "message": "Task was stopped by the user; late result discarded.",
+                            ])
                         }
                     }
                     let effectiveRequest: String
@@ -2011,6 +2048,15 @@ final class AppComposition {
                         switch event {
                         case .connected:
                             self.minicpmConnectedAt = ContinuousClock.now
+                        case .idleTimedOut(let seconds):
+                            await self.stopMiniCPM(userInitiated: true)
+                            let notice = appText(
+                                "Sem voz por \(seconds) s. Conversa em tempo real encerrada.",
+                                "No voice for \(seconds)s. Realtime conversation ended.",
+                                chinese: "\(seconds) 秒无语音输入，已自动结束实时对话。"
+                            )
+                            await self.assembly.overlay.showAnswer(notice, isComplete: true)
+                            return
                         case .serverClosed(let reason):
                             await self.handleMiniCPMDisconnect(settings: settings, reason: "server_closed:\(reason)")
                             return
@@ -2049,13 +2095,19 @@ final class AppComposition {
     }
 
     /// 服务端达到单次实时会话上限或瞬时断开时，在用户未手动停止的前提下自动重连并保留人工接管暂停态。
+    /// 从断线第一时间起置位 `minicpmReconnecting` 并统一经 `minicpmConnectionControl.runReconnectFlow` 复核代次，
+    /// 彻底堵死“断线清理 → 显示重连浮窗 → 等待 600ms”全程任意瞬间点停止仍发起新连接的竞态窗口！
     private func handleMiniCPMDisconnect(settings: MiniCPMRealtimeSettings, reason: String) async {
         guard !minicpmUserStopped, !(await minicpmConnectionControl.userStopped) else { return }
+        minicpmReconnecting = true
+        guard let expectedGen = await minicpmConnectionControl.beginDisconnectReconnect() else {
+            minicpmReconnecting = false
+            return
+        }
         if let realtime = minicpmSession, await realtime.isDesktopPausedByTakeover {
             await minicpmConnectionControl.markUserTakeover()
             isMiniCPMPausedByTakeover = true
         }
-        let expectedGen = await minicpmConnectionControl.reconnectGeneration
         if let connectedAt = minicpmConnectedAt,
            ContinuousClock.now - connectedAt >= .seconds(10) {
             minicpmReconnectAttempts = 0
@@ -2064,8 +2116,15 @@ final class AppComposition {
         let attempt = minicpmReconnectAttempts + 1
         ShortcutTrace.log("minicpm disconnected reason=\(reason) attempt=\(attempt)/3")
         await stopMiniCPM(userInitiated: false)
-        guard !minicpmUserStopped, await minicpmConnectionControl.shouldProceedReconnect(expectedGeneration: expectedGen) else { return }
+        guard !minicpmUserStopped, minicpmReconnecting,
+              await minicpmConnectionControl.shouldProceedReconnect(expectedGeneration: expectedGen) else {
+            minicpmReconnecting = false
+            await minicpmConnectionControl.finishReconnect()
+            return
+        }
         guard attempt <= 3 else {
+            minicpmReconnecting = false
+            await minicpmConnectionControl.finishReconnect()
             let message: String
             if reason.contains("microphone") {
                 message = appText("Microfone interrompido no MiniCPM-o 5.5. Tente abrir novamente.",
@@ -2095,12 +2154,28 @@ final class AppComposition {
                              "MiniCPM-o 5.5 · Reconnecting…",
                              chinese: "MiniCPM-o 5.5 · 连接中断，正在重连…")
         }
-        await assembly.overlay.show(state: .thinking, detail: detail)
         minicpmReconnectTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(600))
-            guard !Task.isCancelled, let self, !self.minicpmUserStopped,
-                  await self.minicpmConnectionControl.shouldProceedReconnect(expectedGeneration: expectedGen) else { return }
-            self.startMiniCPM(settings: settings, holdToTalk: false, isReconnect: true)
+            guard let self else { return }
+            await self.minicpmConnectionControl.runReconnectFlow(
+                expectedGeneration: expectedGen,
+                showReconnectingOverlay: { [weak self] in
+                    guard let self else { return }
+                    await self.assembly.overlay.show(state: .thinking, detail: detail)
+                },
+                waitBeforeReconnect: {
+                    try? await Task.sleep(for: .milliseconds(600))
+                },
+                connect: { [weak self] in
+                    await MainActor.run {
+                        guard let self, !self.minicpmUserStopped else { return }
+                        self.minicpmReconnecting = false
+                        self.startMiniCPM(settings: settings, holdToTalk: false, isReconnect: true)
+                    }
+                }
+            )
+            await MainActor.run {
+                if !self.minicpmLive { self.minicpmReconnecting = false }
+            }
         }
     }
 
@@ -2135,14 +2210,12 @@ final class AppComposition {
     private func stopMiniCPM(userInitiated: Bool = true) async {
         if userInitiated {
             minicpmUserStopped = true
+            minicpmReconnecting = false
             minicpmReconnectTask?.cancel()
             minicpmReconnectTask = nil
-            minicpmPipelineTask?.cancel()
-            minicpmPipelineTask = nil
-            minicpmShellTask?.cancel()
-            minicpmShellTask = nil
             isMiniCPMPausedByTakeover = false
             _ = await minicpmConnectionControl.markUserStopped()
+            await minicpmTaskCancels.cancelAll()
             await minicpmTaskRegistry.cancelAllActive()
         }
         minicpmMonitorTask?.cancel()

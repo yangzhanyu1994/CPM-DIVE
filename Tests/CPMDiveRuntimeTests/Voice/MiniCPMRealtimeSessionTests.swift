@@ -712,6 +712,53 @@ private actor RecordingTools: MiniCPMToolExecuting {
         #expect(await tools2.calls.first?.id == "tc_after_resume")
         await session2.stop()
     }
+
+    @Test func idleWatchdogAutoHangsUpAfterSilenceWithoutVoiceActivity() async throws {
+        // 新需求回归：实时对话连续无语音输入达到设定空闲时长后自动发出 .idleTimedOut 并挂断停止。
+        let socket = SessionSocket()
+        socket.enqueue(#"{"type":"session.created","session_id":"sess_idle_hangup"}"#)
+        let input = FakeAudioInput(staysOpen: true)
+        var settings = MiniCPMRealtimeSettings()
+        settings.mode = .audio
+        settings.generateAudio = false
+        let session = MiniCPMRealtimeSession(
+            settings: settings,
+            apiKey: Secret("fixture-key"),
+            dependencies: .init(audioInput: input, audioOutput: FakeAudioOutput(), tools: RecordingTools()),
+            locale: "zh-CN",
+            paceUnits: false,
+            idleTimeout: .milliseconds(80),
+            idleCheckInterval: .milliseconds(20),
+            open: { _ in socket }
+        )
+
+        actor EventLog {
+            var timedOut = false
+            var closed = false
+            func record(_ e: MiniCPMRealtimeSessionEvent) {
+                if case .idleTimedOut = e { timedOut = true }
+                if case .closed = e { closed = true }
+            }
+        }
+        let log = EventLog()
+        let stream = await session.events
+        let monitor = Task {
+            for await event in stream {
+                await log.record(event)
+            }
+        }
+        try await session.start()
+        // 仅送静音音频，不应重置活跃计时器；按真实时间轮询等待自动挂断事件。
+        input.deliver(pcmChunk(samples: 1_600, amplitude: 0))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while ContinuousClock.now < deadline {
+            if await log.timedOut, await log.closed { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(await log.timedOut == true)
+        #expect(await log.closed == true)
+        monitor.cancel()
+    }
 }
 
 private func pcmChunk(samples: Int, amplitude: Float) -> AudioChunk {

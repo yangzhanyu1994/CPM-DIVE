@@ -8,6 +8,18 @@ struct MiniCPMRealtimeSettingsView: View {
     let model: ShellModel
     @State private var draft = MiniCPMRealtimeSettings.load()
     @State private var key = ""
+    @State private var shortcutRecorder: ShortcutRecorder
+
+    init(model: ShellModel) {
+        self.model = model
+        _shortcutRecorder = State(initialValue: ShortcutRecorder(
+            suspend: { model.suspendRealtimeShortcut() },
+            resume: { try model.resumeRealtimeShortcut() },
+            apply: { value in
+                try await model.applyRealtimeShortcut(value)
+            }
+        ))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -15,17 +27,49 @@ struct MiniCPMRealtimeSettingsView: View {
                          "MiniCPM-o 5.5 · realtime conversation",
                          chinese: "MiniCPM-o 5.5 · 全双工实时对话"))
                 .font(.headline)
-            Text(appText("Quando ligado, o MiniCPM-o 5.5 ouve, vê a tela no modo omni e fala. As ações no Mac passam pelo motor local, com as mesmas confirmações.",
-                         "When on, MiniCPM-o 5.5 listens, watches the screen in omni mode, and speaks. Mac actions still go through the local engine and the same confirmations.",
-                         chinese: "开启后，MiniCPM-o 5.5 负责实时听说，并在全模态下观看屏幕。对 Mac 的操作仍由本地动作引擎执行，确认与安全规则不变。"))
+            Text(appText("O atalho principal executa uma tarefa única e encerra. A conversa em tempo real usa seu próprio atalho, continua ouvindo após cada tarefa e encerra automaticamente após ficar sem voz.",
+                         "The main shortcut runs a single task and stops. Realtime conversation uses its own shortcut, stays listening after each task, and hangs up automatically after silence.",
+                         chinese: "主快捷键仅执行单次唤醒任务，完成后即结束；实时对话使用下方独立快捷键（默认 ⌥⇧Space），执行完继续等候指令，默认 60 秒无语音输入自动挂断。"))
                 .font(.callout)
                 .foregroundStyle(Color.setupSecondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Toggle(appText("Usar MiniCPM-o 5.5 em primeiro plano",
-                           "Use MiniCPM-o 5.5 in the foreground",
-                           chinese: "在前台使用 MiniCPM-o 5.5 全双工"),
-                   isOn: $draft.enabled)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(appText("Atalho da conversa em tempo real", "Realtime conversation shortcut", chinese: "实时对话独立快捷键"))
+                        .font(.subheadline.weight(.medium))
+                    Spacer(minLength: 8)
+                    Label(
+                        ShortcutRules.written(draft.shortcut),
+                        systemImage: model.realtimeShortcutRegistered ? "checkmark.circle.fill" : "keyboard"
+                    )
+                    .font(.callout.monospaced())
+                }
+                HStack(spacing: 8) {
+                    Button(shortcutRecorder.isRecording
+                           ? appText("Pressione o novo atalho… (Esc cancela)", "Press new shortcut… (Esc cancels)", chinese: "请按下新的实时对话快捷键…（Esc 取消）")
+                           : appText("Alterar atalho em tempo real", "Change realtime shortcut", chinese: "修改实时对话快捷键")) {
+                        if shortcutRecorder.isRecording {
+                            shortcutRecorder.cancel()
+                        } else {
+                            shortcutRecorder.start()
+                        }
+                    }
+                    .disabled(!model.ready || model.busy)
+                    .onDisappear { shortcutRecorder.cancel() }
+                }
+                if let warning = shortcutRecorder.editorWarning {
+                    Text(warning)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            Stepper(value: $draft.idleHangupSeconds, in: MiniCPMRealtimeSettings.idleHangupSecondsRange, step: 15) {
+                Text(appText("Encerrar sem voz após: \(draft.idleHangupSeconds) s",
+                             "Auto hang-up after silence: \(draft.idleHangupSeconds) s",
+                             chinese: "无语音自动挂断时长：\(draft.idleHangupSeconds) 秒"))
+            }
 
             Picker(appText("Modo", "Mode", chinese: "模式"), selection: $draft.mode) {
                 Text(appText("Omni · voz e tela", "Omni · voice and screen", chinese: "全模态 · 语音和画面")).tag(MiniCPMRealtimeMode.omni)

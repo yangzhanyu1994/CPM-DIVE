@@ -9,12 +9,21 @@ public struct PageContentSnapshot: Equatable, Sendable {
     public var title: String
     public var url: String?
     public var text: String
+    /// 稳定页面身份（由进程、窗口/文档元素哈希与规范化 URL 组成），用于防滚动期间同浏览器切标签页混入异源正文。
+    public var pageIdentity: String?
 
-    public init(app: String, title: String, url: String? = nil, text: String) {
+    public init(
+        app: String,
+        title: String,
+        url: String? = nil,
+        text: String,
+        pageIdentity: String? = nil
+    ) {
         self.app = app
         self.title = title
         self.url = url
         self.text = text
+        self.pageIdentity = pageIdentity
     }
 }
 
@@ -80,25 +89,57 @@ public enum AXPageContentReader: Sendable {
         return nil
     }
 
-    /// 针对动态/懒加载长网页，在前台正文区域自动平滑向下翻屏多屏并去重拼接正文文本。
-    /// 仅在前台非密码管理器/非自身应用时执行，使用带 agent 标记的滚轮事件，避免误触打断。
-    public static func readFrontPageWithScrolling(
+    /// 规范化 URL（去掉 fragment 与尾部斜杠差异、小写 scheme/host），用于比对同一页面与来源一致性。
+    public static func normalizedURLString(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var comps = URLComponents(string: trimmed) else { return nil }
+        comps.scheme = comps.scheme?.lowercased()
+        comps.host = comps.host?.lowercased()
+        comps.fragment = nil
+        if comps.path.count > 1, comps.path.hasSuffix("/") {
+            comps.path.removeLast()
+        }
+        return comps.string
+    }
+
+    /// 校验两个快照是否严格来自同一页面/标签页：若存在明确页面身份或 URL，必须完全一致；
+    /// 若双方均缺少稳定身份且标题变化，同样判定已切页（fail-closed）。
+    public static func samePageIdentity(_ lhs: PageContentSnapshot, _ rhs: PageContentSnapshot) -> Bool {
+        if let idA = lhs.pageIdentity, let idB = rhs.pageIdentity {
+            return idA == idB
+        }
+        let urlA = normalizedURLString(lhs.url)
+        let urlB = normalizedURLString(rhs.url)
+        if urlA != nil || urlB != nil {
+            return urlA != nil && urlA == urlB
+        }
+        return !lhs.title.isEmpty && lhs.title == rhs.title && lhs.app == rhs.app
+    }
+
+    /// 校验两个 URL 是否属于同一主域来源（例如防止 `aqara.cn` 补采重定向到第三方域名后被当作同源合并）。
+    public static func sameOriginHost(urlA: String?, urlB: String?) -> Bool {
+        guard let rawA = urlA, let rawB = urlB,
+              let hostA = URL(string: rawA)?.host?.lowercased(),
+              let hostB = URL(string: rawB)?.host?.lowercased(),
+              !hostA.isEmpty, !hostB.isEmpty else {
+            return false
+        }
+        if hostA == hostB { return true }
+        let bareA = hostA.hasPrefix("www.") ? String(hostA.dropFirst(4)) : hostA
+        let bareB = hostB.hasPrefix("www.") ? String(hostB.dropFirst(4)) : hostB
+        if bareA == bareB { return true }
+        return bareA.hasSuffix("." + bareB) || bareB.hasSuffix("." + bareA)
+    }
+
+    /// 可测试的滚屏拼接核心：每次滚动后必须核实仍停在同一页面/标签页，
+    /// 一旦检测到同浏览器切标签页或身份变化，立即丢弃混合结果返回 `nil`，绝不把另一标签页正文混给模型。
+    public static func collectScrolledSnapshots(
+        initial: PageContentSnapshot,
         maxCharacters: Int = 14_000,
         maxScrollSteps: Int = 4,
-        stepWaitMilliseconds: Int = 380
+        scrollAndRead: @Sendable () async -> PageContentSnapshot?
     ) async -> PageContentSnapshot? {
-        guard AXIsProcessTrusted() else { return nil }
-        guard let front = NSWorkspace.shared.frontmostApplication,
-              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
-            return nil
-        }
-        let bundleID = front.bundleIdentifier
-        let appName = front.localizedName ?? bundleID ?? ""
-        if KnownApplications.isPasswordManager(bundleID, name: appName) { return nil }
-
-        guard let initial = readPage(from: front, maxCharacters: maxCharacters, timeoutSeconds: 1.0) else {
-            return nil
-        }
         var mergedLines: [String] = []
         var seen: Set<String> = []
         var totalChars = 0
@@ -125,29 +166,26 @@ public enum AXPageContentReader: Sendable {
         }
 
         _ = appendLines(from: initial.text)
-
-        guard maxScrollSteps > 0, totalChars < maxCharacters,
-              let scrollPoint = contentScrollPoint(for: front) else {
+        guard maxScrollSteps > 0, totalChars < maxCharacters else {
             return PageContentSnapshot(
                 app: initial.app,
                 title: initial.title,
                 url: initial.url,
-                text: mergedLines.joined(separator: "\n")
+                text: mergedLines.joined(separator: "\n"),
+                pageIdentity: initial.pageIdentity
             )
         }
 
         var stalledSteps = 0
         for _ in 0..<maxScrollSteps {
             if Task.isCancelled || totalChars >= maxCharacters { break }
-            // 确保目标应用仍在最前，避免用户切走窗口后误滚别的软件。
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == front.processIdentifier else {
-                break
+            guard let next = await scrollAndRead() else {
+                // 滚动期间应用切换、窗口失效或无法读取页面，按无法确认同源丢弃混合结果。
+                return nil
             }
-            postSmoothDownScroll(at: scrollPoint, totalDeltaY: -720)
-            try? await Task.sleep(for: .milliseconds(stepWaitMilliseconds))
-            if Task.isCancelled { break }
-            guard let next = readPage(from: front, maxCharacters: maxCharacters, timeoutSeconds: 0.9) else {
-                break
+            guard samePageIdentity(initial, next) else {
+                // 同一浏览器内切换了标签页或跳转到另一 URL，立即中止并丢弃结果，绝不混入异源页面内容！
+                return nil
             }
             let added = appendLines(from: next.text)
             if added < 40 {
@@ -162,8 +200,59 @@ public enum AXPageContentReader: Sendable {
             app: initial.app,
             title: initial.title,
             url: initial.url,
-            text: mergedLines.joined(separator: "\n")
+            text: mergedLines.joined(separator: "\n"),
+            pageIdentity: initial.pageIdentity
         )
+    }
+
+    /// 针对动态/懒加载长网页，在前台正文区域自动平滑向下翻屏多屏并去重拼接正文文本。
+    /// 仅在前台非密码管理器/非自身应用时执行，且每次滚动前后强校验同一页面/标签页身份，切标签页立刻中止并丢弃。
+    public static func readFrontPageWithScrolling(
+        maxCharacters: Int = 14_000,
+        maxScrollSteps: Int = 4,
+        stepWaitMilliseconds: Int = 380
+    ) async -> PageContentSnapshot? {
+        guard AXIsProcessTrusted() else { return nil }
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            return nil
+        }
+        let bundleID = front.bundleIdentifier
+        let appName = front.localizedName ?? bundleID ?? ""
+        if KnownApplications.isPasswordManager(bundleID, name: appName) { return nil }
+
+        guard let initial = readPage(from: front, maxCharacters: maxCharacters, timeoutSeconds: 1.0) else {
+            return nil
+        }
+        guard maxScrollSteps > 0,
+              let scrollPoint = contentScrollPoint(for: front) else {
+            return initial
+        }
+        let targetPID = front.processIdentifier
+        return await collectScrolledSnapshots(
+            initial: initial,
+            maxCharacters: maxCharacters,
+            maxScrollSteps: maxScrollSteps
+        ) {
+            guard !Task.isCancelled else { return nil }
+            let stillFront = await MainActor.run {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+            }
+            guard stillFront else { return nil }
+            // 滚动前先确认页面未切走，防止把滚轮事件发给刚切出的其他标签页。
+            guard let preScroll = readPage(from: front, maxCharacters: 400, timeoutSeconds: 0.4),
+                  samePageIdentity(initial, preScroll) else {
+                return nil
+            }
+            postSmoothDownScroll(at: scrollPoint, totalDeltaY: -720)
+            try? await Task.sleep(for: .milliseconds(stepWaitMilliseconds))
+            guard !Task.isCancelled else { return nil }
+            let stillFrontAfter = await MainActor.run {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+            }
+            guard stillFrontAfter else { return nil }
+            return readPage(from: front, maxCharacters: maxCharacters, timeoutSeconds: 0.9)
+        }
     }
 
     /// 只读抓取公开 HTTPS 网页并清洗为紧凑正文（无 Cookie/凭据、严格拦截内网与环回地址）。
@@ -317,11 +406,16 @@ public enum AXPageContentReader: Sendable {
         let redactedText = Redactor.redact(collected)
         let redactedTitle = Redactor.redact(pageTitle)
         guard !redactedText.isEmpty || pageURL != nil else { return nil }
+        let normURL = normalizedURLString(pageURL) ?? ""
+        let docHash = webArea.map { CFHash($0) } ?? 0
+        let winHash = CFHash(focusedWindow)
+        let identity = "pid:\(app.processIdentifier)#win:\(winHash)#doc:\(docHash)#url:\(normURL)#title:\(redactedTitle)"
         return PageContentSnapshot(
             app: appName,
             title: redactedTitle,
             url: pageURL,
-            text: redactedText
+            text: redactedText,
+            pageIdentity: identity
         )
     }
 

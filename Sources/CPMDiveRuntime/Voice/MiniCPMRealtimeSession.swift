@@ -10,6 +10,7 @@ public enum MiniCPMRealtimeSessionEvent: Hashable, Sendable {
     case speaking
     case interrupted
     case toolFinished
+    case idleTimedOut(seconds: Int)
     case serverClosed(reason: String)
     case failed(String)
     case closed
@@ -59,10 +60,16 @@ public actor MiniCPMRealtimeSession {
     /// so they never wait on the real clock.
     private let paceUnits: Bool
     private let bargeInThreshold: Float
+    /// 连续无语音输入/无播报/无工具执行的自动挂断时长（默认读取 `settings.idleHangupSeconds`，60 秒）。
+    private let idleTimeout: Duration?
+    private let idleCheckInterval: Duration
+    private let speechActivityThreshold: Float
 
     private var client: MiniCPMRealtimeClient?
     private var captureTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
+    private var idleWatchdogTask: Task<Void, Never>?
+    private var lastActivityAt: ContinuousClock.Instant = .now
     private var playbackTask: Task<Void, Never>?
     private var playbackContinuation: AsyncThrowingStream<AudioChunk, Error>.Continuation?
     private var toolTasks: [String: Task<Void, Never>] = [:]
@@ -106,6 +113,9 @@ public actor MiniCPMRealtimeSession {
         locale: String = "zh-CN",
         paceUnits: Bool = true,
         bargeInThreshold: Float = 0.08,
+        idleTimeout: Duration? = nil,
+        idleCheckInterval: Duration = .seconds(1),
+        speechActivityThreshold: Float = 0.025,
         initiallyPausedByTakeover: Bool = false,
         onLog: (@Sendable (String) -> Void)? = nil,
         open: (@Sendable (MiniCPMRealtimeConfiguration) throws -> any MiniCPMRealtimeSocket)? = nil
@@ -116,6 +126,13 @@ public actor MiniCPMRealtimeSession {
         self.locale = locale
         self.paceUnits = paceUnits
         self.bargeInThreshold = bargeInThreshold
+        if let idleTimeout {
+            self.idleTimeout = idleTimeout > .zero ? idleTimeout : nil
+        } else {
+            self.idleTimeout = .seconds(settings.idleHangupSeconds)
+        }
+        self.idleCheckInterval = idleCheckInterval > .zero ? idleCheckInterval : .milliseconds(50)
+        self.speechActivityThreshold = speechActivityThreshold
         self.pausedByUserTakeover = initiallyPausedByTakeover
         self.onLog = onLog
         self.open = open
@@ -170,11 +187,46 @@ public actor MiniCPMRealtimeSession {
         captureTask = Task { [weak self] in
             await self?.captureLoop()
         }
+        lastActivityAt = ContinuousClock.now
+        if let idleTimeout {
+            let checkInterval = idleCheckInterval
+            idleWatchdogTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    do {
+                        try await Task.sleep(for: checkInterval)
+                    } catch {
+                        return
+                    }
+                    guard let self else { return }
+                    if await self.checkIdleTimeoutIfNeeded(limit: idleTimeout) {
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func checkIdleTimeoutIfNeeded(limit: Duration) async -> Bool {
+        guard running else { return true }
+        // 正在播报或正在执行桌面/网页工具时持续刷新活跃时间，绝不中途误挂断。
+        if playing || activeToolTask != nil || !toolTasks.isEmpty {
+            lastActivityAt = ContinuousClock.now
+            return false
+        }
+        let elapsed = ContinuousClock.now - lastActivityAt
+        guard elapsed >= limit else { return false }
+        let seconds = max(1, Int(limit.components.seconds))
+        onLog?("minicpm idle auto-hangup after \(seconds)s without voice activity")
+        eventsContinuation.yield(.idleTimedOut(seconds: seconds))
+        await stop()
+        return true
     }
 
     public func stop() async {
         guard running || client != nil else { return }
         running = false
+        idleWatchdogTask?.cancel()
+        idleWatchdogTask = nil
         captureTask?.cancel()
         captureTask = nil
         eventTask?.cancel()
@@ -273,6 +325,9 @@ public actor MiniCPMRealtimeSession {
                     if Task.isCancelled || !running { break }
                     let samples = MiniCPMPCM.samples16k(from: chunk)
                     let chunkRMS = MiniCPMPCM.rms(samples)
+                    if chunkRMS >= speechActivityThreshold {
+                        lastActivityAt = ContinuousClock.now
+                    }
                     if playing, chunkRMS >= bargeInThreshold {
                         bargeInChunks += 1
                         bargeInSamples += samples.count
@@ -442,9 +497,11 @@ public actor MiniCPMRealtimeSession {
              .nonSpokenEnd:
             break
         case .thinkBegin:
+            lastActivityAt = ContinuousClock.now
             dropInterruptedSpeech = false
             spokenText = ""
         case .spokenDelta(let text, let audio, let sampleRate):
+            lastActivityAt = ContinuousClock.now
             guard !dropInterruptedSpeech else { break }
             if !text.isEmpty {
                 spokenText += text
@@ -475,6 +532,7 @@ public actor MiniCPMRealtimeSession {
                 spokenText = ""
             }
         case .toolCallDone(let call):
+            lastActivityAt = ContinuousClock.now
             startTool(call)
         case .error(let code, let message):
             onLog?("minicpm server error code=\(code) chars=\(message.count)")

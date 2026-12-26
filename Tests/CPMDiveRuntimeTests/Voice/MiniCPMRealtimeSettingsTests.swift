@@ -18,6 +18,8 @@ import CPMDiveTestSupport
         #expect(loaded.endpoint == MiniCPMRealtimeProtocol.officialEndpoint)
         #expect(loaded.maxSliceNums == 2)
         #expect(loaded.generateAudio == true)
+        #expect(loaded.shortcut == MiniCPMRealtimeSettings.defaultShortcut)
+        #expect(loaded.idleHangupSeconds == 60)
 
         var settings = loaded
         settings.enabled = true
@@ -25,6 +27,8 @@ import CPMDiveTestSupport
         settings.endpoint = "wss://minicpm.example.test/v1/realtime"
         settings.maxSliceNums = 4
         settings.generateAudio = false
+        settings.shortcut = "Control+Option+Space"
+        settings.idleHangupSeconds = 90
         settings.save(to: defaults)
 
         let again = MiniCPMRealtimeSettings.load(from: defaults)
@@ -33,6 +37,9 @@ import CPMDiveTestSupport
         #expect(again.endpoint == "wss://minicpm.example.test/v1/realtime")
         #expect(again.maxSliceNums == 4)
         #expect(again.generateAudio == false)
+        #expect(again.shortcut == "Control+Option+Space")
+        #expect(again.idleHangupSeconds == 90)
+        #expect(MiniCPMRealtimeSettings(idleHangupSeconds: 1).idleHangupSeconds == 15)
         #expect(MiniCPMRealtimeSettings.secretRef.name == "provider.minicpm-realtime.apiKey")
     }
 

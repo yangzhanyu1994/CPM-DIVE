@@ -314,6 +314,9 @@ public actor SessionCoordinator {
     private var turnChecklist: GoalChecklist?
     /// 防止端到端网页调研管道在触发导航子目标时递归重入。
     private var inWebResearchNavigation = false
+    /// 独立保存导航子任务的时钟与终态，绝不覆盖外层父任务的 `activeTurnClock` / `lastTurnOutcome`。
+    private var webResearchNavClock: TurnClock?
+    private var webResearchNavOutcome: SessionTurnOutcome = .noAction
     /// The continuous loop running now ("Rolando… diga pare"), for the pill and the app shell; nil otherwise.
     public private(set) var continuousRun: ContinuousRunStatus?
     /// The turn generation whose loop owns `continuousRun` and the stop-only microphone.
@@ -2335,24 +2338,17 @@ public actor SessionCoordinator {
     }
 
     /// 供端到端网页调研闭环在浏览器尚未停在目标页面时，执行一次纯导航子目标（绝不重入管道本身）。
-    /// 使用独立子 `TurnClock` 彻底隔离外层 `activeTurnClock` / `finishedTurnIDs`，避免子任务提前结束外层轮次！
+    /// 使用独立子时钟 `webResearchNavClock` 与子结果 `webResearchNavOutcome`，绝不覆盖外层 `activeTurnClock` / `lastTurnOutcome`，
+    /// 从而在导航中途触发父任务中断、超时或紧接着发起新请求时，每个父任务始终准确产出且仅产出一次正确终态！
     private func runWebResearchNavigation(_ navGoal: String, locale: String) async -> WebNavigationOutcome {
-        inWebResearchNavigation = true
-        let savedClock = activeTurnClock
-        let savedOutcome = lastTurnOutcome
-        let savedBlock = lastTurnVerificationBlockReason
-        let savedUnverified = lastTurnVerificationUnverifiedReason
         let subTurnID = UUID()
-        activeTurnClock = TurnClock(turnID: subTurnID, startedAt: timeSource.now())
-        lastTurnOutcome = .noAction
-        lastTurnVerificationBlockReason = nil
-        lastTurnVerificationUnverifiedReason = nil
+        inWebResearchNavigation = true
+        webResearchNavClock = TurnClock(turnID: subTurnID, startedAt: timeSource.now())
+        webResearchNavOutcome = .noAction
         defer {
             inWebResearchNavigation = false
-            activeTurnClock = savedClock
-            lastTurnOutcome = savedOutcome
-            lastTurnVerificationBlockReason = savedBlock
-            lastTurnVerificationUnverifiedReason = savedUnverified
+            webResearchNavClock = nil
+            finishedTurnIDs.remove(subTurnID)
         }
         let now = Date()
         let subTranscript = Transcript(
@@ -2373,7 +2369,10 @@ public actor SessionCoordinator {
             generation: subGen,
             preparedRoute: nil
         )
-        switch lastTurnOutcome {
+        if Task.isCancelled || activeTurnGeneration != subGen {
+            return .cancelled
+        }
+        switch webResearchNavOutcome {
         case .completed, .answered:
             return .succeeded
         case .cancelled:
@@ -2408,9 +2407,11 @@ public actor SessionCoordinator {
         let turnDeadline = timeSource.now().advanced(by: effectiveTurnTimeLimit(for: transcript.text))
         endPhrase()
         lastObservedScreenChanged = nil
-        lastTurnVerificationBlockReason = nil
-        lastTurnVerificationUnverifiedReason = nil
-        lastTurnOutcome = .noAction
+        if !inWebResearchNavigation {
+            lastTurnVerificationBlockReason = nil
+            lastTurnVerificationUnverifiedReason = nil
+            lastTurnOutcome = .noAction
+        }
         turnChecklist = (continuedQuestion == nil && !pausesPlayer && !inWebResearchNavigation)
             ? GoalChecklist.build(for: transcript.text) : nil
         if let checklist = turnChecklist {
@@ -7315,6 +7316,21 @@ public actor SessionCoordinator {
     }
 
     private func emitTiming(stage: LoopTimingStage, turnID: UUID? = nil, detail: String? = nil) async {
+        // 导航子任务事件仅走独立的 `webResearchNavClock`，绝不干扰父任务的 `activeTurnClock` 与 `lastTurnOutcome`；
+        // 父任务的中断/超时事件（携带父 turnID）可随时直接命中父时钟，保证父任务绝不漏发终态。
+        if inWebResearchNavigation, let navClock = webResearchNavClock,
+           turnID == nil || turnID == navClock.turnID {
+            if stage == .turnFinished {
+                guard !finishedTurnIDs.contains(navClock.turnID) else { return }
+                finishedTurnIDs.insert(navClock.turnID)
+                webResearchNavOutcome = Self.classifyTurnOutcome(
+                    detail: detail,
+                    blockReason: lastTurnVerificationBlockReason,
+                    unverifiedReason: lastTurnVerificationUnverifiedReason
+                )
+            }
+            return
+        }
         // Timing markers are emitted only while their real turn clock exists. Dropping late or
         // orphaned markers is better than fabricating a zero elapsed measurement.
         guard let clock = activeTurnClock, turnID == nil || turnID == clock.turnID else { return }
@@ -7326,10 +7342,6 @@ public actor SessionCoordinator {
                 blockReason: lastTurnVerificationBlockReason,
                 unverifiedReason: lastTurnVerificationUnverifiedReason
             )
-            if inWebResearchNavigation {
-                // 导航子任务仅写入内部子终态供外层读取，不向外发布 .turnFinished 事件也不污染外层记忆。
-                return
-            }
             await rememberTurn(ending: detail)
         }
         await timingBus.publish(clock.makeEvent(stage: stage, detail: detail))

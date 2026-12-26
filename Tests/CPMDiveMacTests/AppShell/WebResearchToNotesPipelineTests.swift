@@ -6,6 +6,7 @@ import CPMDiveProviders
 import CPMDiveRuntime
 @testable import CPMDiveMac
 
+@Suite(.serialized)
 struct WebResearchToNotesPipelineTests {
     @Test func matchesWebResearchAndNotesRequestsWhileBlockingSensitiveOrNegative() {
         #expect(WebResearchToNotesPipeline.matches("去Aqara官网产品里看下都有什么产品整理到备忘录"))
@@ -387,5 +388,169 @@ struct WebResearchToNotesPipelineTests {
         #expect(currentPageOutcome.status == .succeeded)
         #expect(generator.calls == 1)
         #expect(writeCount.value == 1)
+    }
+
+    @Test func scrollTabSwitchAndCrossOriginRedirectNeverLeakIntoModelOrNotes() async {
+        // 第五轮 P1·01：同一浏览器进程内滚动采集时从页面 A 切换到页面 B（含唯一标记文本），
+        // 断言 B 的内容绝不进入模型输入、不写笔记；另测补采重定向到第三方站点时不合并异源正文。
+        final class CapturingGenerator: GeneratorProvider, @unchecked Sendable {
+            let id = ProviderID(rawValue: "test-capturing")
+            let kind = ProviderKind.generator
+            let displayName = "Capturing"
+            let capabilities: Set<Capability> = []
+            private let lock = NSLock()
+            private var _prompts: [String] = []
+            var prompts: [String] { lock.withLock { _prompts } }
+            func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                let joined = request.messages.flatMap(\.content).compactMap { part -> String? in
+                    if case let .text(t) = part { return t }
+                    return nil
+                }.joined(separator: "\n")
+                lock.withLock { _prompts.append(joined) }
+                return AsyncThrowingStream { continuation in
+                    continuation.yield(.textDelta("Aqara 整理完成测试笔记"))
+                    continuation.yield(.finished(GenerationUsage(model: "test", total: .zero)))
+                    continuation.finish()
+                }
+            }
+        }
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _v = 0
+            var value: Int { lock.withLock { _v } }
+            func inc() { lock.withLock { _v += 1 } }
+        }
+
+        let pageA = PageContentSnapshot(
+            app: "Google Chrome",
+            title: "Aqara 产品中心",
+            url: "https://www.aqara.cn/cn/products.html",
+            text: String(repeating: "Aqara 智能门锁 D200i 网关 M3 ", count: 10),
+            pageIdentity: "pid:900#win:1#doc:100#url:https://www.aqara.cn/cn/products.html"
+        )
+        let pageB = PageContentSnapshot(
+            app: "Google Chrome",
+            title: "内部财务报表",
+            url: "https://intra.company.example/finance",
+            text: "SECRET_WORK_TAB_B_ONLY 机密财务数据 999999",
+            pageIdentity: "pid:900#win:1#doc:200#url:https://intra.company.example/finance"
+        )
+
+        let gen1 = CapturingGenerator()
+        let writeCount1 = Counter()
+        let tabSwitchOutcome = await WebResearchToNotesPipeline.run(
+            request: "去Aqara官网整理产品列表写进备忘录（切标签页测试）",
+            generator: gen1,
+            locale: "zh-CN",
+            readActiveBrowser: { pageA },
+            scrollCollectPage: { initial in
+                await AXPageContentReader.collectScrolledSnapshots(initial: initial, maxScrollSteps: 2) {
+                    // 滚动第一步后同一浏览器进程切到标签页 B
+                    pageB
+                }
+            },
+            writeNotes: { _ in writeCount1.inc(); return .written(actualChars: 10) }
+        )
+        #expect(tabSwitchOutcome.status == .failed)
+        #expect(gen1.prompts.isEmpty)
+        #expect(writeCount1.value == 0)
+
+        // 场景 2：页面 A 采集正常，但公开网页补采重定向到第三方站点（异源），断言异源文本不被合并给模型！
+        let gen2 = CapturingGenerator()
+        let writeCount2 = Counter()
+        let redirectOutcome = await WebResearchToNotesPipeline.run(
+            request: "去Aqara官网整理产品列表写进备忘录（异源补采测试）",
+            generator: gen2,
+            locale: "zh-CN",
+            readActiveBrowser: { pageA },
+            scrollCollectPage: { initial in initial },
+            fetchPublicWeb: { _ in
+                PageContentSnapshot(
+                    app: "Web",
+                    title: "第三方广告跳转页",
+                    url: "https://thirdparty-ads.example.com/promo",
+                    text: "CROSS_ORIGIN_REDIRECT_PAYLOAD " + String(repeating: "无关第三方内容 ", count: 60)
+                )
+            },
+            writeNotes: { text in writeCount2.inc(); return .written(actualChars: text.count) }
+        )
+        #expect(redirectOutcome.status == .succeeded)
+        #expect(gen2.prompts.count == 1)
+        #expect(!gen2.prompts[0].contains("CROSS_ORIGIN_REDIRECT_PAYLOAD"))
+        #expect(writeCount2.value == 1)
+    }
+
+    @Test func searchResultsNeverCountAsOfficialSiteAndCurrentPageWithEnglishTopicSkipsNavigation() {
+        // 第五轮 P2·04：搜索结果页绝不当作官网；“整理当前网页关于 Matter...”绝不误触发导航。
+        let searchResultPage = PageContentSnapshot(
+            app: "Google Chrome",
+            title: "Aqara 官网 - 搜索结果",
+            url: "https://www.google.com/search?q=Aqara%E5%AE%98%E7%BD%91",
+            text: String(repeating: "Aqara 绿米官网 搜索结果 ", count: 15)
+        )
+        #expect(WebResearchToNotesPipeline.isSearchEngineResultPage(searchResultPage))
+        #expect(WebResearchToNotesPipeline.needsBrowserNavigationFirst(
+            request: "去 Aqara 官网看看产品整理到备忘录",
+            currentPage: searchResultPage
+        ))
+
+        let plainArticle = PageContentSnapshot(
+            app: "Google Chrome",
+            title: "智能家居年度回顾",
+            url: "https://blog.example.org/smart-home-2026",
+            text: String(repeating: "本文介绍了智能家居生态与 Matter 协议演进 ", count: 15)
+        )
+        #expect(!WebResearchToNotesPipeline.needsBrowserNavigationFirst(
+            request: "整理当前网页关于 Matter 的内容写进备忘录",
+            currentPage: plainArticle
+        ))
+    }
+
+    @MainActor
+    @Test func incompleteClipboardIsProtectedAndDirectSelectionChecksExactPosition() {
+        // 第五轮 P2·05：模拟含不可读取格式的剪贴板，共用 prepareTemporaryWrite 必须拒绝清空并保持原内容不变！
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+        pb.clearContents()
+        pb.setString("原用户不可丢失内容", forType: .string)
+        let incompleteSnap = AXTextInserter.ClipboardSnapshot(items: [], isComplete: false)
+        let prep = AXTextInserter.ClipboardSnapshot.prepareTemporaryWrite("临时笔记", on: pb, overrideSnapshot: incompleteSnap)
+        #expect(prep == nil)
+        #expect(pb.string(forType: .string) == "原用户不可丢失内容")
+
+        // 第五轮 P2·07：原文“甲乙丙”，选中“乙”替换为“新”：
+        // 错位回读“新乙丙”必须返回 .unverified，仅正确回读“甲新丙”返回 .inserted；有歧义（“乙乙丙”无选区位置）返回 .unverified。
+        #expect(AXTextInserter.verifyDirectValueChange(
+            before: "甲乙丙",
+            selectedRange: NSRange(location: 1, length: 1),
+            selectedText: "乙",
+            after: "新乙丙",
+            insertedText: "新"
+        ) == .unverified)
+        #expect(AXTextInserter.verifyDirectValueChange(
+            before: "甲乙丙",
+            selectedRange: NSRange(location: 1, length: 1),
+            selectedText: "乙",
+            after: "甲新丙",
+            insertedText: "新"
+        ) == .inserted)
+        #expect(AXTextInserter.verifyDirectValueChange(
+            before: "甲乙丙",
+            selectedText: "乙",
+            after: "新乙丙",
+            insertedText: "新"
+        ) == .unverified)
+        #expect(AXTextInserter.verifyDirectValueChange(
+            before: "甲乙丙",
+            selectedText: "乙",
+            after: "甲新丙",
+            insertedText: "新"
+        ) == .inserted)
+        #expect(AXTextInserter.verifyDirectValueChange(
+            before: "乙乙丙",
+            selectedText: "乙",
+            after: "新乙丙",
+            insertedText: "新"
+        ) == .unverified)
     }
 }
