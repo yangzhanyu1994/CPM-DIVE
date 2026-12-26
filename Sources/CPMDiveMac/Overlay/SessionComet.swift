@@ -39,8 +39,10 @@ struct CometPath {
         guard let thinkingSince else { return target }
         let t = max(0, now - max(thinkingSince, began + duration + 0.2))
         let phase = t * 2 * Double.pi / 2.8
-        let rx = max(0, min(44, target.x - screen.minX, screen.maxX.nextDown - target.x))
-        let ry = max(0, min(13, target.y - screen.minY, screen.maxY.nextDown - target.y))
+        // At a display seam with maxX == 0, subtracting the target from 0.nextDown can
+        // round back to the full distance. Leave half a point inside the exclusive edge.
+        let rx = max(0, min(44, target.x - screen.minX, screen.maxX.nextDown - target.x - 0.5))
+        let ry = max(0, min(13, target.y - screen.minY, screen.maxY.nextDown - target.y - 0.5))
         return CGPoint(x: target.x + rx * CGFloat(sin(phase)), y: target.y + ry * CGFloat(sin(2 * phase)))
     }
 }

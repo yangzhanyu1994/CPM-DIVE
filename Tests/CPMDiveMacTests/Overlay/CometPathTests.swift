@@ -34,6 +34,15 @@ struct CometPathTests {
         }
     }
 
+    @Test func orbitDoesNotCrossTheZeroCoordinateSeam() {
+        let screen = CGRect(x: -1600, y: -200, width: 1600, height: 900)
+        let point = CGPoint(x: -18, y: 108)
+        let path = CometPath(start: point, target: point, began: 0, screen: screen)
+        let peak = path.tip(at: 0.9, thinkingSince: 0)
+        #expect(peak.x < 0)
+        #expect(screen.contains(peak))
+    }
+
     @Test func thinkingIsLocalAndStaysOnScreen() {
         let target = CGPoint(x: 1437, y: 4)
         let path = CometPath(start: target, target: target, began: 0, screen: screen)
