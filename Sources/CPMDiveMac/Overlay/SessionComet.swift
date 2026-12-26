@@ -109,6 +109,7 @@ final class SessionComet {
     private var mode: ActivityMode = .pointing
     var isRunning: Bool { path != nil }
     var isReturningHome: Bool { mode == .returningHome && path != nil }
+    var isThinking: Bool { thinkingSince != nil && mode == .pointing }
     var hasActiveAnimationTimer: Bool { displayLink != nil || fallbackLoop != nil }
     var currentMode: ActivityMode { mode }
     private var tip: CGPoint?
@@ -145,6 +146,11 @@ final class SessionComet {
     func setThinking(_ thinking: Bool) {
         guard mode != .returningHome else { return }
         if thinking {
+            // 从阅读/输入态进入思考态时切回指针态，确保思考期画八字与呼吸动效持续生效。
+            if mode != .pointing {
+                mode = .pointing
+                drawing.mode = .pointing
+            }
             if thinkingSince == nil { thinkingSince = CACurrentMediaTime() }
         } else if thinkingSince != nil {
             thinkingSince = nil

@@ -617,7 +617,11 @@ public enum WebResearchToNotesPipeline: Sendable {
         if let writeNotes {
             writeResult = await writeNotes(organizedNote)
         } else {
-            writeResult = await writeToAppleNotes(organizedNote, onTypingPoint: onTypingPoint)
+            writeResult = await writeToAppleNotes(
+                organizedNote,
+                onTypingPoint: onTypingPoint,
+                isAuthorized: isExecutionStillAuthorized
+            )
         }
         switch writeResult {
         case let .written(actualChars):
@@ -785,10 +789,16 @@ public enum WebResearchToNotesPipeline: Sendable {
     /// 激活 Apple 备忘录（若主窗口已关闭则通过 openApplication + ⌘0 重建主窗口），新建一条笔记、
     /// 绑定目标窗口与编辑框身份、校验剪贴板版本后单次粘贴，并按真实净增量回读验收。
     public static func writeToAppleNotes(
-        _ text: String, onTypingPoint: (@MainActor @Sendable (Point) -> Void)? = nil
+        _ text: String,
+        onTypingPoint: (@MainActor @Sendable (Point) -> Void)? = nil,
+        isAuthorized: (@Sendable () async -> Bool)? = nil
     ) async -> WriteResult {
+        @Sendable func stillAuthorized() async -> Bool {
+            guard !Task.isCancelled else { return false }
+            return await isAuthorized?() ?? true
+        }
+        guard await stillAuthorized() else { return .cancelled }
         guard !text.isEmpty, AXIsProcessTrusted() else { return .failed(reason: "无辅助功能权限或内容为空") }
-        if Task.isCancelled { return .cancelled }
         let notesBundleID = "com.apple.Notes"
 
         // 始终通过 NSWorkspace.openApplication 触发 macOS reopen 语义，确保即使 Notes 进程在跑但主窗口已关（windows=0）也能重建主窗口。
@@ -811,7 +821,7 @@ public enum WebResearchToNotesPipeline: Sendable {
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(2_500))
         var notesPID: pid_t?
         while ContinuousClock.now < deadline {
-            if Task.isCancelled { return .cancelled }
+            guard await stillAuthorized() else { return .cancelled }
             let front = await MainActor.run { NSWorkspace.shared.frontmostApplication }
             if front?.bundleIdentifier == notesBundleID {
                 notesPID = front?.processIdentifier
@@ -821,7 +831,7 @@ public enum WebResearchToNotesPipeline: Sendable {
         }
         guard let pid = notesPID else { return .failed(reason: "备忘录未能切至前台") }
         try? await Task.sleep(for: .milliseconds(300))
-        if Task.isCancelled { return .cancelled }
+        guard await stillAuthorized() else { return .cancelled }
 
         // 若主窗口依然为 0 个（例如系统未响应 reopen），显式通过菜单栏「主窗口」或 ⌘0 唤出主窗口。
         let menuCommand = AXMenuCommand()
@@ -836,10 +846,11 @@ public enum WebResearchToNotesPipeline: Sendable {
                 _ = await MainActor.run { postCommandKey(virtualKey: 0x1D) } // ⌘0
             }
             try? await Task.sleep(for: .milliseconds(600))
-            if Task.isCancelled { return .cancelled }
+            guard await stillAuthorized() else { return .cancelled }
         }
 
         // 新建前先记录原笔记身份，用于新建后核实“确有空白新笔记出现”而绝不写进原旧笔记！
+        guard await stillAuthorized() else { return .cancelled }
         let beforeCreateIdentity: NotesBodyIdentity? = await MainActor.run {
             readNotesBodyIdentity(pid: pid)
         }
@@ -875,7 +886,7 @@ public enum WebResearchToNotesPipeline: Sendable {
             return .failed(reason: "无法触发新建备忘录，已停止写入（发送 0 次粘贴）")
         }
         try? await Task.sleep(for: .milliseconds(600))
-        if Task.isCancelled { return .cancelled }
+        guard await stillAuthorized() else { return .cancelled }
 
         // 1. 显式聚焦正文编辑区，核实新笔记已真实出现且正文区已获得焦点（绝不往已有旧笔记里硬塞！）。
         let initialTarget: NotesBodyIdentity? = await MainActor.run {
@@ -888,7 +899,7 @@ public enum WebResearchToNotesPipeline: Sendable {
             return .failed(reason: "未能确认已创建空白新备忘录或正文未聚焦，已停止写入（发送 0 次粘贴）")
         }
         try? await Task.sleep(for: .milliseconds(120))
-        if Task.isCancelled { return .cancelled }
+        guard await stillAuthorized() else { return .cancelled }
 
         // 2. 写剪贴板前使用共用保护逻辑：若原剪贴板含不可完整备份的格式则绝不清空改写，并原子确认未取消、目标正文聚焦可读。
         let pastePrep = await MainActor.run { () -> (ok: Bool, incompleteClipboard: Bool, snapshot: AXTextInserter.ClipboardSnapshot?, ourChangeCount: Int) in
@@ -926,7 +937,7 @@ public enum WebResearchToNotesPipeline: Sendable {
             return .failed(reason: "粘贴前备忘录正文失焦、值不可读或目标已切换")
         }
         try? await Task.sleep(for: .milliseconds(80))
-        if Task.isCancelled {
+        if !(await stillAuthorized()) {
             if let snapshot = pastePrep.snapshot {
                 await MainActor.run {
                     let pb = NSPasteboard.general

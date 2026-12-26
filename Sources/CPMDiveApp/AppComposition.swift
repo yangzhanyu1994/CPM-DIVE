@@ -1676,6 +1676,9 @@ final class AppComposition {
                             await MainActor.run { self?.requestMade = true }
                             return MiniCPMDesktopTools.encodeJSON(["status": "unverified", "app": front.name, "message": "paste sent but target editor could not be read back to confirm"])
                         case .failed:
+                            if Task.isCancelled {
+                                return MiniCPMDesktopTools.encodeJSON(["status": "cancelled", "user_interrupted": "true", "message": "cancelled while writing"])
+                            }
                             return MiniCPMDesktopTools.encodeJSON(["status": "failed", "app": front.name, "message": "could not insert text at current focus"])
                         }
                     },

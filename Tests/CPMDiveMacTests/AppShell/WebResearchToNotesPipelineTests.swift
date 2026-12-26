@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 import Testing
 import CPMDiveCore
 import CPMDivePlatform
@@ -43,6 +44,31 @@ struct WebResearchToNotesPipelineTests {
             isAuthorized: { true }, resolve: { (page, point) }, post: { $0 == point }
         )
         #expect(valid)
+    }
+
+    @Test func midScrollTakeoverStopsRemainingScrollChunksAndUnauthorizedNotesWriteCancelsImmediately() async {
+        let chunks: [(dx: Int32, dy: Int32)] = [(0, -120), (0, -120), (0, -120), (0, -120)]
+        let lock = OSAllocatedUnfairLock(initialState: 0)
+        let aborted = await AXPageContentReader.dispatchScrollChunks(
+            chunks,
+            delayMilliseconds: 1,
+            stillAuthorized: { lock.withLock { $0 < 2 } },
+            emit: { _, _ in
+                lock.withLock { $0 += 1 }
+                return true
+            }
+        )
+        #expect(!aborted)
+        #expect(lock.withLock { $0 } == 2)
+
+        let notesResult = await WebResearchToNotesPipeline.writeToAppleNotes(
+            "整理好的测试内容",
+            isAuthorized: { false }
+        )
+        if case .cancelled = notesResult {
+        } else {
+            Issue.record("Expected .cancelled when isAuthorized returns false, got \(notesResult)")
+        }
     }
 
     @Test func readingUsesClippedTextAndDiscardsStaleAnchor() async {

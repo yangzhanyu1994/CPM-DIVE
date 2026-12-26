@@ -217,6 +217,9 @@ public final class NotchOverlay: Overlay {
             signals.pointing = true
             comet.move(to: home, from: home, screen: screen.frame, badge: pointerBadge,
                        reduced: false, parked: true)
+            if state == .thinking {
+                comet.setThinking(true)
+            }
         }
         if state == .acting,
            let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -835,8 +838,9 @@ public final class NotchOverlay: Overlay {
         return true
     }
 
-    /// 暴露给图形单元测试校验空闲/停止状态下无残留动画定时器。
+    /// 暴露给图形单元测试校验空闲/停止状态下无残留动画定时器与思考态延续。
     var hasActivePointerAnimationForTesting: Bool { comet.hasActiveAnimationTimer }
+    var isThinkingPointerForTesting: Bool { comet.isThinking }
 
     private func stopPointer() {
         acceptsPointer = false

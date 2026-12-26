@@ -296,7 +296,14 @@ public enum AXPageContentReader: Sendable {
                 anchor: anchor, proposed: proposed, onScrollPoint: onScrollPoint,
                 isAuthorized: isAuthorized,
                 resolve: { scrollTarget(for: front) },
-                post: { postSmoothDownScroll(at: $0, totalDeltaY: -720, targetPID: targetPID) }
+                post: { point in
+                    await postSmoothDownScroll(
+                        at: point,
+                        totalDeltaY: -720,
+                        targetPID: targetPID,
+                        isAuthorized: isAuthorized
+                    )
+                }
             )
             guard posted else { return nil }
             do { try await Task.sleep(for: .milliseconds(stepWaitMilliseconds)) } catch { return nil }
@@ -316,7 +323,7 @@ public enum AXPageContentReader: Sendable {
         onScrollPoint: (@Sendable (Point) async -> Void)?,
         isAuthorized: (@Sendable () async -> Bool)?,
         resolve: @Sendable () -> (PageContentSnapshot, CGPoint)?,
-        post: @Sendable (CGPoint) -> Bool
+        post: @Sendable (CGPoint) async -> Bool
     ) async -> Bool {
         guard !Task.isCancelled else { return false }
         await onScrollPoint?(Point(x: proposed.x, y: proposed.y))
@@ -324,7 +331,7 @@ public enum AXPageContentReader: Sendable {
         if let isAuthorized, !(await isAuthorized()) { return false }
         guard !Task.isCancelled, let (page, point) = resolve(),
               samePageIdentity(anchor, page), point == proposed, !Task.isCancelled else { return false }
-        return post(point)
+        return await post(point)
     }
 
     /// 只读抓取公开 HTTPS 网页并清洗为紧凑正文（无 Cookie/凭据、严格拦截内网与环回地址）。
@@ -513,24 +520,53 @@ public enum AXPageContentReader: Sendable {
         return (context.page, CGPoint(x: frame.midX, y: frame.minY + frame.height * 0.56))
     }
 
-    private static func postSmoothDownScroll(at point: CGPoint, totalDeltaY: Int32, targetPID: pid_t) -> Bool {
-        func stillActive() -> Bool {
-            !Task.isCancelled && NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+    /// 逐片派发平滑滚轮并在每片前重检取消/授权状态，用户接管后立即中止后续滚轮，不阻塞并发线程池。
+    static func dispatchScrollChunks(
+        _ chunks: [(dx: Int32, dy: Int32)],
+        delayMilliseconds: Int = 18,
+        stillAuthorized: @Sendable () async -> Bool,
+        emit: @Sendable (Int32, Int32) -> Bool
+    ) async -> Bool {
+        for (index, step) in chunks.enumerated() {
+            guard !Task.isCancelled, await stillAuthorized() else { return false }
+            guard emit(step.dx, step.dy) else { return false }
+            if index + 1 < chunks.count, delayMilliseconds > 0 {
+                do { try await Task.sleep(for: .milliseconds(delayMilliseconds)) } catch { return false }
+            }
         }
-        guard stillActive(), let source = CGEventSource(stateID: .combinedSessionState) else { return false }
+        guard !Task.isCancelled else { return false }
+        return await stillAuthorized()
+    }
+
+    private static func postSmoothDownScroll(
+        at point: CGPoint,
+        totalDeltaY: Int32,
+        targetPID: pid_t,
+        isAuthorized: (@Sendable () async -> Bool)?
+    ) async -> Bool {
         let chunks = CGInputMapping.scrollStepDeltas(dx: 0, dy: Double(totalDeltaY))
-        for step in chunks {
-            guard let event = CGEvent(
-                scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
-                wheel1: step.dy, wheel2: step.dx, wheel3: 0
-            ) else { return false }
-            event.location = point
-            event.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
-            guard stillActive() else { return false }
-            event.post(tap: .cghidEventTap)
-            usleep(18_000)
-        }
-        return stillActive()
+        return await dispatchScrollChunks(
+            chunks,
+            stillAuthorized: {
+                guard !Task.isCancelled else { return false }
+                if let isAuthorized, !(await isAuthorized()) { return false }
+                return await MainActor.run {
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+                }
+            },
+            emit: { dx, dy in
+                guard !Task.isCancelled,
+                      let source = CGEventSource(stateID: .combinedSessionState),
+                      let event = CGEvent(
+                          scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
+                          wheel1: dy, wheel2: dx, wheel3: 0
+                      ) else { return false }
+                event.location = point
+                event.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
+                event.post(tap: .cghidEventTap)
+                return true
+            }
+        )
     }
 
     // No window-center approximation when AX cannot identify visible text.

@@ -199,11 +199,16 @@ struct DobraPanelTests {
         await overlay.show(state: .idle, detail: nil)
         await overlay.hide()
         #expect(comet.isVisible)
-        await overlay.show(state: .acting, detail: nil)
-        // The old return flight would have finished after at most 260 ms.
+        await overlay.show(state: .thinking, detail: nil)
+        // 回顶途中切入新任务思考态：无缝衔接不提前消失，且保持思考动态效果。
         try await Task.sleep(for: .milliseconds(340))
         #expect(comet.isVisible)
         #expect(overlay.hasActivePointerAnimationForTesting)
+        #expect(overlay.isThinkingPointerForTesting)
+        // 阅读态随后再次切回思考态时也保持思考动态效果，绝不卡在静态阅读态。
+        overlay.showReadingIntent(at: Point(x: 280, y: 280))
+        await overlay.show(state: .thinking, detail: "思考中")
+        #expect(overlay.isThinkingPointerForTesting)
         await overlay.show(state: .interrupted, detail: nil)
         #expect(!comet.isVisible)
         #expect(!overlay.hasActivePointerAnimationForTesting)
