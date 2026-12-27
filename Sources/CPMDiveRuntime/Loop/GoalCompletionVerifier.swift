@@ -47,6 +47,11 @@ public struct GoalChecklist: Equatable, Sendable {
         guard trimmed.count >= 6 else { return nil }
         let lower = trimmed.lowercased()
 
+        // 内部“仅打开/开局但不玩”的导航子回合不需要多步 Checklist，避免字面提示词（如“勿停在搜索结果页”）误建子项。
+        if ["仅打开", "不要玩", "navigation only", "navigation and start only", "do not play"].contains(where: { lower.contains($0) }) {
+            return nil
+        }
+
         // 持续循环类目标（如玩 2048 直到游戏结束）单独生成清晰闭环项。
         if PlannerPromptBuilder.isContinuousUntilGoalRequest(trimmed) {
             return GoalChecklist(items: [
@@ -117,7 +122,7 @@ public struct GoalChecklist: Equatable, Sendable {
                 let name = entry.scene?.targetName?.lowercased() ?? ""
                 return Self.containsAny(name, ["删除", "废纸篓", "delete", "trash"])
             })
-        let didInteractOrRead = verbs.contains(where: { $0 == "click" || $0 == "scroll" || $0 == "element-action" || $0 == "press" })
+        let didInteractOrRead = verbs.contains(where: { $0 == "click" || $0 == "scroll" || $0 == "element-action" || $0 == "press" || $0 == "drag" })
 
         var genericCursor = 0
         for index in items.indices {
@@ -274,12 +279,16 @@ public enum GoalCompletionVerifier: Sendable {
             return .blocked(reason: blocker)
         }
 
-        // 2. 持续游戏/直到结束类目标：若画面刚变化且未出现游戏结束信号，拦下过早的 `done`。
+        // 2. 持续游戏/直到结束类目标：必须看到真实的游戏结束信号才允许放行 `done`；
+        //    单次方向键未引起盘面变化（例如 2048 朝死方向按了一下）绝不等于游戏结束，必须打回提示换方向。
         if PlannerPromptBuilder.isContinuousUntilGoalRequest(request) {
-            if !GoalChecklist.looksLikeGameOver(snapshot), lastScreenChanged != false {
-                return .incomplete(missing: "目标仍在进行中（画面未出现结束/Game Over 标识），请基于当前画面继续推进 1–2 步且不要输出 done。")
+            if GoalChecklist.looksLikeGameOver(snapshot) {
+                return .verified
             }
-            return .verified
+            if lastScreenChanged == false {
+                return .incomplete(missing: "游戏尚未结束，且上一步方向未引起盘面变化；请换一个不同方向键（或先点击棋盘区域聚焦）继续推进，未出现 Game Over/游戏结束/再来一局 前不要输出 done。")
+            }
+            return .incomplete(missing: "目标仍在进行中（画面未出现结束/Game Over 标识），请基于当前画面继续推进 1–2 步且不要输出 done。")
         }
 
         // 3. 要求写入/整理内容进备忘录/文档，但从未发生过任何文本写入操作。
@@ -560,6 +569,7 @@ public actor MiniCPMTaskRegistry {
     public enum TaskKind: String, Equatable, Sendable {
         case webResearch
         case shell
+        case fruitSlicer
         case desktop
     }
 

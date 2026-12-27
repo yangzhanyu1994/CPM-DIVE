@@ -239,6 +239,11 @@ public struct PlannerPromptBuilder: Sendable {
     public static func isContinuousUntilGoalRequest(_ requestText: String) -> Bool {
         let normalized = requestText.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return false }
+        // 内部“仅打开/开局但不玩”的导航子回合绝不应进入持续游戏验收门，避免开局完成后的 `done` 被误拦截。
+        let nonPlayMarkers = ["仅打开", "不要玩", "navigation only", "navigation and start only", "do not play"]
+        if nonPlayMarkers.contains(where: { normalized.contains($0) }) {
+            return false
+        }
         let keywords = [
             "一直", "持续", "直到", "玩到", "玩游戏", "帮我玩", "自动玩", "继续玩", "通关", "游戏结束",
             "2048", "一局", "打完", "玩完", "循环", "不停",

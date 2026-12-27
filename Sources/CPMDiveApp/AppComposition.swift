@@ -1727,7 +1727,9 @@ final class AppComposition {
                     runRequestWithTaskID: { [assembly, weak self] request, resumeTaskID in
                     // 先按请求判定归属任务类型，再在路由前经任务注册表核验 task_id 与原任务类型，并获取唯一执行代次！
                     let taskKind: MiniCPMTaskRegistry.TaskKind
-                    if WebResearchToNotesPipeline.matches(request), researchGenerator != nil {
+                    if FruitSlicerFastPathPipeline.isEnabled, FruitSlicerFastPathPipeline.matches(request) {
+                        taskKind = .fruitSlicer
+                    } else if WebResearchToNotesPipeline.matches(request), researchGenerator != nil {
                         taskKind = .webResearch
                     } else if ShellTaskPipeline.matches(request), researchGenerator != nil {
                         taskKind = .shell
@@ -1769,6 +1771,111 @@ final class AppComposition {
                         priorSteps = steps
                     }
 
+                    // 切水果本地 30fps 高频视觉追踪快通道：零云端规划延迟，直接抓画布帧预测落点并极速挥刀。
+                    if taskKind == .fruitSlicer {
+                        let slicerTask = Task.detached(priority: .userInitiated) {
+                            await FruitSlicerFastPathPipeline.run(
+                                request: request,
+                                locale: locale,
+                                input: assembly.input,
+                                onStatus: { status in
+                                    guard await taskRegistry.isActive(taskID: taskID, executionToken: executionToken) else { return }
+                                    await assembly.overlay.show(state: .acting, detail: status)
+                                },
+                                onLog: { ShortcutTrace.log($0) },
+                                navigateToTargetPage: { navGoal in
+                                    final class SlicerNavTimeoutBox: @unchecked Sendable {
+                                        private let lock = NSLock()
+                                        private var flag = false
+                                        func mark() { lock.withLock { flag = true } }
+                                        var value: Bool { lock.withLock { flag } }
+                                    }
+                                    let timedOut = SlicerNavTimeoutBox()
+                                    let navTranscript = MiniCPMDesktopTools.addressedTranscript(request: navGoal, locale: locale)
+                                    let navTask = Task {
+                                        await current.runTurn(
+                                            transcript: navTranscript,
+                                            bypassCompletionVerification: true
+                                        )
+                                    }
+                                    let navGuard = Task {
+                                        try? await Task.sleep(for: .seconds(55))
+                                        guard !Task.isCancelled else { return }
+                                        timedOut.mark()
+                                        await current.interrupt(source: .ui)
+                                    }
+                                    await navTask.value
+                                    navGuard.cancel()
+                                    if timedOut.value {
+                                        return .timedOut
+                                    }
+                                    switch await current.lastTurnOutcome {
+                                    case .completed, .answered: return .succeeded
+                                    case .cancelled: return .cancelled
+                                    case .stepLimitReached: return .timedOut
+                                    case let .blocked(reason): return .failed(reason ?? "导航被阻断")
+                                    case let .unverified(reason): return .failed(reason ?? "未能确认打开游戏")
+                                    case let .failed(reason): return .failed(reason ?? "导航失败")
+                                    case .noAction: return .failed("未执行导航操作")
+                                    }
+                                },
+                                isExecutionStillAuthorized: {
+                                    await taskRegistry.isActive(taskID: taskID, executionToken: executionToken)
+                                }
+                            )
+                        }
+                        let attached = await taskRegistry.attachCancel(taskID: taskID, executionToken: executionToken) {
+                            slicerTask.cancel()
+                        }
+                        guard attached else {
+                            return Self.miniCPMToolJSON([
+                                "task_id": taskID,
+                                "status": "cancelled",
+                                "message": "Task was stopped before launch.",
+                            ])
+                        }
+                        let outcome = await slicerTask.value
+                        await taskRegistry.detachCancel(taskID: taskID, executionToken: executionToken)
+                        let payload: [String: String]
+                        switch outcome.status {
+                        case .succeeded:
+                            payload = ["task_id": taskID, "status": "done", "result": outcome.message]
+                        case .cancelled:
+                            if outcome.userInterrupted {
+                                payload = [
+                                    "task_id": taskID,
+                                    "status": "cancelled",
+                                    "user_interrupted": "true",
+                                    "message": outcome.message,
+                                ]
+                            } else {
+                                payload = [
+                                    "task_id": taskID,
+                                    "status": "cancelled",
+                                    "message": outcome.message,
+                                ]
+                            }
+                        case .failed:
+                            payload = ["task_id": taskID, "status": "failed", "message": outcome.message]
+                        }
+                        let accepted = await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
+                        if accepted {
+                            if outcome.status == .succeeded {
+                                await MainActor.run { self?.requestMade = true }
+                            } else if outcome.status == .cancelled, outcome.userInterrupted {
+                                await connectionControl.markUserTakeover()
+                                await MainActor.run { self?.isMiniCPMPausedByTakeover = true }
+                            }
+                            await assembly.overlay.showAnswer(outcome.message, isComplete: true)
+                            return Self.miniCPMToolJSON(payload)
+                        }
+                        return Self.miniCPMToolJSON([
+                            "task_id": taskID,
+                            "status": "cancelled",
+                            "message": "Task was stopped by the user; late result discarded.",
+                        ])
+                    }
+
                     // 优先识别「网页/官网产品列表调研整理 → 写入备忘录」类跨应用闭环任务，直接用强模型端到端完成，
                     // 放入独立非托管 Task 避免面壁服务端瞬时重连误杀正在整理的笔记，且不再回退触发双重执行与截断。
                     if taskKind == .webResearch, let generator = researchGenerator {
@@ -1803,7 +1910,12 @@ final class AppComposition {
                                     }
                                     let timedOut = NavTimeoutBox()
                                     let navTranscript = MiniCPMDesktopTools.addressedTranscript(request: navGoal, locale: locale)
-                                    let navTask = Task { await current.runTurn(transcript: navTranscript) }
+                                    let navTask = Task {
+                                        await current.runTurn(
+                                            transcript: navTranscript,
+                                            bypassCompletionVerification: true
+                                        )
+                                    }
                                     let navGuard = Task {
                                         try? await Task.sleep(for: .seconds(45))
                                         guard !Task.isCancelled else { return }
@@ -1958,8 +2070,8 @@ final class AppComposition {
                     let before = Set(await assembly.journal.entries().map(\.id))
                     let answerBefore = await MainActor.run { self?.overlay.currentAnswerText }
                     let isContinuous = PlannerPromptBuilder.isContinuousUntilGoalRequest(request)
-                    // 持续/游戏任务按 12s 切分续跑保活；普通一次性创建/写入任务放宽到 35s，避免腰斩后重做。
-                    let watchdogSeconds = isContinuous ? 12 : 35
+                    // 持续/游戏任务按 28s 切分续跑保活（足够流畅推进十几步且避免频繁腰斩切 task_id）；普通任务 35s。
+                    let watchdogSeconds = isContinuous ? 28 : 35
                     final class WatchdogYieldBox: @unchecked Sendable {
                         private let lock = NSLock()
                         private var triggered = false

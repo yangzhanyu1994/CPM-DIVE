@@ -314,6 +314,8 @@ public actor SessionCoordinator {
     private var turnChecklist: GoalChecklist?
     /// 防止端到端网页调研管道在触发导航子目标时递归重入。
     private var inWebResearchNavigation = false
+    /// 供外部快通道（如切水果前置导航开局、网页调研导航）显式豁免多步 Checklist、专用管道重入与完成验收门。
+    private var bypassCompletionVerificationForTurn = false
     /// 独立保存导航子任务的时钟与终态，绝不覆盖外层父任务的 `activeTurnClock` / `lastTurnOutcome`。
     private var webResearchNavClock: TurnClock?
     private var webResearchNavOutcome: SessionTurnOutcome = .noAction
@@ -895,7 +897,14 @@ public actor SessionCoordinator {
     /// Convenient for text triggers and deterministic tests. `createdItemApplication`: the app in which a new
     /// note, window or tab of this same request was already created while the person spoke (live speech). The
     /// rest of the request may then be written straight into it, as when the turn's own Cmd+N ran.
-    public func runTurn(transcript: Transcript, createdItemApplication: AppRef? = nil) async {
+    public func runTurn(
+        transcript: Transcript,
+        createdItemApplication: AppRef? = nil,
+        bypassCompletionVerification: Bool = false
+    ) async {
+        let previousBypass = bypassCompletionVerificationForTurn
+        bypassCompletionVerificationForTurn = bypassCompletionVerification
+        defer { bypassCompletionVerificationForTurn = previousBypass }
         await processIncomingTranscript(transcript, awaitCompletion: true, createdItemApplication: createdItemApplication)
     }
 
@@ -2412,7 +2421,7 @@ public actor SessionCoordinator {
             lastTurnVerificationUnverifiedReason = nil
             lastTurnOutcome = .noAction
         }
-        turnChecklist = (continuedQuestion == nil && !pausesPlayer && !inWebResearchNavigation)
+        turnChecklist = (continuedQuestion == nil && !pausesPlayer && !inWebResearchNavigation && !bypassCompletionVerificationForTurn)
             ? GoalChecklist.build(for: transcript.text) : nil
         if let checklist = turnChecklist {
             let zh = transcript.locale.lowercased().hasPrefix("zh")
@@ -2445,7 +2454,7 @@ public actor SessionCoordinator {
         }
         let answeredText = continuedQuestion == nil ? transcript.text : requestText + "\n" + transcript.text
         // 若命中端到端专用管道（网页调研写备忘录 / 受控终端），按其真实状态落盘终态，绝不把失败/取消/未核实记成 completed。
-        if continuedQuestion == nil, !pausesPlayer, !inWebResearchNavigation,
+        if continuedQuestion == nil, !pausesPlayer, !inWebResearchNavigation, !bypassCompletionVerificationForTurn,
            let handler = dependencies.webResearchHandler {
             let locale = transcript.locale
             let navTranscriptLocale = locale
@@ -4032,6 +4041,28 @@ public actor SessionCoordinator {
                             if currentObservation?.elementsInvalidated == true, step.origin != .fastPath {
                                 screenChangedSinceAnswer = true
                             }
+                            if PlannerPromptBuilder.isContinuousUntilGoalRequest(transcript.text) {
+                                if lastStepChangedScreen {
+                                    // 画面仍在有效推进时重置打回计数，避免长局游戏被偶发早吐的 done 累计打满上限。
+                                    verificationRepairRounds = 0
+                                }
+                                if step.origin != .fastPath, case .press = step.action {
+                                    let pressesThisAnswer = ranThisAnswer.reduce(into: 0) { count, ran in
+                                        if case .press = ran { count += 1 }
+                                    }
+                                    if !lastStepChangedScreen {
+                                        diagnose("planner round=\(iteration) continuous key made no change; replanning from fresh screen")
+                                        pendingPlannerNote = PlannerRoundPolicy.joinedNotes(
+                                            pendingPlannerNote,
+                                            "Last key press did not move the board. Inspect the new screenshot and try a different direction (1-2 keys max, never emit done until Game Over)."
+                                        )
+                                        shouldReplan = true
+                                    } else if pressesThisAnswer >= 2 {
+                                        diagnose("planner round=\(iteration) continuous key batch reached 2; replanning from fresh screen")
+                                        shouldReplan = true
+                                    }
+                                }
+                            }
                         case .stopTurnCleanly, .stopTurnLimitReached:
                             launchDetachedTeardownIfActive(generation: generation)
                             await emitTiming(
@@ -4384,7 +4415,7 @@ public actor SessionCoordinator {
 
             // 独立完成验收门（Completion Verifier）：在规划器声称 `done` 前先拦截核验，
             // 防止“刚打开应用/卡在登录窗/没写入内容/游戏未结束”就提前谎报完成。
-            if sawTerminal, untoldRefusal == nil, unrecoveredFailure == nil, executedSteps > 0, !inWebResearchNavigation,
+            if sawTerminal, untoldRefusal == nil, unrecoveredFailure == nil, executedSteps > 0, !inWebResearchNavigation, !bypassCompletionVerificationForTurn,
                (turnChecklist != nil || PlannerPromptBuilder.isComplexMultiStepRequest(transcript.text) || PlannerPromptBuilder.isContinuousUntilGoalRequest(transcript.text)) {
                 let historyNow = await currentTurnHistory().map { entry -> JournalEntry in
                     var copy = entry

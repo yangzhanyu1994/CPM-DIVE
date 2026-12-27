@@ -129,6 +129,20 @@ struct GoalCompletionVerifierTests {
             Issue.record("Expected incomplete while 2048 is still moving, got \(gameIncomplete)")
         }
 
+        // 2048 单次方向键撞墙（lastScreenChanged == false）但未出现 Game Over 时，绝不能误判为已完成。
+        let gameWallHit = GoalCompletionVerifier.verifyDeterministic(
+            request: "打开网页玩一局2048小游戏",
+            checklist: GoalChecklist.build(for: "打开网页玩一局2048小游戏"),
+            history: [entry("press left")],
+            snapshot: nil,
+            lastScreenChanged: false
+        )
+        if case let .incomplete(missing) = gameWallHit {
+            #expect(missing.contains("不同方向"))
+        } else {
+            Issue.record("Expected incomplete when 2048 hits a wall without Game Over, got \(gameWallHit)")
+        }
+
         // 屏幕出现 Game Over 时放行。
         let chrome = AppRef(bundleID: "com.google.Chrome", name: "Google Chrome", pid: 500)
         let gameOverSnap = AccessibilitySnapshot(

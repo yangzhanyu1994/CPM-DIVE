@@ -497,10 +497,29 @@ public struct SessionAssembly: Sendable {
             hostTime: { EngineAudioInput.hostTimeNanos() }, onCommand: { [tail] in tail.begin() })
         let researchOverlay = overlay
         let researchPointerOverlay = pointerOverlay
+        let slicerInput = input
         let webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> WebNavigationOutcome) async -> DedicatedTaskResult?)?
         let completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)?
         if let generator = (router as? TextGeneratorProviding)?.textGenerator {
             webResearchHandler = { @Sendable request, locale, navigate in
+                if FruitSlicerFastPathPipeline.isEnabled, FruitSlicerFastPathPipeline.matches(request) {
+                    let outcome = await FruitSlicerFastPathPipeline.run(
+                        request: request,
+                        locale: locale,
+                        input: slicerInput,
+                        onStatus: { @Sendable status in
+                            await researchOverlay.show(state: .acting, detail: status)
+                        },
+                        navigateToTargetPage: navigate
+                    )
+                    let turnOutcome: SessionTurnOutcome
+                    switch outcome.status {
+                    case .succeeded: turnOutcome = .completed
+                    case .cancelled: turnOutcome = .cancelled
+                    case .failed: turnOutcome = .failed(outcome.message)
+                    }
+                    return DedicatedTaskResult(outcome: turnOutcome, message: outcome.message)
+                }
                 if WebResearchToNotesPipeline.matches(request) {
                     let outcome = await WebResearchToNotesPipeline.run(
                         request: request,
