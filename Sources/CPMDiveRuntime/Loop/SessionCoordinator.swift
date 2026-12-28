@@ -2480,35 +2480,49 @@ public actor SessionCoordinator {
             }
             if let result {
                 guard !Task.isCancelled, activeTurnGeneration == generation else { return }
-                await emitTiming(stage: .routeDecided, detail: result.routeTag ?? "dedicated")
-                let detail: String
-                switch result.outcome {
-                case .completed:
-                    detail = "web-research-done"
-                case .answered:
-                    detail = "answered"
-                case .stepLimitReached:
-                    detail = "limit"
-                case let .blocked(reason):
-                    lastTurnVerificationBlockReason = reason ?? result.message
-                    detail = "blocked"
-                case let .unverified(reason):
-                    lastTurnVerificationUnverifiedReason = reason ?? result.message
-                    detail = "unverified"
-                case .cancelled:
-                    detail = "cancelled"
-                case let .failed(reason):
-                    lastTurnVerificationBlockReason = reason ?? result.message
-                    detail = "failed"
-                case .noAction:
-                    detail = "nothing-done"
+                let exitDecision = DedicatedPipelineExitPolicy.decide(
+                    outcome: result.outcome,
+                    preconditionUnmet: result.preconditionUnmetWithoutSideEffect,
+                    sideEffectDispatchedOrWritten: result.sideEffectDispatched
+                )
+                if exitDecision == .fallbackToGeneralLoop {
+                    diagnose("dedicated pipeline precondition unmet without side effect; falling back to general loop")
+                } else {
+                    await emitTiming(stage: .routeDecided, detail: result.routeTag ?? "dedicated")
+                    let detail: String
+                    switch result.outcome {
+                    case .completed:
+                        detail = "web-research-done"
+                    case .answered:
+                        detail = "answered"
+                    case .stepLimitReached:
+                        detail = "limit"
+                    case let .blocked(reason):
+                        lastTurnVerificationBlockReason = reason ?? result.message
+                        detail = "blocked"
+                    case let .unverified(reason):
+                        lastTurnVerificationUnverifiedReason = reason ?? result.message
+                        detail = "unverified"
+                    case .cancelled:
+                        detail = "cancelled"
+                    case let .failed(reason):
+                        if exitDecision == .verifyExistingSideEffectFirst {
+                            lastTurnVerificationUnverifiedReason = reason ?? result.message
+                            detail = "unverified"
+                        } else {
+                            lastTurnVerificationBlockReason = reason ?? result.message
+                            detail = "failed"
+                        }
+                    case .noAction:
+                        detail = "nothing-done"
+                    }
+                    if !result.message.isEmpty {
+                        await dependencies.overlay.showAnswer(result.message, isComplete: true)
+                    }
+                    await emitTiming(stage: .turnFinished, detail: detail)
+                    await transition(to: .idle, detail: nil, expectedGeneration: generation)
+                    return
                 }
-                if !result.message.isEmpty {
-                    await dependencies.overlay.showAnswer(result.message, isComplete: true)
-                }
-                await emitTiming(stage: .turnFinished, detail: detail)
-                await transition(to: .idle, detail: nil, expectedGeneration: generation)
-                return
             }
         }
         turnRequestedNewItem = NewItemKind.requested(in: answeredText)
@@ -4477,12 +4491,13 @@ public actor SessionCoordinator {
                     let zh = transcript.locale.lowercased().hasPrefix("zh")
                     await dependencies.overlay.show(state: .thinking, detail: zh ? "正在验收任务是否完整完成…" : "Verifying completion…")
                     await emitTiming(stage: .verificationStarted, detail: "model")
-                    verdict = await modelVerifier(
+                    let modelVerdict = await modelVerifier(
                         transcript.text,
                         historyNow,
                         currentObservation?.snapshot,
                         currentObservation?.image
                     )
+                    verdict = ActionEffectPolicy.reconcile(deterministic: verdict, modelVerdict: modelVerdict)
                     await emitTiming(stage: .verificationFinished, detail: Self.verificationTimingDetail(verdict))
                 }
                 guard canContinueGeneration(generation) else { return }

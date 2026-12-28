@@ -622,11 +622,23 @@ public struct DedicatedTaskResult: Equatable, Sendable {
     public var message: String
     /// 可选路由标识（例如 `"dedicated:webResearch"`），供时序统计记录实际路由。
     public var routeTag: String?
+    /// 专用流程是否在“前置条件不满足且尚未产生任何副作用”时退出（06.3 允许安全转回通用循环）。
+    public var preconditionUnmetWithoutSideEffect: Bool
+    /// 专用流程是否已发出写入/提交副作用（为 true 时禁止切通道重跑）。
+    public var sideEffectDispatched: Bool
 
-    public init(outcome: SessionTurnOutcome, message: String, routeTag: String? = nil) {
+    public init(
+        outcome: SessionTurnOutcome,
+        message: String,
+        routeTag: String? = nil,
+        preconditionUnmetWithoutSideEffect: Bool = false,
+        sideEffectDispatched: Bool = false
+    ) {
         self.outcome = outcome
         self.message = message
         self.routeTag = routeTag
+        self.preconditionUnmetWithoutSideEffect = preconditionUnmetWithoutSideEffect
+        self.sideEffectDispatched = sideEffectDispatched
     }
 }
 
