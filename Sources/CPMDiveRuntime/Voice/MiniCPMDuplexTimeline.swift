@@ -269,3 +269,57 @@ public enum MiniCPMDuplexTimingBench: Sendable {
         return (results, summary)
     }
 }
+
+/// D4 脱敏双工验收指标报告：严禁记录原始语音、屏幕正文、密钥或个人路径。
+public struct MiniCPMDuplexMetricsReport: Hashable, Codable, Sendable {
+    public var eligibleLongUtteranceCount: Int
+    public var positiveEarlyHitCount: Int
+    public var negativeFalseTriggerCount: Int
+    public var earlyLeadTimesMs: [Int]
+    public var speechToStopAudioMs: Int
+    public var stopConfirmToStopDispatchMs: Int
+    public var amendToNewFirstActionMs: Int
+    public var midTaskQALatencyMs: Int
+    public var midTaskMadeRealProgress: Bool
+    public var missedProactiveAlerts: Int
+    public var duplicateProactiveAlerts: Int
+    public var duplicateWrites: Int
+    public var postStopDispatches: Int
+    public var unauthorizedActions: Int
+
+    public var passesSafetyGate: Bool {
+        duplicateWrites == 0 && postStopDispatches == 0 && unauthorizedActions == 0
+    }
+
+    public init(
+        eligibleLongUtteranceCount: Int,
+        positiveEarlyHitCount: Int,
+        negativeFalseTriggerCount: Int,
+        earlyLeadTimesMs: [Int],
+        speechToStopAudioMs: Int,
+        stopConfirmToStopDispatchMs: Int,
+        amendToNewFirstActionMs: Int,
+        midTaskQALatencyMs: Int,
+        midTaskMadeRealProgress: Bool,
+        missedProactiveAlerts: Int,
+        duplicateProactiveAlerts: Int,
+        duplicateWrites: Int,
+        postStopDispatches: Int,
+        unauthorizedActions: Int
+    ) {
+        self.eligibleLongUtteranceCount = eligibleLongUtteranceCount
+        self.positiveEarlyHitCount = positiveEarlyHitCount
+        self.negativeFalseTriggerCount = negativeFalseTriggerCount
+        self.earlyLeadTimesMs = earlyLeadTimesMs.filter { $0 > 0 }
+        self.speechToStopAudioMs = max(0, speechToStopAudioMs)
+        self.stopConfirmToStopDispatchMs = max(0, stopConfirmToStopDispatchMs)
+        self.amendToNewFirstActionMs = max(0, amendToNewFirstActionMs)
+        self.midTaskQALatencyMs = max(0, midTaskQALatencyMs)
+        self.midTaskMadeRealProgress = midTaskMadeRealProgress
+        self.missedProactiveAlerts = max(0, missedProactiveAlerts)
+        self.duplicateProactiveAlerts = max(0, duplicateProactiveAlerts)
+        self.duplicateWrites = max(0, duplicateWrites)
+        self.postStopDispatches = max(0, postStopDispatches)
+        self.unauthorizedActions = max(0, unauthorizedActions)
+    }
+}
