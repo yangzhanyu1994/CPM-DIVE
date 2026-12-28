@@ -445,7 +445,8 @@ public enum MiniCPMRealtimeProtocol: Sendable {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (object["type"] as? String) == "session.created"
         else { return nil }
-        let config = (object["config"] as? [String: Any])
+        let config = (object["session_config"] as? [String: Any])
+            ?? (object["config"] as? [String: Any])
             ?? (object["session"] as? [String: Any])
             ?? (object["capabilities"] as? [String: Any])
             ?? object
@@ -453,7 +454,7 @@ public enum MiniCPMRealtimeProtocol: Sendable {
         let generateAudio = boolValue(config["generate_audio"]) ?? boolValue(object["generate_audio"])
         let mode = safeCapabilityString(config["mode"] ?? object["mode"])
         let maxSliceNums = intValue(config["max_slice_nums"]) ?? intValue(object["max_slice_nums"])
-        let model = safeCapabilityString(config["model"] ?? object["model"])
+        let model = safeCapabilityString(config["model"] ?? object["model"] ?? object["model_family"])
         let serverVersion = safeCapabilityString(config["server_version"] ?? object["server_version"] ?? object["version"])
         let rawEvents = (config["supported_input_events"] as? [String])
             ?? (object["supported_input_events"] as? [String])
@@ -479,7 +480,7 @@ public enum MiniCPMRealtimeProtocol: Sendable {
               (object["type"] as? String) == "session.created"
         else { return [] }
         var keys = Set(object.keys.filter(isSafeMetadataKey))
-        for containerKey in ["config", "session", "capabilities"] {
+        for containerKey in ["session_config", "config", "session", "capabilities"] {
             if let nested = object[containerKey] as? [String: Any] {
                 for key in nested.keys where isSafeMetadataKey(key) {
                     keys.insert("\(containerKey).\(key)")
@@ -515,11 +516,17 @@ public enum MiniCPMRealtimeProtocol: Sendable {
         }
 
         // 1. 官方 MiniCPM-o 5.5 协议字段：`tool_events` 与 `standalone_events`。
+        // 实盘确认 `tool_events` 可能同时包含服务端下发调用事件（type 含 call 但不含 result）与消费回执（type 含 result 或无 type），
+        // 仅将 result 类事件视为 `input.tool_result` 的服务端消费回执，绝不把调用下发误当消费回执。
         if let rawToolEvents = object["tool_events"] as? [Any] {
             for item in rawToolEvents {
                 if let str = item as? String {
                     appendToolAck(id: str, consumed: true)
                 } else if let dict = item as? [String: Any] {
+                    let eventType = (dict["type"] as? String)?.lowercased() ?? ""
+                    if !eventType.isEmpty, !eventType.contains("result"), !eventType.contains("ack"), !eventType.contains("consumed") {
+                        continue
+                    }
                     let id = (dict["tool_call_id"] as? String)
                         ?? (dict["call_id"] as? String)
                         ?? (dict["id"] as? String)

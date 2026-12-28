@@ -189,7 +189,7 @@ import CPMDiveCore
         )
 
         let unitStarted = """
-        {"type":"response.unit.started","unit_index":6,"input_id":"unit_000006","consumed_tool_call_ids":["tc_11"],"consumed_event_ids":["evt_8"]}
+        {"type":"response.unit.started","unit_index":6,"input_id":"unit_000006","tool_events":[{"tool_call_id":"tc_11","type":"tool_call"},{"tool_call_id":"tc_11","type":"tool_result"}],"standalone_events":[{"event_id":"evt_8"}]}
         """
         #expect(try MiniCPMRealtimeProtocol.decodeEvent(unitStarted) == .unitStarted(unitIndex: 6, inputID: "unit_000006"))
         let acks = MiniCPMRealtimeProtocol.decodeUnitConsumedAcks(unitStarted)
@@ -197,6 +197,22 @@ import CPMDiveCore
             .toolResultAck(id: "tc_11", consumed: true, unitIndex: 6),
             .standaloneEventAck(id: "evt_8", consumed: true, unitIndex: 6),
         ])
+
+        // 仅含 tool_call 下发事件时绝不误判为 tool_result 消费回执。
+        let callOnlyUnit = """
+        {"type":"response.unit.started","unit_index":7,"tool_events":[{"tool_call_id":"tc_12","type":"tool_call"}],"standalone_events":[]}
+        """
+        #expect(MiniCPMRealtimeProtocol.decodeUnitConsumedAcks(callOnlyUnit).isEmpty)
+
+        // 线上实测 session.created 键名：session_config + model_family。
+        let liveCreated = """
+        {"type":"session.created","session_id":"sess_live","mode":"full_duplex","model_family":"MiniCPM-o-5.5","session_config":{"fc_duplex":true,"generate_audio":false,"max_slice_nums":2}}
+        """
+        let liveCaps = try #require(MiniCPMRealtimeProtocol.decodeSessionCapabilities(liveCreated))
+        #expect(liveCaps.mode == "full_duplex")
+        #expect(liveCaps.model == "MiniCPM-o-5.5")
+        #expect(liveCaps.fcDuplex == true)
+        #expect(liveCaps.maxSliceNums == 2)
     }
 }
 
