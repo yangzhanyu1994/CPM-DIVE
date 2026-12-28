@@ -30,20 +30,28 @@ public enum TaskAllowedOperations: String, Equatable, Hashable, Codable, Sendabl
     case readAndWrite
 }
 
-/// 任务执行预算：统一传递步数、单轮时限与实时续跑切片时长。
-public struct TaskExecutionBudget: Equatable, Hashable, Codable, Sendable {
+/// 任务执行预算：统一传递步数、精确单轮时限（保留亚秒级测试配置）与实时续跑切片时长。
+public struct TaskExecutionBudget: Equatable, Hashable, Sendable {
     public var maxStepsPerTurn: Int
-    public var turnTimeLimitSeconds: Int
+    public var turnTimeLimit: Duration
     public var realtimeWatchdogSeconds: Int
 
-    public init(maxStepsPerTurn: Int, turnTimeLimitSeconds: Int, realtimeWatchdogSeconds: Int) {
+    public init(maxStepsPerTurn: Int, turnTimeLimit: Duration, realtimeWatchdogSeconds: Int) {
         self.maxStepsPerTurn = max(1, maxStepsPerTurn)
-        self.turnTimeLimitSeconds = max(1, turnTimeLimitSeconds)
+        self.turnTimeLimit = turnTimeLimit
         self.realtimeWatchdogSeconds = max(1, realtimeWatchdogSeconds)
     }
 
-    public var turnTimeLimit: Duration {
-        .seconds(turnTimeLimitSeconds)
+    public init(maxStepsPerTurn: Int, turnTimeLimitSeconds: Int, realtimeWatchdogSeconds: Int) {
+        self.init(
+            maxStepsPerTurn: maxStepsPerTurn,
+            turnTimeLimit: .seconds(max(1, turnTimeLimitSeconds)),
+            realtimeWatchdogSeconds: realtimeWatchdogSeconds
+        )
+    }
+
+    public var turnTimeLimitSeconds: Int {
+        max(0, Int(turnTimeLimit.components.seconds))
     }
 }
 
@@ -232,7 +240,6 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
         let trimmed = requestText.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
         let intent = TaskIntentClassification.analyze(trimmed)
-        let baseSeconds = max(1, Int(baseTurnTimeLimit.components.seconds))
 
         // 内部“仅打开/开局但不玩”的导航子回合绝不进入持续游戏或放宽预算。
         if isDedicatedNavigationSubstep(trimmed) {
@@ -243,7 +250,7 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
                 stopCondition: .goalCompleted,
                 budget: TaskExecutionBudget(
                     maxStepsPerTurn: baseMaxSteps,
-                    turnTimeLimitSeconds: baseSeconds,
+                    turnTimeLimit: baseTurnTimeLimit,
                     realtimeWatchdogSeconds: 35
                 ),
                 intent: intent
@@ -253,7 +260,7 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
         // 1. 仅当明确要求“玩游戏到结束 / 玩一局某游戏”时，才启用 `.playGameUntilEnd` + `.gameOver`。
         if isExplicitPlayGameUntilEnd(lower) {
             let maxSteps = baseMaxSteps >= 12 ? max(baseMaxSteps, 80) : baseMaxSteps
-            let timeLimit = baseSeconds >= 60 ? max(baseSeconds, 180) : baseSeconds
+            let timeLimit = baseTurnTimeLimit >= .seconds(60) ? max(baseTurnTimeLimit, .seconds(180)) : baseTurnTimeLimit
             return TaskExecutionSpec(
                 goal: trimmed,
                 continuationMode: .playGameUntilEnd,
@@ -261,7 +268,7 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
                 stopCondition: .gameOver,
                 budget: TaskExecutionBudget(
                     maxStepsPerTurn: maxSteps,
-                    turnTimeLimitSeconds: timeLimit,
+                    turnTimeLimit: timeLimit,
                     realtimeWatchdogSeconds: 28
                 ),
                 intent: intent
@@ -271,7 +278,7 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
         // 2. 非游戏“直到看到/找到/出现 X”类持续操作：允许持续滚动/翻页，但绝不采用游戏结束信号。
         if let visibleTarget = extractUntilVisibleTarget(from: trimmed) {
             let maxSteps = baseMaxSteps >= 12 ? max(baseMaxSteps, 32) : baseMaxSteps
-            let timeLimit = baseSeconds >= 60 ? max(baseSeconds, 120) : baseSeconds
+            let timeLimit = baseTurnTimeLimit >= .seconds(60) ? max(baseTurnTimeLimit, .seconds(120)) : baseTurnTimeLimit
             let allowed: TaskAllowedOperations = intent.isWriteIntent ? .readAndWrite : .readOnly
             return TaskExecutionSpec(
                 goal: trimmed,
@@ -280,7 +287,7 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
                 stopCondition: .targetVisible(target: visibleTarget),
                 budget: TaskExecutionBudget(
                     maxStepsPerTurn: maxSteps,
-                    turnTimeLimitSeconds: timeLimit,
+                    turnTimeLimit: timeLimit,
                     realtimeWatchdogSeconds: 30
                 ),
                 intent: intent
@@ -296,7 +303,7 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
                 stopCondition: .valueReadback(expectedValue: expectedValue),
                 budget: TaskExecutionBudget(
                     maxStepsPerTurn: baseMaxSteps,
-                    turnTimeLimitSeconds: baseSeconds,
+                    turnTimeLimit: baseTurnTimeLimit,
                     realtimeWatchdogSeconds: 35
                 ),
                 intent: intent
@@ -319,7 +326,7 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
             stopCondition: .goalCompleted,
             budget: TaskExecutionBudget(
                 maxStepsPerTurn: baseMaxSteps,
-                turnTimeLimitSeconds: baseSeconds,
+                turnTimeLimit: baseTurnTimeLimit,
                 realtimeWatchdogSeconds: 35
             ),
             intent: intent
