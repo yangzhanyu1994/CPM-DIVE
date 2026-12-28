@@ -185,9 +185,10 @@ public struct FileTaskSpec: Equatable, Hashable, Codable, Sendable {
         return nil
     }
 
-    /// 提取型号标签（如 X7、X8、M3、D200i），正确处理“先别拷 X7，改找 X8”等改口句式，排除被否定修饰的旧型号。
+    /// 提取型号标签（如 X7、X8、M3、D200i），兼容中文无空格紧密拼接（如“里X7最新版”），正确处理“先别拷 X7，改找 X8”等改口句式。
     private static func extractModelTag(from text: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: #"\b([A-Za-z]{1,2}\d{1,4}[A-Za-z]?)\b"#) else {
+        // 使用 ASCII 字母/数字负向环视代替 \b，避免 ICU 将汉字视为 \w 导致“里X7最”匹配失败。
+        guard let regex = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9])([A-Za-z]{1,2}\d{1,4}[A-Za-z]?)(?![A-Za-z0-9])"#) else {
             return nil
         }
         // 1. 若句中出现明确改口转向词（改找/改成/改为/换成/换找），优先从转向词之后提取新目标型号。

@@ -40,6 +40,7 @@ struct FileTaskVerificationTests {
     @Test func allFourReviewPhrasingsForceFileVerificationAndNeverSkip() throws {
         let phrasings = [
             "把 X7 最新中文版说明书复制到桌面",
+            "把测试资料夹里X7最新版中文说明书复制一份到桌面，保留原名",
             "打开访达，找到 X7 最新的中文说明书，复制到桌面",
             "打开访达，然后把 X7 最新的中文说明书复制到桌面",
             "打开访达，搜索 X7 最新的中文说明书，复制到桌面",
