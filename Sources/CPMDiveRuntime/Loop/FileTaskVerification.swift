@@ -473,12 +473,16 @@ public struct LocalFileTaskVerifier: Sendable {
         let resolvedSourceURL: URL?
         if let sourceOverrideURL {
             resolvedSourceURL = sourceOverrideURL
-        } else {
+        } else if let destURL, exists, readable {
+            // R4.4 隐私与性能硬约束：仅在目标目录的直接一级子目录中按文件名定位受控源目录，
+            // 绝不触碰 Documents/Downloads 等无关用户目录，也绝不读取无关目录文件内容。
             resolvedSourceURL = Self.resolveControlledSourceDirectory(
                 spec: spec,
-                searchRoots: [desktopDirectoryURL, documentsDirectoryURL, downloadsDirectoryURL],
+                searchRoots: [destURL],
                 fileManager: fm
             )
+        } else {
+            resolvedSourceURL = nil
         }
 
         var sourceBaselineFiles: [String: FileEntrySnapshot] = [:]
@@ -511,14 +515,14 @@ public struct LocalFileTaskVerifier: Sendable {
         )
     }
 
-    /// 通用解析受控源目录（仅枚举用户已授权根目录的直接一级子目录，绝不硬编码目录名也不递归扫描全盘）。
+    /// 通用解析受控源目录（仅枚举目标目录的直接一级子目录并只核对文件名，绝不读取无关文件内容或递归扫盘）。
     private static func resolveControlledSourceDirectory(
         spec: FileTaskSpec,
         searchRoots: [URL],
         fileManager fm: FileManager
     ) -> URL? {
         let hintLower = spec.sourceDirectoryHint?.lowercased()
-        // 1. 先按指令中的目录名提示匹配直接子目录（支持精确或子串匹配，如“测试资料夹”匹配“CPM-DIVE-测试资料夹”）。
+        // 1. 先按指令中的目录名提示匹配直接子目录（支持精确或子串匹配）。
         if let hintLower, !hintLower.isEmpty {
             for root in searchRoots {
                 guard let children = try? fm.contentsOfDirectory(
@@ -535,7 +539,7 @@ public struct LocalFileTaskVerifier: Sendable {
                 }
             }
         }
-        // 2. 若未显式点名目录或未命中名字，再在目标直接一级子目录中查找唯一包含匹配候选文件的受控子目录。
+        // 2. 若未显式点名目录或未命中名字，仅按文件名（不读文件内容）查找唯一含匹配候选文件的直接子目录。
         guard spec.modelTag != nil || spec.expectedExtension != nil else { return nil }
         for root in searchRoots {
             guard let children = try? fm.contentsOfDirectory(
@@ -546,10 +550,10 @@ public struct LocalFileTaskVerifier: Sendable {
             var matchedDirs: [URL] = []
             for child in children {
                 guard (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
-                      fm.isReadableFile(atPath: child.path)
+                      fm.isReadableFile(atPath: child.path),
+                      let entries = try? fm.contentsOfDirectory(at: child, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
                 else { continue }
-                let files = snapshotDirectory(child, fileManager: fm)
-                if files.values.contains(where: { matchesSpec($0.fileName, spec: spec, ignoreVersionInName: true) }) {
+                if entries.contains(where: { matchesSpec($0.lastPathComponent, spec: spec, ignoreVersionInName: true) }) {
                     matchedDirs.append(child)
                 }
             }
