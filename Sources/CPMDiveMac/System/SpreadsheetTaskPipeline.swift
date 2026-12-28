@@ -1,0 +1,433 @@
+import AppKit
+import Foundation
+import os
+import CPMDiveCore
+import CPMDivePlatform
+import CPMDiveProviders
+import CPMDiveRuntime
+
+/// 端到端「客户随说随做 + 多轮口述改样式/公式 → 零依赖生成标准 `.xlsx` → WPS/系统表格立即打开」执行管线。
+public enum SpreadsheetTaskPipeline: Sendable {
+    public enum Status: Equatable, Sendable {
+        case unmatched
+        case planFailed
+        case cancelled
+        case failed
+        case succeeded
+    }
+
+    public struct Outcome: Equatable, Sendable {
+        public var status: Status
+        public var fileURL: URL?
+        public var revision: Int
+        public var sheetCount: Int
+        public var message: String
+
+        public init(
+            status: Status,
+            fileURL: URL? = nil,
+            revision: Int = 1,
+            sheetCount: Int = 0,
+            message: String
+        ) {
+            self.status = status
+            self.fileURL = fileURL
+            self.revision = revision
+            self.sheetCount = sheetCount
+            self.message = message
+        }
+    }
+
+    /// 记录最近一次由管线生成的活跃工作簿，支持后续多轮自然语言增量修改（加框线、改颜色、加公式、增删行列等）。
+    public struct ActiveSession: Equatable, Sendable {
+        public var baseName: String
+        public var fileURL: URL
+        public var spec: SpreadsheetWorkbookSpec
+        public var revision: Int
+        public var updatedAt: Date
+        public var preferredAppBundleID: String?
+    }
+
+    private static let sessionTTLSeconds: TimeInterval = 2 * 60 * 60
+    private static let sessionState = OSAllocatedUnfairLock<ActiveSession?>(initialState: nil)
+
+    public static func currentSession(now: Date = Date()) -> ActiveSession? {
+        sessionState.withLock { state in
+            guard let active = state else { return nil }
+            if now.timeIntervalSince(active.updatedAt) > sessionTTLSeconds {
+                state = nil
+                return nil
+            }
+            return active
+        }
+    }
+
+    public static func resetSessionForTesting() {
+        sessionState.withLock { $0 = nil }
+    }
+
+    /// 供测试或外部恢复活跃工作簿上下文。
+    public static func setActiveSessionForTesting(_ session: ActiveSession?) {
+        sessionState.withLock { $0 = session }
+    }
+
+    /// 判断自然语言请求是否属于「随说随做电子表格」或「多轮口述修改当前活跃表格」。
+    public static func matches(_ request: String, now: Date = Date()) -> Bool {
+        let trimmed = request.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        guard trimmed.count >= 4 else { return false }
+
+        // 严格排除否定语境、高风险敏感词、文件复制/移动、网页写备忘录、显式终端命令与游戏。
+        let negativePrefixes = ["不要", "别", "不用", "勿", "取消", "先别", "千万别"]
+        if negativePrefixes.contains(where: { lower.hasPrefix($0) }) { return false }
+        let forbiddenCues = [
+            "删除", "删掉", "清空", "废纸篓", "付款", "支付", "下单", "转账", "密码",
+            "复制一份", "复制到", "拷贝到", "拷到", "移动到", "移到",
+            "用终端", "终端执行", "终端运行", "命令行", "跑个脚本", "运行脚本", "快捷指令",
+            "2048", "切水果", "切西瓜",
+            "copy to", "move to", "delete", "remove", "pay", "password", "in terminal",
+        ]
+        if forbiddenCues.contains(where: { lower.contains($0) }) { return false }
+        if WebResearchToNotesPipeline.matches(trimmed) { return false }
+
+        // 1. 新建/制作任意电子表格。
+        let tableNouns = [
+            "表格", "excel", "xlsx", "电子表", "工作表", "排班表", "预算表", "统计表", "明细表",
+            "成本表", "财务表", "工资表", "计划表", "成绩表", "报价表", "日程表", "对账表", "清单表",
+            "支出表", "收入表", "销售表", "考勤表", "进度表", "登记表", "花名册", "spreadsheet", "worksheet",
+        ]
+        let createVerbs = [
+            "做", "建", "生成", "创建", "画", "写", "整理成", "做成", "弄个", "弄一个", "搞个", "搞一个",
+            "来个", "来一个", "出一个", "做一张", "建一张", "做一个", "做个", "新建",
+            "create", "make", "build", "generate",
+        ]
+        if tableNouns.contains(where: { lower.contains($0) }),
+           createVerbs.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        // “用WPS/打开WPS + 做一个XX表” 等带表字样的创作需求。
+        if (lower.contains("wps") || lower.contains("excel") || lower.contains("numbers")),
+           (lower.contains("表") || lower.contains("sheet") || lower.contains("table")),
+           createVerbs.contains(where: { lower.contains($0) }) {
+            return true
+        }
+
+        // 2. 多轮口述增量修改最近刚创建/打开的活跃工作簿。
+        guard currentSession(now: now) != nil else { return false }
+        let unrelatedApps = [
+            "打开浏览器", "打开chrome", "打开safari", "打开访达", "打开计算器", "打开微信", "打开备忘录",
+            "查一下天气", "查天气", "搜一下", "搜索", "显示桌面", "桌面有什么",
+        ]
+        if unrelatedApps.contains(where: { lower.contains($0) }) { return false }
+
+        let editSignals = [
+            "框线", "边框", "外框", "内框", "表头", "单元格", "合并", "居中", "左对齐", "右对齐",
+            "加粗", "斜体", "底色", "背景色", "标红", "标黄", "标绿", "标蓝", "改颜色", "字体", "字号",
+            "列宽", "行高", "公式", "合计", "汇总", "求和", "总计", "平均", "筛选", "冻结",
+            "工作表", "sheet", "加一列", "加一行", "添一列", "添一行", "增加一列", "增加一行",
+            "删一列", "删一行", "去掉一列", "去掉一行", "表格", "这列", "这行", "第一列", "第二列", "第三列",
+            "第一行", "第二行", "第三行", "最后一行", "最后一列", "千分位", "百分比", "货币", "人民币",
+            "border", "header", "formula", "merge", "bold", "column", "row", "sheet",
+        ]
+        let editVerbs = [
+            "加", "改", "换", "设", "调", "删", "去", "补", "填", "合并", "居中", "加粗", "冻结", "筛选",
+            "标", "变", "更新", "修改", "加上", "添加", "增加", "设置", "调整", "add", "set", "change", "update", "bold", "merge",
+        ]
+        if editSignals.contains(where: { lower.contains($0) }),
+           editVerbs.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        return false
+    }
+
+    /// 执行完整的动态制表 / 多轮改表闭环。
+    public static func run(
+        request: String,
+        generator: any GeneratorProvider,
+        overlay: any Overlay,
+        locale: String,
+        outputDirectory: URL? = nil,
+        isExecutionStillAuthorized: (@Sendable () async -> Bool)? = nil,
+        openFile: (@Sendable (URL, String?) async -> Bool)? = nil
+    ) async -> Outcome {
+        let zh = locale.lowercased().hasPrefix("zh")
+        guard matches(request) else {
+            return Outcome(status: .unmatched, message: "")
+        }
+        func isStillAuthorized() async -> Bool {
+            guard !Task.isCancelled else { return false }
+            return await isExecutionStillAuthorized?() ?? true
+        }
+        guard await isStillAuthorized() else {
+            return Outcome(status: .cancelled, message: zh ? "已取消制作表格。" : "Spreadsheet generation cancelled.")
+        }
+
+        let active = currentSession()
+        let isIncrementalEdit = shouldTreatAsIncrementalEdit(request: request, active: active)
+        await overlay.show(
+            state: .thinking,
+            detail: zh
+                ? (isIncrementalEdit ? "CPM DIVE · 正在按你的要求修改表格与样式…" : "CPM DIVE · 正在设计表格结构与样式…")
+                : (isIncrementalEdit ? "Updating spreadsheet…" : "Designing spreadsheet…")
+        )
+
+        guard let planned = try? await planWorkbook(
+            request: request,
+            existing: isIncrementalEdit ? active?.spec : nil,
+            generator: generator
+        ), !planned.sheets.isEmpty else {
+            guard await isStillAuthorized() else {
+                return Outcome(status: .cancelled, message: zh ? "已取消制作表格。" : "Spreadsheet generation cancelled.")
+            }
+            return Outcome(
+                status: .planFailed,
+                message: zh ? "未能生成有效的表格结构，将改用桌面操作继续。" : "Could not generate spreadsheet structure."
+            )
+        }
+
+        guard await isStillAuthorized() else {
+            return Outcome(status: .cancelled, message: zh ? "已取消制作表格。" : "Spreadsheet generation cancelled.")
+        }
+
+        let targetDir = outputDirectory ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true)
+        let preferredBundle = resolvePreferredAppBundleID(request: request, previous: isIncrementalEdit ? active?.preferredAppBundleID : nil)
+        let nextRevision: Int
+        let baseName: String
+        let targetURL: URL
+        if isIncrementalEdit, let active {
+            nextRevision = active.revision + 1
+            baseName = active.baseName
+            // 使用修订后缀写入新文件，确保 WPS/Excel 直接弹开并展示最新样式，且保留前一版不丢数据。
+            targetURL = uniqueOutputURL(in: active.fileURL.deletingLastPathComponent(), baseName: "\(baseName)_v\(nextRevision)")
+        } else {
+            nextRevision = 1
+            baseName = planned.safeFileBaseName
+            targetURL = uniqueOutputURL(in: targetDir, baseName: baseName)
+        }
+
+        await overlay.show(
+            state: .acting,
+            detail: zh ? "CPM DIVE · 正在生成 \(targetURL.lastPathComponent)…" : "Writing \(targetURL.lastPathComponent)…"
+        )
+
+        do {
+            try XLSXWorkbookWriter.write(planned, to: targetURL)
+        } catch {
+            let msg = zh ? "写入表格文件失败，请检查桌面写入权限。" : "Failed to write spreadsheet file."
+            await overlay.showAnswer(msg, isComplete: true)
+            return Outcome(status: .failed, message: msg)
+        }
+
+        guard await isStillAuthorized() else {
+            return Outcome(status: .cancelled, fileURL: targetURL, revision: nextRevision, sheetCount: planned.sheets.count, message: zh ? "已取消打开表格。" : "Cancelled before opening spreadsheet.")
+        }
+
+        let opener = openFile ?? { url, bundleID in
+            await openInPreferredSpreadsheetApp(url: url, preferredBundleID: bundleID)
+        }
+        let opened = await opener(targetURL, preferredBundle)
+
+        sessionState.withLock { state in
+            state = ActiveSession(
+                baseName: baseName,
+                fileURL: targetURL,
+                spec: planned,
+                revision: nextRevision,
+                updatedAt: Date(),
+                preferredAppBundleID: preferredBundle
+            )
+        }
+
+        let sheetDesc = planned.sheets.map { "\($0.name)(\($0.rows.count)行)" }.joined(separator: "、")
+        let summaryTail = planned.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let actionWord = isIncrementalEdit ? "已按要求更新表格" : "已生成表格"
+        let openHint = opened ? "并已在表格软件中打开" : "（已保存到桌面）"
+        let message: String
+        if zh {
+            let extra = summaryTail.isEmpty ? "" : "（\(summaryTail)）"
+            message = "\(actionWord)「\(targetURL.lastPathComponent)」\(openHint)，包含：\(sheetDesc)\(extra)。你可以继续口述调整任意单元格内容、公式或样式。"
+        } else {
+            message = "Created \(targetURL.lastPathComponent) with \(planned.sheets.count) sheet(s). You can keep asking for style, formula, or data edits."
+        }
+        ShortcutTrace.log("spreadsheet-pipeline ok rev=\(nextRevision) sheets=\(planned.sheets.count) opened=\(opened)")
+        await overlay.showAnswer(message, isComplete: true)
+        return Outcome(
+            status: .succeeded,
+            fileURL: targetURL,
+            revision: nextRevision,
+            sheetCount: planned.sheets.count,
+            message: message
+        )
+    }
+
+    /// 区分“在现有活跃表上继续改”还是“另起一张全新表格”。
+    static func shouldTreatAsIncrementalEdit(request: String, active: ActiveSession?) -> Bool {
+        guard active != nil else { return false }
+        let lower = request.lowercased()
+        let freshNewCues = ["新建一个", "重新做一个", "另建一个", "再做一个新", "新做一张", "建一张新", "create a new", "make a new"]
+        if freshNewCues.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        let editSignals = [
+            "框线", "边框", "外框", "表头", "单元格", "合并", "居中", "对齐", "加粗", "底色", "背景色",
+            "标红", "标黄", "颜色", "字体", "字号", "列宽", "行高", "公式", "合计", "汇总", "求和",
+            "筛选", "冻结", "工作表", "sheet", "加一列", "加一行", "删一列", "删一行", "改成", "改为",
+            "加上", "调整", "修改", "这列", "这行", "刚才那个表", "这个表", "当前表",
+        ]
+        if editSignals.contains(where: { lower.contains($0) }) {
+            // 若用户明确说“打开WPS做一个XX表”（而非“给表格加上框线”），优先视为新表。
+            let explicitBrandNew = (lower.contains("打开wps") || lower.contains("用wps"))
+                && (lower.contains("做一个") || lower.contains("做个") || lower.contains("建一个") || lower.contains("新建"))
+            return !explicitBrandNew
+        }
+        return false
+    }
+
+    private static func resolvePreferredAppBundleID(request: String, previous: String?) -> String? {
+        let lower = request.lowercased()
+        if lower.contains("wps") { return installedWPSBundleID() }
+        if lower.contains("numbers") { return "com.apple.iWork.Numbers" }
+        if lower.contains("microsoft excel") || lower.contains("微软excel") { return "com.microsoft.Excel" }
+        if let previous { return previous }
+        // 若本机已安装 WPS，默认优先用 WPS 打开以贴合用户当前工作流。
+        return installedWPSBundleID()
+    }
+
+    private static func installedWPSBundleID() -> String? {
+        let candidates = ["com.kingsoft.wpsoffice.mac.global", "com.kingsoft.wpsoffice.mac"]
+        for id in candidates where NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) != nil {
+            return id
+        }
+        return nil
+    }
+
+    private static func uniqueOutputURL(in dir: URL, baseName: String) -> URL {
+        let fm = FileManager.default
+        let first = dir.appendingPathComponent("\(baseName).xlsx")
+        if !fm.fileExists(atPath: first.path) { return first }
+        for idx in 2...99 {
+            let candidate = dir.appendingPathComponent("\(baseName)_\(idx).xlsx")
+            if !fm.fileExists(atPath: candidate.path) { return candidate }
+        }
+        return dir.appendingPathComponent("\(baseName)_\(Int(Date().timeIntervalSince1970)).xlsx")
+    }
+
+    private static func openInPreferredSpreadsheetApp(url: URL, preferredBundleID: String?) async -> Bool {
+        await MainActor.run {
+            let workspace = NSWorkspace.shared
+            if let bundleID = preferredBundleID,
+               let appURL = workspace.urlForApplication(withBundleIdentifier: bundleID) {
+                let config = NSWorkspace.OpenConfiguration()
+                config.activates = true
+                workspace.open([url], withApplicationAt: appURL, configuration: config, completionHandler: nil)
+                return true
+            }
+            return workspace.open(url)
+        }
+    }
+
+    /// 让强文本模型将客户口述（或增量修改请求 + 当前工作簿 JSON）编译为完整 `SpreadsheetWorkbookSpec`。
+    static func planWorkbook(
+        request: String,
+        existing: SpreadsheetWorkbookSpec?,
+        generator: any GeneratorProvider
+    ) async throws -> SpreadsheetWorkbookSpec? {
+        let system = """
+        You are CPM DIVE's spreadsheet architect. Convert the user's request into a complete, clean, presentation-ready Excel (.xlsx) JSON specification.
+        Return STRICT JSON ONLY (no markdown fences, no commentary) matching this exact schema:
+        {
+          "title": "简短中文文件名（不含扩展名）",
+          "summary": "15字以内说明本次创建或修改内容",
+          "sheets": [
+            {
+              "name": "工作表名",
+              "rows": [
+                ["标题或表头", ...],
+                ["数据", 100, "=SUM(B2:B4)"]
+              ],
+              "merges": ["A1:E1"],
+              "freezeHeader": true,
+              "autoFilter": false,
+              "headerRowIndex": 1,
+              "defaultGridBorder": "thin",
+              "defaultBorderColor": "#595959",
+              "outerBorderStyle": "medium",
+              "columnWidths": {},
+              "rowHeights": {},
+              "styleRules": [
+                {
+                  "range": "A1:E1",
+                  "fontSize": 14,
+                  "bold": true,
+                  "fontColor": "#FFFFFF",
+                  "fillColor": "#1F4E78",
+                  "horizontalAlign": "center",
+                  "verticalAlign": "center",
+                  "wrapText": true,
+                  "borderStyle": "thin",
+                  "borderColor": "#595959",
+                  "outerBorderStyle": "medium",
+                  "numberFormat": "#,##0.00"
+                }
+              ]
+            }
+          ]
+        }
+
+        Rules:
+        - Always produce real usable data & formulas (English uppercase Excel formulas starting with "=", e.g. "=SUM(B2:B6)", "=AVERAGE(C2:C6)", "=B2*C2"). Never write pseudo-formulas.
+        - Unless the user explicitly asks for no borders, always set "defaultGridBorder": "thin" so every cell has crisp visible grid borders in WPS/Excel; use "outerBorderStyle": "medium" for clean report framing when appropriate.
+        - If row 1 is a merged title banner (e.g. merges ["A1:E1"]), put column headers on row 2 and set "headerRowIndex": 2, and style row 1 with larger bold font (14–16pt).
+        - For totals/summary rows, add a styleRule with bold: true and light accent fillColor (e.g. "#F2F2F2" or "#D9E1F2").
+        - For money/amount columns use numberFormat "#,##0.00" or "¥#,##0.00"; for percentages use "0.0%".
+        - Valid border styles: "none", "thin", "medium", "thick", "dashed", "dotted", "double".
+        - Valid alignments: horizontalAlign ("left"|"center"|"right"), verticalAlign ("top"|"center"|"bottom").
+        - When EXISTING_WORKBOOK_JSON is provided, preserve all untouched sheets, rows, formulas, and styles, and apply ONLY the user's requested edits cleanly.
+        """
+
+        let userPrompt: String
+        if let existing,
+           let encoded = try? JSONEncoder().encode(existing),
+           let jsonText = String(data: encoded, encoding: .utf8) {
+            userPrompt = """
+            EXISTING_WORKBOOK_JSON:
+            \(jsonText)
+
+            USER_EDIT_REQUEST:
+            \(request)
+            """
+        } else {
+            userPrompt = request
+        }
+
+        let req = GenerationRequest(
+            messages: [
+                ChatMessage(role: .system, content: [.text(system)]),
+                ChatMessage(role: .user, content: [.text(userPrompt)]),
+            ],
+            maxOutputTokens: 2_800,
+            temperature: 0.15,
+            reasoningEffort: "low"
+        )
+        var raw = ""
+        for try await event in generator.generate(req) {
+            if case let .textDelta(delta) = event { raw += delta }
+        }
+        return parseWorkbookSpec(raw)
+    }
+
+    /// 容错解析模型输出的 JSON（兼容偶发 Markdown 围栏与前后空白）。
+    public static func parseWorkbookSpec(_ raw: String) -> SpreadsheetWorkbookSpec? {
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"^```(?:json)?\s*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s*```$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let start = cleaned.firstIndex(of: "{"),
+              let end = cleaned.lastIndex(of: "}"),
+              start <= end else { return nil }
+        let slice = String(cleaned[start...end])
+        guard let data = slice.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(SpreadsheetWorkbookSpec.self, from: data)
+    }
+}

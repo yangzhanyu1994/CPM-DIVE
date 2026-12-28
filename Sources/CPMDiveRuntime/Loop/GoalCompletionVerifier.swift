@@ -682,6 +682,7 @@ public struct DedicatedTaskResult: Equatable, Sendable {
 public actor MiniCPMTaskRegistry {
     public enum TaskKind: String, Equatable, Sendable {
         case webResearch
+        case spreadsheet
         case shell
         case fruitSlicer
         case desktop

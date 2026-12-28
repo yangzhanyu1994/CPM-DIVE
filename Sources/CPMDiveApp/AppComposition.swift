@@ -2170,6 +2170,64 @@ final class AppComposition {
                             "message": "Task was stopped by the user; late result discarded.",
                         ])
                     }
+                    // 动态电子表格随说随做与多轮口述修改闭环：零依赖生成带框线/公式/样式的标准 .xlsx 并直接在 WPS/表格软件中打开。
+                    if taskKind == .spreadsheet, let generator = researchGenerator {
+                        let sheetTask = Task {
+                            await SpreadsheetTaskPipeline.run(
+                                request: request,
+                                generator: generator,
+                                overlay: assembly.overlay,
+                                locale: locale,
+                                isExecutionStillAuthorized: {
+                                    await taskRegistry.isActive(taskID: taskID, executionToken: executionToken)
+                                }
+                            )
+                        }
+                        let attached = await taskRegistry.attachCancel(taskID: taskID, executionToken: executionToken) {
+                            sheetTask.cancel()
+                        }
+                        guard attached else {
+                            return Self.miniCPMToolJSON([
+                                "task_id": taskID,
+                                "status": "cancelled",
+                                "message": "Task was stopped before launch; no spreadsheet file was written.",
+                            ])
+                        }
+                        let outcome = await sheetTask.value
+                        await taskRegistry.detachCancel(taskID: taskID, executionToken: executionToken)
+                        if outcome.status == .planFailed {
+                            ShortcutTrace.log("minicpm spreadsheet-pipeline planFailed without side effects; falling back to desktop loop")
+                        } else if outcome.status != .unmatched {
+                            let payload: [String: String]
+                            switch outcome.status {
+                            case .succeeded:
+                                payload = [
+                                    "task_id": taskID,
+                                    "status": "done",
+                                    "result": outcome.message,
+                                    "file_name": outcome.fileURL?.lastPathComponent ?? "",
+                                    "revision": "\(outcome.revision)",
+                                    "sheet_count": "\(outcome.sheetCount)",
+                                ]
+                            case .cancelled:
+                                payload = ["task_id": taskID, "status": "cancelled", "message": outcome.message]
+                            case .failed, .planFailed, .unmatched:
+                                payload = ["task_id": taskID, "status": "failed", "message": outcome.message + " Do NOT retry automatically."]
+                            }
+                            let accepted = await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
+                            if accepted {
+                                if outcome.status == .succeeded {
+                                    await MainActor.run { self?.requestMade = true }
+                                }
+                                return Self.miniCPMToolJSON(payload)
+                            }
+                            return Self.miniCPMToolJSON([
+                                "task_id": taskID,
+                                "status": "cancelled",
+                                "message": "Task was stopped by the user; late result discarded.",
+                            ])
+                        }
+                    }
                     // 分级受控终端执行器：单入口负责执行，经注册表原子校验资格并登记取消句柄。
                     if taskKind == .shell, let generator = researchGenerator {
                         let shellTask = Task {

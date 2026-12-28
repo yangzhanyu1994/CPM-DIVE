@@ -1,0 +1,267 @@
+import Foundation
+import os
+import Testing
+import CPMDiveCore
+import CPMDivePlatform
+import CPMDiveProviders
+@testable import CPMDiveMac
+
+@Suite(.serialized)
+struct SpreadsheetTaskPipelineTests {
+    @Test func writerProducesValidXLSXWithBordersFormulasMergesAndMultiSheet() throws {
+        let spec = SpreadsheetWorkbookSpec(
+            title: "季度营收../统计",
+            summary: "带框线与合计公式的季度表",
+            sheets: [
+                SpreadsheetSheetSpec(
+                    name: "营收汇总:Q1",
+                    rows: [
+                        [.string("2026 Q1 门店营收汇总")],
+                        [.string("门店"), .string("1月"), .string("2月"), .string("合计")],
+                        [.string("北京朝阳店"), .number(128000), .number(142500), .string("=SUM(B3:C3)")],
+                        [.string("上海静安店"), .number(156000), .number(168900), .string("=SUM(B4:C4)")],
+                        [.string("总计"), .string("=SUM(B3:B4)"), .string("=SUM(C3:C4)"), .string("=SUM(D3:D4)")],
+                    ],
+                    merges: ["A1:D1"],
+                    freezeHeader: true,
+                    autoFilter: true,
+                    headerRowIndex: 2,
+                    defaultGridBorder: .thin,
+                    defaultBorderColor: "#404040",
+                    outerBorderStyle: .medium,
+                    styleRules: [
+                        SpreadsheetStyleRule(
+                            range: "A1:D1",
+                            fontSize: 15,
+                            bold: true,
+                            fontColor: "#FFFFFF",
+                            fillColor: "#1F4E78",
+                            horizontalAlign: .center
+                        ),
+                        SpreadsheetStyleRule(
+                            range: "B3:D5",
+                            numberFormat: "¥#,##0.00"
+                        ),
+                        SpreadsheetStyleRule(
+                            range: "A5:D5",
+                            bold: true,
+                            fillColor: "#F2F2F2"
+                        ),
+                    ]
+                ),
+                SpreadsheetSheetSpec(
+                    name: "备注说明",
+                    rows: [
+                        [.string("说明项"), .string("内容")],
+                        [.string("口径"), .string("含税实收金额 & 线上外卖")],
+                    ]
+                ),
+            ]
+        )
+
+        #expect(!spec.safeFileBaseName.contains(".."))
+        #expect(!spec.safeFileBaseName.contains("/"))
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cpmdive-xlsx-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let outURL = tempDir.appendingPathComponent("\(spec.safeFileBaseName).xlsx")
+        try XLSXWorkbookWriter.write(spec, to: outURL)
+
+        // 用 Python 标准库 zipfile 校验 ZIP CRC-32、OOXML 文件清单、边框、公式、合并与 XML 转义。
+        let verifyScript = """
+        import sys, zipfile
+        with zipfile.ZipFile(sys.argv[1], 'r') as z:
+            assert z.testzip() is None, 'CRC check failed'
+            names = set(z.namelist())
+            for req in ['[Content_Types].xml', '_rels/.rels', 'xl/workbook.xml', 'xl/_rels/workbook.xml.rels', 'xl/styles.xml', 'xl/worksheets/sheet1.xml', 'xl/worksheets/sheet2.xml']:
+                assert req in names, f'missing {req}'
+            styles = z.read('xl/styles.xml').decode('utf-8')
+            assert 'style="thin"' in styles
+            assert 'style="medium"' in styles
+            assert 'FF1F4E78' in styles
+            assert 'FFF2F2F2' in styles
+            assert '¥#,##0.00' in styles
+            sheet1 = z.read('xl/worksheets/sheet1.xml').decode('utf-8')
+            assert '<f>SUM(B3:C3)</f>' in sheet1
+            assert '<mergeCell ref="A1:D1"/>' in sheet1
+            assert 'state="frozen"' in sheet1
+            assert '<autoFilter ref="A2:D5"/>' in sheet1
+            sheet2 = z.read('xl/worksheets/sheet2.xml').decode('utf-8')
+            assert '含税实收金额 &amp; 线上外卖' in sheet2
+        print('XLSX_OK')
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.arguments = ["-c", verifyScript, outURL.path]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        try proc.run()
+        proc.waitUntilExit()
+        let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        #expect(proc.terminationStatus == 0, "python3 zipfile verification failed: \(out)")
+        #expect(out.contains("XLSX_OK"))
+    }
+
+    @Test func matchesCreateAndIncrementalEditsWithoutShadowingFileCopyOrShell() {
+        SpreadsheetTaskPipeline.resetSessionForTesting()
+        defer { SpreadsheetTaskPipeline.resetSessionForTesting() }
+
+        #expect(SpreadsheetTaskPipeline.matches("打开WPS做一个表格"))
+        #expect(SpreadsheetTaskPipeline.matches("帮我用WPS做一个带框线的月度排班表"))
+        #expect(SpreadsheetTaskPipeline.matches("新建一个Excel销售统计表"))
+        #expect(SpreadsheetTaskPipeline.matches("帮我做一张奶茶店成本预算表"))
+
+        // 未有活跃表时，单独一句“把框线加上”不抢占通用桌面；安全/复制/终端/游戏/备忘录绝不误拦。
+        #expect(!SpreadsheetTaskPipeline.matches("打开访达，把测试资料夹里X7的最新版中文说明书复制一份到测试桌面，保留原名"))
+        #expect(!SpreadsheetTaskPipeline.matches("不要新建表格"))
+        #expect(!SpreadsheetTaskPipeline.matches("用终端帮我建个文件夹"))
+        #expect(!SpreadsheetTaskPipeline.matches("去Aqara官网整理产品到备忘录"))
+        #expect(!SpreadsheetTaskPipeline.matches("帮我一直玩2048"))
+        #expect(!SpreadsheetTaskPipeline.matches("给表格把单元格框线加上"))
+
+        // 创建活跃表后，后续多轮口述改样式/加框线/加公式自动命中。
+        SpreadsheetTaskPipeline.setActiveSessionForTesting(.init(
+            baseName: "销售表",
+            fileURL: URL(fileURLWithPath: "/tmp/销售表.xlsx"),
+            spec: SpreadsheetWorkbookSpec(title: "销售表", sheets: [SpreadsheetSheetSpec(name: "Sheet1", rows: [[.string("A")]])]),
+            revision: 1,
+            updatedAt: Date(),
+            preferredAppBundleID: nil
+        ))
+        #expect(SpreadsheetTaskPipeline.matches("给表格把单元格框线加上"))
+        #expect(SpreadsheetTaskPipeline.matches("把表头底色改成深绿色并居中加粗"))
+        #expect(SpreadsheetTaskPipeline.matches("再加一列合计公式"))
+        #expect(!SpreadsheetTaskPipeline.matches("打开浏览器查一下天气"))
+    }
+
+    @Test func runsTwoTurnCreateThenIncrementalStyleEditAndHonorsCancellation() async throws {
+        SpreadsheetTaskPipeline.resetSessionForTesting()
+        defer { SpreadsheetTaskPipeline.resetSessionForTesting() }
+
+        final class SequencedGenerator: GeneratorProvider, @unchecked Sendable {
+            let id = ProviderID(rawValue: "test-sheet-gen")
+            let kind = ProviderKind.generator
+            let displayName = "Sequenced"
+            let capabilities: Set<Capability> = []
+            private let lock = OSAllocatedUnfairLock(initialState: (replies: [String](), prompts: [String]()))
+
+            init(replies: [String]) {
+                lock.withLock { $0.replies = replies }
+            }
+
+            var recordedPrompts: [String] {
+                lock.withLock { $0.prompts }
+            }
+
+            func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                let userText = request.messages.last?.content.compactMap { part -> String? in
+                    if case let .text(t) = part { return t } else { return nil }
+                }.joined() ?? ""
+                let reply = lock.withLock { state -> String in
+                    state.prompts.append(userText)
+                    return state.replies.isEmpty ? "" : state.replies.removeFirst()
+                }
+                return AsyncThrowingStream { continuation in
+                    continuation.yield(.textDelta(reply))
+                    continuation.finish()
+                }
+            }
+        }
+
+        actor SilentOverlay: Overlay {
+            func show(state: AgentState, detail: String?) async {}
+            func highlight(_ rect: Rect, style: HighlightStyle) async {}
+            func showPointerIntent(at point: Point) async {}
+            func requestConfirmation(_ request: ConfirmationRequest) async -> Bool { true }
+            func hide() async {}
+        }
+
+        let r1 = """
+        ```json
+        {
+          "title": "销售日报",
+          "summary": "创建销售日报含合计公式",
+          "sheets": [
+            {
+              "name": "日报",
+              "rows": [["商品", "销量", "单价", "金额"], ["拿铁", 20, 28, "=B2*C2"]],
+              "defaultGridBorder": "thin"
+            }
+          ]
+        }
+        ```
+        """
+        let r2 = """
+        {
+          "title": "销售日报",
+          "summary": "外框加粗并改表头为深绿",
+          "sheets": [
+            {
+              "name": "日报",
+              "rows": [["商品", "销量", "单价", "金额"], ["拿铁", 20, 28, "=B2*C2"], ["美式", 15, 22, "=B3*C3"], ["总计", "=SUM(B2:B3)", "", "=SUM(D2:D3)"]],
+              "defaultGridBorder": "thin",
+              "outerBorderStyle": "medium",
+              "styleRules": [{"range": "A1:D1", "fillColor": "#1E6B3B", "fontColor": "#FFFFFF", "bold": true}]
+            }
+          ]
+        }
+        """
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cpmdive-sheet-pipe-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let gen = SequencedGenerator(replies: [r1, r2])
+        let openedURLs = OSAllocatedUnfairLock<[URL]>(initialState: [])
+
+        // 第 1 轮：随说随建。
+        let out1 = await SpreadsheetTaskPipeline.run(
+            request: "用WPS做一个销售日报表格",
+            generator: gen,
+            overlay: SilentOverlay(),
+            locale: "zh-CN",
+            outputDirectory: tempDir,
+            openFile: { url, _ in
+                openedURLs.withLock { $0.append(url) }
+                return true
+            }
+        )
+        #expect(out1.status == .succeeded)
+        #expect(out1.revision == 1)
+        #expect(out1.fileURL?.lastPathComponent == "销售日报.xlsx")
+        #expect(out1.fileURL.map { FileManager.default.fileExists(atPath: $0.path) } == true)
+
+        // 第 2 轮：多轮口述修改样式与数据，自动带上上一轮 JSON，产出 _v2.xlsx 且保留 v1。
+        let out2 = await SpreadsheetTaskPipeline.run(
+            request: "给表格加上粗外框，表头改成深绿色，再加一行美式和总计",
+            generator: gen,
+            overlay: SilentOverlay(),
+            locale: "zh-CN",
+            outputDirectory: tempDir,
+            openFile: { url, _ in
+                openedURLs.withLock { $0.append(url) }
+                return true
+            }
+        )
+        #expect(out2.status == .succeeded)
+        #expect(out2.revision == 2)
+        #expect(out2.fileURL?.lastPathComponent == "销售日报_v2.xlsx")
+        #expect(gen.recordedPrompts.count == 2)
+        #expect(gen.recordedPrompts[1].contains("EXISTING_WORKBOOK_JSON"))
+        #expect(openedURLs.withLock { $0.count } == 2)
+
+        // 取消门禁：未授权时零写入直接取消。
+        let outCancel = await SpreadsheetTaskPipeline.run(
+            request: "把表头改成蓝色",
+            generator: gen,
+            overlay: SilentOverlay(),
+            locale: "zh-CN",
+            outputDirectory: tempDir,
+            isExecutionStillAuthorized: { false },
+            openFile: { _, _ in true }
+        )
+        #expect(outCancel.status == .cancelled)
+    }
+}

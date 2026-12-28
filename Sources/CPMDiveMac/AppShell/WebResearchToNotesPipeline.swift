@@ -27,6 +27,9 @@ public enum DedicatedTaskRouter: Sendable {
         if hasTextGenerator, WebResearchToNotesPipeline.matches(request) {
             return .webResearch
         }
+        if hasTextGenerator, SpreadsheetTaskPipeline.matches(request) {
+            return .spreadsheet
+        }
         if hasTextGenerator, ShellTaskPipeline.matches(request) {
             return .shell
         }

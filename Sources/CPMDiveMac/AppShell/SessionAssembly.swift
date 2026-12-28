@@ -560,6 +560,23 @@ public struct SessionAssembly: Sendable {
                     case .failed: turnOutcome = .failed(outcome.message)
                     }
                     return DedicatedTaskResult(outcome: turnOutcome, message: outcome.message, routeTag: "dedicated:webResearch")
+                case .spreadsheet:
+                    let outcome = await SpreadsheetTaskPipeline.run(
+                        request: request,
+                        generator: generator,
+                        overlay: researchOverlay,
+                        locale: locale
+                    )
+                    switch outcome.status {
+                    case .unmatched, .planFailed:
+                        return nil
+                    case .succeeded:
+                        return DedicatedTaskResult(outcome: .completed, message: outcome.message, routeTag: "dedicated:spreadsheet")
+                    case .cancelled:
+                        return DedicatedTaskResult(outcome: .cancelled, message: outcome.message, routeTag: "dedicated:spreadsheet")
+                    case .failed:
+                        return DedicatedTaskResult(outcome: .failed(outcome.message), message: outcome.message, routeTag: "dedicated:spreadsheet")
+                    }
                 case .shell:
                     let outcome = await ShellTaskPipeline.run(
                         request: request,
