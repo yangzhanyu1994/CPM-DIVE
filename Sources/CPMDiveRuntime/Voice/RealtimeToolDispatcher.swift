@@ -15,9 +15,11 @@ public enum TrustedUserInputSource: String, Equatable, Hashable, Codable, Sendab
 
 /// 实时调度中对新指令意图的分类。
 public enum RealtimeDirectiveKind: String, Equatable, Hashable, Codable, Sendable {
-    /// 立即停止/暂停（“先停一下”“停”“暂停”）。
+    /// 立即停止/暂停（“先停一下”“停”“暂停”“取消这个任务”）。
     case pauseOrStop
-    /// 改口/追加或修正条件（“改存到桌面”“只要中文版”“换成…”）。
+    /// 仅停止语音播报但保留当前任务继续执行（“别说了，继续做”“安静点，继续”）。
+    case muteSpeechOnly
+    /// 改口/追加或修正条件（“改存到桌面”“只要中文版”“换成 X8”“再加上版本号”）。
     case amendment
     /// 核对现状并继续当前任务（“继续”“接着”）。
     case continueExisting
@@ -29,14 +31,23 @@ public enum RealtimeDirectiveKind: String, Equatable, Hashable, Codable, Sendabl
     case ambiguous
 }
 
-/// 实时工具调度的纯函数分类器：区分停止、改口、继续、换任务与关系不明指令。
+/// 实时工具调度的纯函数分类器：区分停止、仅闭嘴继续、改口、继续、换任务与关系不明指令。
 public enum RealtimeDirectiveClassifier: Sendable {
     public static func classify(_ rawText: String, hasActiveTask: Bool) -> RealtimeDirectiveKind {
         let lower = rawText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return .ambiguous }
 
+        // D2.1：先区分“打断播报但继续做”和“停止桌面操作”。
+        let muteSpeechCues = [
+            "别说了", "闭嘴", "安静点", "不用说了", "别念了", "停止播报", "别播报",
+            "stop talking", "be quiet", "mute speech", "shut up",
+        ]
+        if muteSpeechCues.contains(where: { lower.contains($0) }) {
+            return .muteSpeechOnly
+        }
+
         let stopCues = [
-            "先停一下", "停一下", "停止", "先停", "别动", "暂停", "取消任务", "停下来",
+            "先停一下", "停一下", "停止", "先停", "别动", "暂停", "取消任务", "取消这个任务", "停下来",
             "stop now", "hold on", "pause task", "cancel task",
         ]
         if lower == "停" || lower == "stop" || lower == "pause" || stopCues.contains(where: { lower.contains($0) }) {
@@ -59,9 +70,9 @@ public enum RealtimeDirectiveClassifier: Sendable {
         }
 
         let amendmentCues = [
-            "只要", "改存到", "改为", "改成", "换到", "换成", "改到", "不要英文", "改成中文", "只要中文",
-            "存到桌面", "放到桌面", "改名为", "改成桌面", "而是", "改为存",
-            "only chinese", "instead", "save to desktop", "change to", "make it ",
+            "只要", "改存到", "改为", "改成", "换到", "换成", "改到", "改找", "不要英文", "改成中文", "只要中文",
+            "存到桌面", "放到桌面", "改名为", "改成桌面", "而是", "改为存", "再加上", "追加", "把版本号加进",
+            "only chinese", "instead", "save to desktop", "change to", "make it ", "also add",
         ]
         if hasActiveTask && amendmentCues.contains(where: { lower.contains($0) }) {
             return .amendment

@@ -1004,14 +1004,22 @@ private actor RecordingTools: MiniCPMToolExecuting {
         try await waitUntil { socket.sent().contains { $0.contains("tc_done_2") && $0.contains("already_completed") } }
         #expect(await tools.count == 1)
 
-        // 3. 用户重新开口说话后，再次发相同请求应正常放行执行。
+        // 3. D2.2 规则：纯麦克风检测到说话绝不能自动解除写入去重（防止闲聊或杂音诱发重复写入）。
         for _ in 0..<4 {
             audioInput.deliver(pcmChunk(samples: 1_600, amplitude: 0.35))
         }
+        // 随后回落静音，清除疑似插话暂缓写入标记，再验证去重表仍然有效。
+        audioInput.deliver(pcmChunk(samples: 1_600, amplitude: 0.001))
         try await Task.sleep(for: .milliseconds(60))
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_voice_blocked","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"整理当前网页写进备忘录\"}"}}"#)
+        try await waitUntil { socket.sent().contains { $0.contains("tc_voice_blocked") && $0.contains("already_completed") } }
+        #expect(await tools.count == 1)
+
+        // 4. 只有经可信用户输入通道收到明确新指令后，再次发相同请求才解除去重并正常放行。
+        _ = await session.recordUserInputEvent(source: .trustedVoice, text: "再整理一份新备忘录")
         socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_done_3","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"整理当前网页写进备忘录\"}"}}"#)
-        try await waitUntil { socket.sent().contains { $0.contains("tc_done_3") && $0.contains("done") } }
-        #expect(await tools.count == 2)
+        try await waitUntil { await tools.count == 2 }
+        try await waitUntil { socket.sent().contains { $0.contains("\"tc_done_3\"") } }
 
         await session.stop()
     }

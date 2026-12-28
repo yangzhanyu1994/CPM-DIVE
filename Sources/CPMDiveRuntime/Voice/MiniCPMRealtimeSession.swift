@@ -98,8 +98,19 @@ public actor MiniCPMRealtimeSession {
     private var pendingTrustedDirective: RealtimeDirectiveKind?
     /// 状态查询与执行分离限流器（08.1）：无新进展时限制高频重复状态轮询，停止时清空。
     private var statusPollLimiter = RealtimeStatusPollLimiter()
+    /// 用户发出“别说了，继续做”后抑制普通进度播报，但保留任务运行与确认卡可见（D2.1）。
+    private var suppressRoutineProgressSpeech = false
+    /// 疑似用户插话期间暂缓即将发出的新写入动作，已授权只读查询可继续（D2.3）。
+    private var suspectedBargeInDefersWrites = false
+    /// 任务控制通道健康标志：异常时禁止继续派发新的桌面动作，保留本地停止（D2/D4）。
+    private var controlChannelHealthy = true
+    /// 暂停/接管后恢复时要求先重读屏幕，绝不盲用旧坐标（D2.1）。
+    private var requiresScreenReverificationAfterResume = false
+    /// 当前会话级追加约束与已终结任务号，防止迟到结果复活已取消任务。
+    private var activeTaskConstraints: [String] = []
+    private var cancelledTaskIDs: Set<String> = []
     /// 当前语音轮次内刚刚返回 `status=done` 的变更类工具去重记录，防止模型收到 done 后串行复读同一任务；
-    /// 一旦用户重新开口说话（`observeMicrophoneActivity`）或超过冷却窗口即自动清空。
+    /// D2.2 约束：纯麦克风检测到说话绝不自动清空该表，仅在明确新可信用户指令、任务控制修订或冷却窗口到期时才解除。
     private var completedToolRequestsInVoiceTurn: [String: ContinuousClock.Instant] = [:]
     private static let completedToolDedupeWindow: Duration = .seconds(30)
     /// 单调递增的桌面操作代次：每次用户接管即递增，令所有已排队或滞后到达的旧桌面动作立刻失效。
@@ -301,14 +312,15 @@ public actor MiniCPMRealtimeSession {
                     lastActivityAt = ContinuousClock.now
                     voiceActivityChunks = 0
                     voiceActivitySamples = 0
-                    // 用户再次开口发新指令，推进可信用户轮次并解除上一轮的已完成工具防复读记录。
+                    // D2.2 / D2.3：检测到说话只推进语音轮次并暂缓即将发出的新写入，
+                    // 绝不自动清空已完成写入的防复读表（防止闲聊或环境人声解除写入去重导致重复写入）。
                     currentUserTurnID &+= 1
-                    awaitingUserClarification = false
-                    completedToolRequestsInVoiceTurn.removeAll(keepingCapacity: true)
+                    suspectedBargeInDefersWrites = true
                 }
             } else {
                 voiceActivityChunks = 0
                 voiceActivitySamples = 0
+                suspectedBargeInDefersWrites = false
                 // 稳态背景音缓慢并入底噪基线。
                 ambientNoiseFloor = floor * 0.85 + chunkRMS * 0.15
             }
@@ -342,6 +354,11 @@ public actor MiniCPMRealtimeSession {
         awaitingUserClarification = false
         statusPollLimiter.reset()
         completedToolRequestsInVoiceTurn.removeAll(keepingCapacity: false)
+        suppressRoutineProgressSpeech = false
+        suspectedBargeInDefersWrites = false
+        requiresScreenReverificationAfterResume = false
+        activeTaskConstraints.removeAll(keepingCapacity: false)
+        cancelledTaskIDs.removeAll(keepingCapacity: false)
         actionGeneration &+= 1
         pausedByUserTakeover = false
         lastJPEG = nil
@@ -398,18 +415,31 @@ public actor MiniCPMRealtimeSession {
         }
     }
 
-    /// 用户发出新的明确控制指令后解除接管暂停，恢复桌面操作派发。
+    /// 用户发出新的明确控制指令后解除接管暂停，恢复桌面操作派发，并标记须先重读屏幕（D2.1）。
     public func resumeDesktopControl() {
         guard pausedByUserTakeover else { return }
         pausedByUserTakeover = false
-        onLog?("minicpm desktop control resumed gen=\(actionGeneration)")
+        suspectedBargeInDefersWrites = false
+        requiresScreenReverificationAfterResume = true
+        onLog?("minicpm desktop control resumed gen=\(actionGeneration) reverificationRequired=true")
     }
 
-    /// 供测试与诊断读取当前是否处于人工接管暂停态、画面过期态、当前目标版本、待澄清状态及 D0 双工观测信息。
+    /// 设置控制通道健康状态（D2/D4 回退要求：控制通道异常时禁止继续派发桌面动作，保留本地停止）。
+    public func setControlChannelHealthy(_ healthy: Bool) {
+        controlChannelHealthy = healthy
+        onLog?("minicpm controlChannelHealthy=\(healthy)")
+    }
+
+    /// 供测试与诊断读取当前是否处于人工接管暂停态、画面过期态、当前目标版本、待澄清状态、D2 调度态及 D0 双工观测信息。
     public var isDesktopPausedByTakeover: Bool { pausedByUserTakeover }
     public var isVisualFrameStale: Bool { visualStale }
     public var currentGoalRevision: Int { activeGoalRevision }
     public var isAwaitingUserClarification: Bool { awaitingUserClarification }
+    public var isRoutineProgressSpeechSuppressed: Bool { suppressRoutineProgressSpeech }
+    public var isSuspectedBargeInDeferringWrites: Bool { suspectedBargeInDefersWrites }
+    public var isControlChannelHealthy: Bool { controlChannelHealthy }
+    public var needsScreenReverificationAfterResume: Bool { requiresScreenReverificationAfterResume }
+    public var currentTaskConstraints: [String] { activeTaskConstraints }
     public var sessionCapabilities: MiniCPMSessionCapabilities? { negotiatedCapabilities }
     public var duplexTimelineSnapshot: [MiniCPMDuplexTimelineEntry] { timeline.snapshot }
     public var acknowledgedToolResultIDs: Set<String> { consumedToolResultIDs }
@@ -434,7 +464,7 @@ public actor MiniCPMRealtimeSession {
         case .trustedVoice, .trustedText:
             currentUserTurnID &+= 1
             awaitingUserClarification = false
-            completedToolRequestsInVoiceTurn.removeAll(keepingCapacity: true)
+            suspectedBargeInDefersWrites = false
             if let rawText = text, MiniCPMDesktopTools.containsNegationOrHesitation(rawText) {
                 // D1.3：目标被否定或犹豫时取消尚未发出的准备动作，不强行关闭已打开窗口或抢焦点。
                 actionGeneration &+= 1
@@ -455,6 +485,16 @@ public actor MiniCPMRealtimeSession {
             }
             let hasActive = activeToolTask != nil
             let directive = text.map { RealtimeDirectiveClassifier.classify($0, hasActiveTask: hasActive) }
+            // D2.1：“别说了，继续做”只打断本地播报、抑制普通进度语音，绝不取消当前任务也不解除去重。
+            if directive == .muteSpeechOnly {
+                suppressRoutineProgressSpeech = true
+                await interruptPlayback()
+                dropInterruptedSpeech = true
+                timeline.record(.playbackStopped, anonymousID: "mute_speech_only", status: "task_kept")
+                onLog?("minicpm mute_speech_only: stopped playback while preserving active task")
+                return .muteSpeechOnly
+            }
+            completedToolRequestsInVoiceTurn.removeAll(keepingCapacity: true)
             pendingTrustedDirective = directive
             if directive == .pauseOrStop {
                 await recordUserTakeover()
@@ -515,6 +555,7 @@ public actor MiniCPMRealtimeSession {
                             await interruptPlayback()
                             dropInterruptedSpeech = true
                             spokenText = ""
+                            timeline.record(.bargeIn, anonymousID: "mic", status: "playback_stopped")
                             eventsContinuation.yield(.interrupted)
                             await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
                         }
@@ -766,7 +807,76 @@ public actor MiniCPMRealtimeSession {
         guard !call.id.isEmpty, !handledTools.contains(call.id) else { return }
         handledTools.insert(call.id)
 
-        // D1.1 / D1.2 / D1.3：白名单提前准备工具独立校验与开关回退。
+        // D2 优先通道：`get_task_status` 与 `control_task` 置于普通桌面工具队列之前立即处理，绝不因 `activeToolTask != nil` 挡回忙碌。
+        if MiniCPMDesktopTools.isPriorityControlOrStatusTool(call.name) {
+            guard settings.duplexFlags.taskControlEnabled else {
+                let callID = call.id
+                toolTasks[callID] = Task { [weak self] in
+                    await self?.replyFeatureDisabled(
+                        id: callID,
+                        reason: "task_control_disabled",
+                        message: "Task control channel is disabled; rely on local stop/resume controls."
+                    )
+                }
+                return
+            }
+            let callID = call.id
+            toolTasks[callID] = Task { [weak self] in
+                await self?.handlePriorityControlOrStatusTool(call)
+            }
+            return
+        }
+
+        let isMutating = MiniCPMDesktopTools.isMutatingOrInputCall(call)
+        let callRequestText = MiniCPMDesktopTools.requestText(from: call.argumentsJSON) ?? ""
+        let directive = RealtimeDirectiveClassifier.classify(callRequestText, hasActiveTask: activeToolTask != nil)
+
+        // 1. “先停一下”或人工接管优先级高于一切（含疑似插话暂缓与控制通道检测）：立即撤销派发资格并返回 user_interrupted。
+        if isMutating && directive == .pauseOrStop {
+            let callID = call.id
+            toolTasks[callID] = Task { [weak self] in
+                await self?.recordUserTakeover(exceptCallID: callID)
+                await self?.replyUserInterrupted(id: callID)
+            }
+            return
+        }
+        if isMutating, pausedByUserTakeover {
+            let callID = call.id
+            toolTasks[callID] = Task { [weak self] in
+                await self?.replyUserInterrupted(id: callID)
+            }
+            return
+        }
+
+        // 2. D2/D4 控制通道异常守护：异常时禁止继续派发新的桌面操作，仅保留本地停止与只读查询。
+        if isMutating && !controlChannelHealthy {
+            let callID = call.id
+            toolTasks[callID] = Task { [weak self] in
+                await self?.replyControlChannelUnhealthy(id: callID)
+            }
+            return
+        }
+
+        // 3. D2.3 疑似用户插话期间暂缓即将发出的新写入（已授权只读查询可继续）。
+        if isMutating && suspectedBargeInDefersWrites {
+            let callID = call.id
+            toolTasks[callID] = Task { [weak self] in
+                await self?.replyDeferredForSuspectedBargeIn(id: callID)
+            }
+            return
+        }
+
+        // 4. 拒绝已取消任务的迟到续跑调用（D2.1）。
+        if let requestedTaskID = MiniCPMDesktopTools.taskID(from: call.argumentsJSON),
+           cancelledTaskIDs.contains(requestedTaskID) {
+            let callID = call.id
+            toolTasks[callID] = Task { [weak self] in
+                await self?.replyCancelledTaskRejected(id: callID, taskID: requestedTaskID)
+            }
+            return
+        }
+
+        // 5. D1.1 / D1.2 / D1.3：白名单提前准备工具独立校验与开关回退。
         if call.name == MiniCPMDesktopTools.prepareDesktop {
             guard settings.duplexFlags.earlyPrepareEnabled else {
                 let callID = call.id
@@ -793,13 +903,6 @@ public actor MiniCPMRealtimeSession {
                 }
                 return
             }
-            if pausedByUserTakeover {
-                let callID = call.id
-                toolTasks[callID] = Task { [weak self] in
-                    await self?.replyUserInterrupted(id: callID)
-                }
-                return
-            }
             if awaitingUserClarification {
                 let callID = call.id
                 toolTasks[callID] = Task { [weak self] in
@@ -816,28 +919,7 @@ public actor MiniCPMRealtimeSession {
             }
         }
 
-        let isMutating = MiniCPMDesktopTools.isMutatingOrInputCall(call)
-        let callRequestText = MiniCPMDesktopTools.requestText(from: call.argumentsJSON) ?? ""
-        let directive = RealtimeDirectiveClassifier.classify(callRequestText, hasActiveTask: activeToolTask != nil)
-
-        // 1. “先停一下”或人工接管：立即撤销派发资格，取消等待及剩余动作。
-        if isMutating && directive == .pauseOrStop {
-            let callID = call.id
-            toolTasks[callID] = Task { [weak self] in
-                await self?.recordUserTakeover(exceptCallID: callID)
-                await self?.replyUserInterrupted(id: callID)
-            }
-            return
-        }
-        if isMutating, pausedByUserTakeover {
-            let callID = call.id
-            toolTasks[callID] = Task { [weak self] in
-                await self?.replyUserInterrupted(id: callID)
-            }
-            return
-        }
-
-        // 2. 语音来源不明或指令关系不明时，暂停冲突写入并请用户明确目标。
+        // 6. 语音来源不明或指令关系不明时，暂停冲突写入并请用户明确目标。
         if isMutating && (awaitingUserClarification || directive == .ambiguous) {
             let callID = call.id
             toolTasks[callID] = Task { [weak self] in
@@ -1025,6 +1107,208 @@ public actor MiniCPMRealtimeSession {
         ])
         try? await client?.sendToolResult(id: id, content: payload)
         timeline.record(.toolResultSent, anonymousID: id, status: "disabled")
+    }
+
+    /// D2 优先通道：处理 `get_task_status`（只读快照）与 `control_task`（6 种插话控制），绝不阻塞于普通桌面任务队列。
+    private func handlePriorityControlOrStatusTool(_ call: MiniCPMToolCall) async {
+        defer { toolTasks.removeValue(forKey: call.id) }
+        guard running, !Task.isCancelled else { return }
+
+        if call.name == MiniCPMDesktopTools.getTaskStatus {
+            timeline.record(.controlDispatched, anonymousID: call.id, status: "get_task_status")
+            let raw = await dependencies.tools.execute(call)
+            let enriched: String
+            if raw.contains("\"status\"") {
+                enriched = raw
+            } else {
+                enriched = MiniCPMDesktopTools.encodeJSON([
+                    "status": activeToolTask != nil ? "in_progress" : (pausedByUserTakeover ? "paused" : "idle"),
+                    "revision": activeGoalRevision,
+                    "paused_by_takeover": pausedByUserTakeover,
+                    "constraints": activeTaskConstraints,
+                ])
+            }
+            try? await client?.sendToolResult(id: call.id, content: enriched)
+            timeline.record(.toolResultSent, anonymousID: call.id, status: "get_task_status")
+            return
+        }
+
+        guard let request = MiniCPMDesktopTools.parseControlTask(from: call.argumentsJSON) else {
+            let payload = MiniCPMDesktopTools.encodeJSON([
+                "status": "rejected",
+                "reason": "invalid_control_task",
+                "message": "control_task requires a valid action",
+            ])
+            try? await client?.sendToolResult(id: call.id, content: payload)
+            timeline.record(.toolResultSent, anonymousID: call.id, status: "rejected")
+            return
+        }
+
+        if let expectedRev = request.expectedRevision, expectedRev != activeGoalRevision {
+            let payload = MiniCPMDesktopTools.encodeJSON([
+                "status": "stale_revision",
+                "expected_revision": expectedRev,
+                "active_revision": activeGoalRevision,
+                "message": "Target goal revision changed; refresh status before acting.",
+            ])
+            try? await client?.sendToolResult(id: call.id, content: payload)
+            timeline.record(.toolResultSent, anonymousID: call.id, status: "stale_revision")
+            return
+        }
+
+        timeline.record(.controlDispatched, anonymousID: call.id, status: request.action.rawValue)
+
+        switch request.action {
+        case .muteSpeech:
+            // “别说了，继续做”：仅停止播报并抑制普通进度播报，保留任务继续执行。
+            suppressRoutineProgressSpeech = true
+            await interruptPlayback()
+            dropInterruptedSpeech = true
+            timeline.record(.playbackStopped, anonymousID: call.id, status: "mute_speech")
+            let payload = MiniCPMDesktopTools.encodeJSON([
+                "status": "done",
+                "action": "mute_speech",
+                "task_preserved": activeToolTask != nil,
+                "revision": activeGoalRevision,
+                "confirmation_cards_visible": true,
+            ])
+            try? await client?.sendToolResult(id: call.id, content: payload)
+            timeline.record(.toolResultSent, anonymousID: call.id, status: "mute_speech")
+
+        case .amend:
+            // “不对，换成 X8”：先冻结冲突动作，再递增版本与代次，作废旧保存/确认。
+            activeGoalRevision += 1
+            actionGeneration &+= 1
+            suspectedBargeInDefersWrites = false
+            let stale = toolTasks.filter { $0.key != call.id }
+            for (id, task) in stale {
+                task.cancel()
+                toolTasks.removeValue(forKey: id)
+            }
+            activeToolTask = nil
+            activeToolID = nil
+            activeToolRequest = nil
+            activeToolUserTurnID = nil
+            await dependencies.onCancelActiveWork?()
+            _ = await dependencies.tools.execute(call)
+            let payload = MiniCPMDesktopTools.encodeJSON([
+                "status": "done",
+                "action": "amend",
+                "revision": activeGoalRevision,
+                "previous_confirmations_invalidated": true,
+                "reuse_verified_context": true,
+            ])
+            try? await client?.sendToolResult(id: call.id, content: payload)
+            timeline.record(.toolResultSent, anonymousID: call.id, status: "amend")
+
+        case .appendConstraint:
+            // “再加上版本号”：追加约束、重新核对完成条件，不清空已完成复制防重表。
+            if let detail = request.detail, !detail.isEmpty, !activeTaskConstraints.contains(detail) {
+                activeTaskConstraints.append(detail)
+            }
+            activeGoalRevision += 1
+            suspectedBargeInDefersWrites = false
+            _ = await dependencies.tools.execute(call)
+            let payload = MiniCPMDesktopTools.encodeJSON([
+                "status": "done",
+                "action": "append_constraint",
+                "revision": activeGoalRevision,
+                "constraints": activeTaskConstraints,
+                "recheck_completion_required": true,
+            ])
+            try? await client?.sendToolResult(id: call.id, content: payload)
+            timeline.record(.toolResultSent, anonymousID: call.id, status: "append_constraint")
+
+        case .pause:
+            await recordUserTakeover(exceptCallID: call.id)
+            _ = await dependencies.tools.execute(call)
+            let payload = MiniCPMDesktopTools.encodeJSON([
+                "status": "paused",
+                "action": "pause",
+                "revision": activeGoalRevision,
+                "checkpoint_preserved": true,
+            ])
+            try? await client?.sendToolResult(id: call.id, content: payload)
+            timeline.record(.toolResultSent, anonymousID: call.id, status: "pause")
+
+        case .resume:
+            resumeDesktopControl()
+            _ = await dependencies.tools.execute(call)
+            let payload = MiniCPMDesktopTools.encodeJSON([
+                "status": "resumed",
+                "action": "resume",
+                "revision": activeGoalRevision,
+                "reverify_screen_required": true,
+            ])
+            try? await client?.sendToolResult(id: call.id, content: payload)
+            timeline.record(.toolResultSent, anonymousID: call.id, status: "resume")
+
+        case .cancel:
+            if let tid = request.taskID, !tid.isEmpty {
+                cancelledTaskIDs.insert(tid)
+            }
+            activeGoalRevision += 1
+            actionGeneration &+= 1
+            suspectedBargeInDefersWrites = false
+            let stale = toolTasks.filter { $0.key != call.id }
+            for (id, task) in stale {
+                task.cancel()
+                toolTasks.removeValue(forKey: id)
+            }
+            activeToolTask = nil
+            activeToolID = nil
+            activeToolRequest = nil
+            activeToolUserTurnID = nil
+            await dependencies.onCancelActiveWork?()
+            let backendReply = await dependencies.tools.execute(call)
+            let payload = MiniCPMDesktopTools.encodeJSON([
+                "status": "cancelled",
+                "action": "cancel",
+                "revision": activeGoalRevision,
+                "late_results_rejected": true,
+                "backend_summary": backendReply.contains("dispatched_side_effects") ? "recorded" : "none",
+            ])
+            try? await client?.sendToolResult(id: call.id, content: payload)
+            timeline.record(.toolResultSent, anonymousID: call.id, status: "cancel")
+        }
+    }
+
+    private func replyControlChannelUnhealthy(id: String) async {
+        defer { toolTasks.removeValue(forKey: id) }
+        guard running, !Task.isCancelled else { return }
+        let payload = MiniCPMDesktopTools.encodeJSON([
+            "status": "blocked",
+            "reason": "control_channel_unhealthy",
+            "message": "Control channel is unhealthy; further desktop actions are blocked while local stop remains active.",
+        ])
+        try? await client?.sendToolResult(id: id, content: payload)
+        timeline.record(.toolResultSent, anonymousID: id, status: "blocked")
+    }
+
+    private func replyDeferredForSuspectedBargeIn(id: String) async {
+        defer { toolTasks.removeValue(forKey: id) }
+        guard running, !Task.isCancelled else { return }
+        let payload = MiniCPMDesktopTools.encodeJSON([
+            "status": "deferred",
+            "reason": "suspected_barge_in",
+            "revision": activeGoalRevision,
+            "message": "New mutating write deferred while the user appears to be speaking; read-only queries may continue.",
+        ])
+        try? await client?.sendToolResult(id: id, content: payload)
+        timeline.record(.toolResultSent, anonymousID: id, status: "deferred")
+    }
+
+    private func replyCancelledTaskRejected(id: String, taskID: String) async {
+        defer { toolTasks.removeValue(forKey: id) }
+        guard running, !Task.isCancelled else { return }
+        let payload = MiniCPMDesktopTools.encodeJSON([
+            "status": "rejected",
+            "task_id": taskID,
+            "reason": "task_already_cancelled",
+            "message": "Cancelled task cannot be revived by a late call.",
+        ])
+        try? await client?.sendToolResult(id: id, content: payload)
+        timeline.record(.toolResultSent, anonymousID: id, status: "rejected")
     }
 
     private func replyRejectedPrepare(id: String, reason: String) async {

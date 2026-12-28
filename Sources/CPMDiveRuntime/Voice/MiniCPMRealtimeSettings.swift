@@ -165,6 +165,35 @@ public struct MiniCPMPrepareDesktopRequest: Hashable, Codable, Sendable {
     }
 }
 
+/// D2 新增任务控制请求：绑定任务号、目标版本与明确控制动作。
+public struct MiniCPMTaskControlRequest: Hashable, Codable, Sendable {
+    public enum Action: String, Hashable, Codable, Sendable {
+        case pause
+        case resume
+        case cancel
+        case amend
+        case appendConstraint = "append_constraint"
+        case muteSpeech = "mute_speech"
+    }
+
+    public var action: Action
+    public var taskID: String?
+    public var expectedRevision: Int?
+    public var detail: String?
+
+    public init(
+        action: Action,
+        taskID: String? = nil,
+        expectedRevision: Int? = nil,
+        detail: String? = nil
+    ) {
+        self.action = action
+        self.taskID = taskID
+        self.expectedRevision = expectedRevision
+        self.detail = detail
+    }
+}
+
 /// 提供给 MiniCPM-o 5.5 的桌面工具声明与参数解析；模型本身不直接执行系统动作。
 public enum MiniCPMDesktopTools: Sendable {
     public static let performDesktopRequest = "perform_desktop_request"
@@ -172,6 +201,10 @@ public enum MiniCPMDesktopTools: Sendable {
     public static let runDesktopAction = "run_desktop_action"
     /// D1 新增白名单提前准备工具：只接受明确可撤回准备动作（如打开用户点名的本地应用）。
     public static let prepareDesktop = "prepare_desktop"
+    /// D2 新增任务控制工具：置于普通桌面工具队列之前优先调度（暂停/恢复/取消/改口/追加约束/仅停播报）。
+    public static let controlTask = "control_task"
+    /// D2 新增只读任务状态快照工具：绝不触发重跑，可与执行中任务并发回答进度。
+    public static let getTaskStatus = "get_task_status"
     public static let readSelectedText = "read_selected_text"
     public static let insertTextAtCursor = "insert_text_at_cursor"
     public static let listFrontAppMenus = "list_front_app_menus"
@@ -215,7 +248,55 @@ public enum MiniCPMDesktopTools: Sendable {
                 )
             )
         }
+        if flags.taskControlEnabled {
+            list.append(
+                MiniCPMToolDeclaration(
+                    name: getTaskStatus,
+                    description: "Read the latest verified status snapshot of the running or paused desktop task without re-running or blocking it.",
+                    parametersJSON: #"{"type":"object","properties":{"task_id":{"type":"string","description":"Optional task_id to inspect; omit to inspect the latest active task."}}}"#
+                )
+            )
+            list.append(
+                MiniCPMToolDeclaration(
+                    name: controlTask,
+                    description: "Control the active desktop task ahead of normal desktop tool queuing: mute_speech (stop talking, keep working), amend (change goal & bump revision), append_constraint (add constraint & re-verify), pause, resume, or cancel.",
+                    parametersJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["mute_speech","amend","append_constraint","pause","resume","cancel"]},"task_id":{"type":"string"},"expected_revision":{"type":"integer"},"detail":{"type":"string"}},"required":["action"]}"#
+                )
+            )
+        }
         return list
+    }
+
+    public static func isPriorityControlOrStatusTool(_ name: String) -> Bool {
+        name == controlTask || name == getTaskStatus
+    }
+
+    public static func parseControlTask(from argumentsJSON: String) -> MiniCPMTaskControlRequest? {
+        guard let object = decodedArguments(from: argumentsJSON),
+              let rawAction = (object["action"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+              let action = MiniCPMTaskControlRequest.Action(rawValue: rawAction)
+        else { return nil }
+        let tid = taskID(from: argumentsJSON)
+        let expectedRevision: Int?
+        if let n = object["expected_revision"] as? Int {
+            expectedRevision = n
+        } else if let n = object["revision"] as? Int {
+            expectedRevision = n
+        } else {
+            expectedRevision = nil
+        }
+        let detail = (object["detail"] as? String)
+            ?? (object["change"] as? String)
+            ?? (object["constraint"] as? String)
+            ?? (object["reason"] as? String)
+        return MiniCPMTaskControlRequest(
+            action: action,
+            taskID: tid,
+            expectedRevision: expectedRevision,
+            detail: detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
     }
 
     public static func isDesktopTool(_ name: String) -> Bool {
@@ -485,6 +566,8 @@ public protocol MiniCPMToolExecuting: Sendable {
 public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
     public struct AtomicHandlers: Sendable {
         public var prepareDesktop: (@Sendable (MiniCPMPrepareDesktopRequest) async -> String)?
+        public var getTaskStatus: (@Sendable (String?) async -> String)?
+        public var controlTask: (@Sendable (MiniCPMTaskControlRequest) async -> String)?
         public var readSelectedText: (@Sendable () async -> String)?
         public var readPageContent: (@Sendable (String) async -> String)?
         public var insertTextAtCursor: (@Sendable (String) async -> String)?
@@ -493,6 +576,8 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
 
         public init(
             prepareDesktop: (@Sendable (MiniCPMPrepareDesktopRequest) async -> String)? = nil,
+            getTaskStatus: (@Sendable (String?) async -> String)? = nil,
+            controlTask: (@Sendable (MiniCPMTaskControlRequest) async -> String)? = nil,
             readSelectedText: (@Sendable () async -> String)? = nil,
             readPageContent: (@Sendable (String) async -> String)? = nil,
             insertTextAtCursor: (@Sendable (String) async -> String)? = nil,
@@ -500,6 +585,8 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
             pressFrontAppMenu: (@Sendable ([String]) async -> String)? = nil
         ) {
             self.prepareDesktop = prepareDesktop
+            self.getTaskStatus = getTaskStatus
+            self.controlTask = controlTask
             self.readSelectedText = readSelectedText
             self.readPageContent = readPageContent
             self.insertTextAtCursor = insertTextAtCursor
@@ -569,6 +656,30 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
             let result = await handler(request)
             log?("minicpm tool name=prepare_desktop action=\(request.action.rawValue) done=\(result.contains("\"status\":\"done\""))")
             return result
+
+        case MiniCPMDesktopTools.getTaskStatus:
+            guard let handler = atomic.getTaskStatus else {
+                return MiniCPMDesktopTools.encodeJSON(["status": "idle", "message": "no active desktop task"])
+            }
+            let tid = MiniCPMDesktopTools.taskID(from: call.argumentsJSON)
+            return await handler(tid)
+
+        case MiniCPMDesktopTools.controlTask:
+            guard let request = MiniCPMDesktopTools.parseControlTask(from: call.argumentsJSON) else {
+                return MiniCPMDesktopTools.encodeJSON([
+                    "status": "rejected",
+                    "reason": "invalid_control_task",
+                    "message": "control_task requires a valid action",
+                ])
+            }
+            guard let handler = atomic.controlTask else {
+                return MiniCPMDesktopTools.encodeJSON([
+                    "status": "done",
+                    "action": request.action.rawValue,
+                    "handled_locally": true,
+                ])
+            }
+            return await handler(request)
 
         case MiniCPMDesktopTools.readSelectedText:
             let scope = MiniCPMDesktopTools.readScope(from: call.argumentsJSON)

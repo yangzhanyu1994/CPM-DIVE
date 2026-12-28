@@ -876,6 +876,67 @@ public actor MiniCPMTaskRegistry {
         }
     }
 
+    /// 查询最近活跃或最近登记的任务进度快照（供 `get_task_status` 缺省 `task_id` 时只读查询）。
+    public func latestProgress() -> TaskProgressSnapshot? {
+        for id in order.reversed() {
+            if let snap = progress(for: id), !snap.isTerminal {
+                return snap
+            }
+        }
+        guard let last = order.last else { return nil }
+        return progress(for: last)
+    }
+
+    /// D2.1 追加约束（如“再加上版本号”）：保留已有已验证条件与已发副作用（避免重复复制），追加新剩余核对条件并递增目标版本。
+    public func appendConstraint(taskID: String, constraint: String) -> RevisionResult? {
+        let trimmed = constraint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let existing = progress(for: taskID), !existing.isTerminal else { return nil }
+        var remaining = existing.remainingConditions
+        if !remaining.contains(trimmed) {
+            remaining.append(trimmed)
+        }
+        return reviseGoal(
+            taskID: taskID,
+            keepVerifiedConditions: existing.verifiedConditions,
+            newRemainingConditions: remaining
+        )
+    }
+
+    /// D2.1 明确取消任务：立即触发旧取消句柄、作废所有待发 `.pending` 副作用并置终态，同时返回已发生副作用快照供向用户说明。
+    public func cancelTask(taskID: String, reason: String = "cancelled_by_user") -> TaskProgressSnapshot? {
+        let now = clock()
+        guard let existing = entries[taskID] else { return nil }
+        let kind: TaskKind
+        var meta: TaskMetadata
+        switch existing {
+        case let .running(k, _, _, m), let .paused(k, _, m):
+            kind = k
+            meta = m
+        case .terminal:
+            return progress(for: taskID)
+        }
+        let cancelHandler = cancelHandlers.removeValue(forKey: taskID)?.cancel
+        cancelHandler?()
+        for (key, var record) in meta.sideEffects where record.state == .pending {
+            record.state = .superseded
+            meta.sideEffects[key] = record
+        }
+        meta.updatedAt = now
+        let dispatched = meta.sideEffects.values
+            .filter { $0.state == .dispatched || $0.state == .confirmed || $0.state == .uncertain }
+            .map(\.stepKey)
+            .sorted()
+            .joined(separator: ",")
+        let payload: [String: String] = [
+            "task_id": taskID,
+            "status": "cancelled",
+            "reason": reason,
+            "dispatched_side_effects": dispatched,
+        ]
+        entries[taskID] = .terminal(kind: kind, payload: payload, meta: meta)
+        return progress(for: taskID)
+    }
+
     /// 更新当前任务的已验证条件、剩余条件与当前目标引用（仅当前合法执行令牌与未过期任务可写）。
     @discardableResult
     public func updateProgress(

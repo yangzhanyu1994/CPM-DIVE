@@ -1552,6 +1552,93 @@ final class AppComposition {
                             ])
                         }
                     },
+                    getTaskStatus: { [weak self] requestedTaskID in
+                        guard let self else {
+                            return MiniCPMDesktopTools.encodeJSON(["status": "idle"])
+                        }
+                        let snap: MiniCPMTaskRegistry.TaskProgressSnapshot?
+                        if let tid = requestedTaskID, !tid.isEmpty {
+                            snap = await self.minicpmTaskRegistry.progress(for: tid)
+                        } else {
+                            snap = await self.minicpmTaskRegistry.latestProgress()
+                        }
+                        guard let snap else {
+                            return MiniCPMDesktopTools.encodeJSON(["status": "idle", "message": "no active task"])
+                        }
+                        let state = snap.isTerminal ? "terminal" : (snap.isPaused ? "paused" : "in_progress")
+                        return MiniCPMDesktopTools.encodeJSON([
+                            "task_id": snap.taskID,
+                            "status": state,
+                            "revision": snap.revision,
+                            "verified_conditions": snap.verifiedConditions,
+                            "remaining_conditions": snap.remainingConditions,
+                            "dispatched_side_effects": snap.sideEffects.values
+                                .filter { $0.state == .dispatched || $0.state == .confirmed || $0.state == .uncertain }
+                                .map(\.stepKey)
+                                .sorted(),
+                        ])
+                    },
+                    controlTask: { [weak self] controlRequest in
+                        guard let self else {
+                            return MiniCPMDesktopTools.encodeJSON(["status": "unavailable"])
+                        }
+                        let targetID: String?
+                        if let tid = controlRequest.taskID, !tid.isEmpty {
+                            targetID = tid
+                        } else {
+                            targetID = await self.minicpmTaskRegistry.latestProgress()?.taskID
+                        }
+                        switch controlRequest.action {
+                        case .muteSpeech:
+                            return MiniCPMDesktopTools.encodeJSON(["status": "done", "action": "mute_speech"])
+                        case .pause:
+                            await self.minicpmConnectionControl.markUserTakeover()
+                            await MainActor.run { self.isMiniCPMPausedByTakeover = true }
+                            return MiniCPMDesktopTools.encodeJSON(["status": "paused", "task_id": targetID ?? ""])
+                        case .resume:
+                            await self.minicpmConnectionControl.markExplicitResume()
+                            await MainActor.run { self.isMiniCPMPausedByTakeover = false }
+                            return MiniCPMDesktopTools.encodeJSON(["status": "resumed", "task_id": targetID ?? ""])
+                        case .amend:
+                            if let tid = targetID,
+                               let revised = await self.minicpmTaskRegistry.reviseGoal(
+                                   taskID: tid,
+                                   newRemainingConditions: controlRequest.detail.map { [$0] } ?? []
+                               ) {
+                                return MiniCPMDesktopTools.encodeJSON([
+                                    "status": "done",
+                                    "task_id": revised.taskID,
+                                    "revision": revised.revision,
+                                ])
+                            }
+                            return MiniCPMDesktopTools.encodeJSON(["status": "done", "action": "amend"])
+                        case .appendConstraint:
+                            if let tid = targetID,
+                               let detail = controlRequest.detail,
+                               let revised = await self.minicpmTaskRegistry.appendConstraint(taskID: tid, constraint: detail) {
+                                return MiniCPMDesktopTools.encodeJSON([
+                                    "status": "done",
+                                    "task_id": revised.taskID,
+                                    "revision": revised.revision,
+                                ])
+                            }
+                            return MiniCPMDesktopTools.encodeJSON(["status": "done", "action": "append_constraint"])
+                        case .cancel:
+                            if let tid = targetID,
+                               let cancelled = await self.minicpmTaskRegistry.cancelTask(taskID: tid) {
+                                let effects = cancelled.sideEffects.values
+                                    .filter { $0.state == .dispatched || $0.state == .confirmed || $0.state == .uncertain }
+                                    .map(\.stepKey)
+                                    .sorted()
+                                return MiniCPMDesktopTools.encodeJSON([
+                                    "status": "cancelled",
+                                    "task_id": cancelled.taskID,
+                                    "dispatched_side_effects": effects,
+                                ])
+                            }
+                            return MiniCPMDesktopTools.encodeJSON(["status": "cancelled", "action": "cancel"])
+                        }
+                    },
                     readSelectedText: {
                         guard let front = await Self.frontExternalApp() else {
                             return MiniCPMDesktopTools.encodeJSON(["status": "empty", "message": "no frontmost external app"])
