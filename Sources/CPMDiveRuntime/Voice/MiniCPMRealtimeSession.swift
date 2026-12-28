@@ -16,7 +16,18 @@ public struct MiniCPMAckDeliverySummary: Equatable, Hashable, Codable, Sendable 
     public var standaloneEventsRejected: Int
     public var standaloneEventsPending: Int
     public var unmatchedCount: Int
+    /// 服务端下发的文本回复轮数（含 generateAudio=false 的纯文字反馈）。
     public var spokenFeedbackCount: Int
+    /// 实际向本地音频输出播放 PCM 的语音轮数（仅 generateAudio=true 且非静音时递增）。
+    public var spokenAudioPlayedTurnCount: Int
+    /// 用户开口或明确打断触发本地停播的次数。
+    public var audioBargeInStopCount: Int
+    /// 打断后丢弃的旧音频分片数。
+    public var droppedInterruptedAudioChunks: Int
+    /// 统一时钟原点下首次真实音频播放、首次打断停播与打断后新答复相对毫秒。
+    public var firstAudioPlayRelativeMs: Int?
+    public var firstBargeInStopRelativeMs: Int?
+    public var postBargeInReplyRelativeMs: Int?
     public var userConfirmedCount: Int
 
     public init(
@@ -32,6 +43,12 @@ public struct MiniCPMAckDeliverySummary: Equatable, Hashable, Codable, Sendable 
         standaloneEventsPending: Int = 0,
         unmatchedCount: Int = 0,
         spokenFeedbackCount: Int = 0,
+        spokenAudioPlayedTurnCount: Int = 0,
+        audioBargeInStopCount: Int = 0,
+        droppedInterruptedAudioChunks: Int = 0,
+        firstAudioPlayRelativeMs: Int? = nil,
+        firstBargeInStopRelativeMs: Int? = nil,
+        postBargeInReplyRelativeMs: Int? = nil,
         userConfirmedCount: Int = 0
     ) {
         self.toolResultsSent = toolResultsSent
@@ -46,6 +63,12 @@ public struct MiniCPMAckDeliverySummary: Equatable, Hashable, Codable, Sendable 
         self.standaloneEventsPending = standaloneEventsPending
         self.unmatchedCount = unmatchedCount
         self.spokenFeedbackCount = spokenFeedbackCount
+        self.spokenAudioPlayedTurnCount = spokenAudioPlayedTurnCount
+        self.audioBargeInStopCount = audioBargeInStopCount
+        self.droppedInterruptedAudioChunks = droppedInterruptedAudioChunks
+        self.firstAudioPlayRelativeMs = firstAudioPlayRelativeMs
+        self.firstBargeInStopRelativeMs = firstBargeInStopRelativeMs
+        self.postBargeInReplyRelativeMs = postBargeInReplyRelativeMs
         self.userConfirmedCount = userConfirmedCount
     }
 }
@@ -219,9 +242,17 @@ public actor MiniCPMRealtimeSession {
     private var rejectedToolResultIDs: Set<String> = []
     private var rejectedStandaloneEventIDs: Set<String> = []
     private var unmatchedAckCount = 0
-    /// 脱敏播报与用户确认计数，与服务端消费严格分开统计（R4.5）。
+    /// 脱敏播报与用户确认计数，与服务端消费严格分开统计（R4.5/R5.4）。
     private var spokenFeedbackCount = 0
+    private var spokenAudioPlayedTurnCount = 0
+    private var audioBargeInStopCount = 0
+    private var droppedInterruptedAudioChunks = 0
+    private var firstAudioPlayRelativeMs: Int?
+    private var firstBargeInStopRelativeMs: Int?
+    private var postBargeInReplyRelativeMs: Int?
     private var userConfirmedCount = 0
+    private var activeClockOrigin: ContinuousClock.Instant = .now
+    private let injectedClockOrigin: ContinuousClock.Instant?
     /// R4.5：脱敏工具调用错误诊断清单（仅匿名序号、工具名、错误类别、参数类型与缺失字段，绝不含原文）。
     private var toolErrorRecords: [MiniCPMToolErrorDiagnosticRecord] = []
     private var toolCallSequence = 0
@@ -262,6 +293,7 @@ public actor MiniCPMRealtimeSession {
         speechActivityThreshold: Float = 0.025,
         initiallyPausedByTakeover: Bool = false,
         toolsOverride: [MiniCPMToolDeclaration]? = nil,
+        clockOrigin: ContinuousClock.Instant? = nil,
         onLog: (@Sendable (String) -> Void)? = nil,
         open: (@Sendable (MiniCPMRealtimeConfiguration) throws -> any MiniCPMRealtimeSocket)? = nil
     ) {
@@ -280,6 +312,7 @@ public actor MiniCPMRealtimeSession {
         self.speechActivityThreshold = speechActivityThreshold
         self.pausedByUserTakeover = initiallyPausedByTakeover
         self.toolsOverride = toolsOverride
+        self.injectedClockOrigin = clockOrigin
         self.onLog = onLog
         self.open = open
         self.muted = !settings.generateAudio
@@ -322,7 +355,8 @@ public actor MiniCPMRealtimeSession {
         let sid = await client.sessionID ?? ""
         negotiatedCapabilities = await client.sessionCapabilities
         negotiatedCreatedKeys = await client.createdEventKeys
-        timeline.reset()
+        activeClockOrigin = injectedClockOrigin ?? .now
+        timeline.reset(origin: activeClockOrigin)
         feedbackCoordinator.reset()
         lastVisualDegradedNotified = false
         latestTrustedAuthorizationVerdict = .allowAction
@@ -332,6 +366,12 @@ public actor MiniCPMRealtimeSession {
         rejectedStandaloneEventIDs.removeAll(keepingCapacity: false)
         unmatchedAckCount = 0
         spokenFeedbackCount = 0
+        spokenAudioPlayedTurnCount = 0
+        audioBargeInStopCount = 0
+        droppedInterruptedAudioChunks = 0
+        firstAudioPlayRelativeMs = nil
+        firstBargeInStopRelativeMs = nil
+        postBargeInReplyRelativeMs = nil
         userConfirmedCount = 0
         toolErrorRecords.removeAll(keepingCapacity: false)
         toolCallSequence = 0
@@ -507,9 +547,18 @@ public actor MiniCPMRealtimeSession {
         playbackTask?.cancel()
         playbackTask = nil
         if wasPlaying {
+            audioBargeInStopCount += 1
+            let ms = relativeMsNow()
+            if firstBargeInStopRelativeMs == nil { firstBargeInStopRelativeMs = ms }
+            timeline.record(.playbackStopped, anonymousID: "audio_barge_in", status: "stopped")
             feedbackCoordinator.markLatestSpokenInterrupted()
         }
         await dependencies.audioOutput.stop()
+    }
+
+    private func relativeMsNow() -> Int {
+        let elapsed = ContinuousClock.now - activeClockOrigin
+        return max(0, Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
     }
 
     /// Updates mute state for the live session; muting immediately stops any spoken playback.
@@ -670,7 +719,7 @@ public actor MiniCPMRealtimeSession {
     public var latestCommittedUnitIndex: Int? { lastCommittedUnitIndex }
     public var toolErrorDiagnostics: [MiniCPMToolErrorDiagnosticRecord] { toolErrorRecords }
 
-    /// R4.5：分列发送数、应答数、消费数、拒绝数、未决数，以及实际播报数与用户确认数。
+    /// R4.5/R5.4：分列发送数、应答数、消费数、拒绝数、未决数，以及文本回复、真实音频播放、打断停播与用户确认数。
     public var ackDeliverySummary: MiniCPMAckDeliverySummary {
         let toolAcked = consumedToolResultIDs.union(rejectedToolResultIDs)
         let eventAcked = consumedStandaloneEventIDs.union(rejectedStandaloneEventIDs)
@@ -687,8 +736,22 @@ public actor MiniCPMRealtimeSession {
             standaloneEventsPending: sentStandaloneEventIDs.subtracting(eventAcked).count,
             unmatchedCount: unmatchedAckCount,
             spokenFeedbackCount: spokenFeedbackCount,
+            spokenAudioPlayedTurnCount: spokenAudioPlayedTurnCount,
+            audioBargeInStopCount: audioBargeInStopCount,
+            droppedInterruptedAudioChunks: droppedInterruptedAudioChunks,
+            firstAudioPlayRelativeMs: firstAudioPlayRelativeMs,
+            firstBargeInStopRelativeMs: firstBargeInStopRelativeMs,
+            postBargeInReplyRelativeMs: postBargeInReplyRelativeMs,
             userConfirmedCount: userConfirmedCount
         )
+    }
+
+    /// 仅供受控测试入口模拟用户在音频播报期间开口打断，实证本地立即停播与旧音频丢弃。
+    public func injectSimulatedUserBargeInForTesting() async {
+        guard running else { return }
+        timeline.record(.bargeIn, anonymousID: "user_voice", status: playing ? "during_playback" : "idle")
+        dropInterruptedSpeech = true
+        await interruptPlayback()
     }
 
     /// 仅供受控测试入口注入模拟服务端 JSON 帧（走完全相同的协议解码与准入拦截路径，验证同一构建在真机上读取前拒绝）。
@@ -1068,10 +1131,18 @@ public actor MiniCPMRealtimeSession {
             dropInterruptedSpeech = false
             spokenText = ""
         case .spokenDelta(let text, let audio, let sampleRate):
-            guard !dropInterruptedSpeech else { break }
+            if dropInterruptedSpeech {
+                if let audio, !audio.isEmpty {
+                    droppedInterruptedAudioChunks += 1
+                }
+                break
+            }
             if !text.isEmpty {
                 if spokenText.isEmpty {
                     spokenFeedbackCount += 1
+                    if firstBargeInStopRelativeMs != nil, postBargeInReplyRelativeMs == nil {
+                        postBargeInReplyRelativeMs = relativeMsNow()
+                    }
                     feedbackCoordinator.markNextEventSpoken()
                 }
                 spokenText += text
@@ -1865,6 +1936,10 @@ public actor MiniCPMRealtimeSession {
             let (stream, continuation) = AsyncThrowingStream<AudioChunk, Error>.makeStream()
             playbackContinuation = continuation
             playing = true
+            spokenAudioPlayedTurnCount += 1
+            let ms = relativeMsNow()
+            if firstAudioPlayRelativeMs == nil { firstAudioPlayRelativeMs = ms }
+            timeline.record(.audioPlayStarted, anonymousID: "audio_turn_\(spokenAudioPlayedTurnCount)", status: "playing")
             playbackGeneration &+= 1
             let generation = playbackGeneration
             eventsContinuation.yield(.speaking)

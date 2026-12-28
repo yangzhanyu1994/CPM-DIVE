@@ -2617,11 +2617,16 @@ final class AppComposition {
         let dryRun = env["VERSAILLES_MINICPM_TEST_DRY_RUN"] == "1"
         let minimalToolsOnly = env["VERSAILLES_MINICPM_TEST_MINIMAL_TOOLS"] == "1"
         let injectErrorReadTest = env["VERSAILLES_MINICPM_TEST_INJECT_ERROR_READ"] == "1"
+        let forceFinderUIRoute = env["VERSAILLES_MINICPM_TEST_FORCE_FINDER_UI"] == "1"
+        let simulateBargeIn = env["VERSAILLES_MINICPM_TEST_SIMULATE_BARGE_IN"] == "1"
+        let authSourceURL = env["VERSAILLES_MINICPM_TEST_SOURCE_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+        let authTargetURL = env["VERSAILLES_MINICPM_TEST_TARGET_DIR"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
         let waitActiveTool = env["VERSAILLES_MINICPM_TEST_WAIT_ACTIVE_TOOL"] != "0"
         let sendProbeStandalone = env["VERSAILLES_MINICPM_TEST_SEND_PROBE_EVENTS"] == "1"
         let tailSeconds = max(3, min(45, Int(env["VERSAILLES_MINICPM_TEST_TAIL_SECONDS"] ?? "") ?? 10))
         let speechEndMs = wav.speechSpans().last?.endMs ?? wav.durationMs
         let testOrigin = ContinuousClock.now
+        let runID = "run_\(UUID().uuidString.prefix(8))"
 
         let locale: String = switch model.state.locale {
         case .zhHans: "zh-CN"
@@ -2635,13 +2640,21 @@ final class AppComposition {
         let stageTracker = MiniCPMDuplexStageTracker(origin: testOrigin)
         let buildCommit = env["VERSAILLES_BUILD_COMMIT"] ?? "unknown"
         let router = await makeRouter()
+        let fileVerifier = LocalFileTaskVerifier(
+            authorizedSourceDirectoryURL: authSourceURL,
+            authorizedDestinationDirectoryURL: authTargetURL
+        )
         let currentSession = try? assembly.makeSession(
             router: router,
             speech: AppleSpeechProvider(),
             synthesis: AppleTextToSpeechProvider(),
             silent: true,
             events: EventBus(),
-            disableDedicatedPipelines: executionMode == .general
+            disableDedicatedPipelines: executionMode == .general,
+            fileTaskVerifier: fileVerifier,
+            forceFinderUIRoute: forceFinderUIRoute,
+            sessionClockOrigin: testOrigin,
+            runID: runID
         )
         await currentSession?.start(monitorVoice: false)
         let timingMonitorTask: Task<Void, Never>? = currentSession.map { session in
@@ -2754,6 +2767,7 @@ final class AppComposition {
                 let fileAudit = await currentSession.lastFileTaskVerificationAudit
                 let fileAttempts = await currentSession.lastFileVerificationAttempts
                 let stopReason = await currentSession.lastTurnStopReason
+                let execRoute = await currentSession.lastFileExecutionRoute
                 if let readable = await currentSession.lastFileFirstReadableTimestamp {
                     await stageTracker.markFileFirstReadable(at: readable)
                 }
@@ -2771,6 +2785,9 @@ final class AppComposition {
                 }
                 await stageTracker.recordFileVerificationAttempts(fileAttempts)
                 await stageTracker.recordTurnStopReason(stopReason)
+                if let execRoute {
+                    await stageTracker.recordExecutionRoute(execRoute)
+                }
                 let evaluation = MiniCPMToolOutcomeEvaluator.evaluate(
                     taskID: effectiveTaskID,
                     added: added,
@@ -2786,7 +2803,14 @@ final class AppComposition {
                     fileVerificationAudit: fileAudit
                 )
                 let visibleActionOccurred = !added.filter({ $0.outcome == .success }).isEmpty
-                await recorder.record(callID: effectiveTaskID, toolName: MiniCPMDesktopTools.performDesktopRequest, status: evaluation.status, visibleActionExecuted: visibleActionOccurred)
+                await recorder.record(
+                    callID: effectiveTaskID,
+                    toolName: MiniCPMDesktopTools.performDesktopRequest,
+                    status: evaluation.status,
+                    visibleActionExecuted: visibleActionOccurred,
+                    actionSource: "realtime_desktop_tool",
+                    executionRoute: execRoute
+                )
                 return MiniCPMDesktopTools.encodeJSON(evaluation.payload)
             }
         )
@@ -2813,6 +2837,7 @@ final class AppComposition {
             paceUnits: true,
             idleTimeout: .seconds(max(30, wav.durationMs / 1000 + tailSeconds + 15)),
             toolsOverride: toolsOverride,
+            clockOrigin: testOrigin,
             onLog: { ShortcutTrace.log($0) }
         )
 
@@ -2871,11 +2896,17 @@ final class AppComposition {
             )
         }
 
+        // R5.4 有声打断实测：在真实播放到线上模型语音后触发本地停播并观测旧音频丢弃。
+        var bargeInTriggered = false
         // 等待真实音频播完 + 尾段观察窗口；若有真实桌面工具仍在执行且启用等待，则最多顺延 30s 让其自然完成。
         let totalWaitMs = wav.durationMs + tailSeconds * 1000
         let deadline = ContinuousClock.now + .milliseconds(totalWaitMs)
         let activeGraceDeadline = deadline + .seconds(30)
         while ContinuousClock.now < deadline {
+            if simulateBargeIn, !bargeInTriggered, audioOutput.stats().chunks >= 2 {
+                bargeInTriggered = true
+                await realtime.injectSimulatedUserBargeInForTesting()
+            }
             try? await Task.sleep(for: .milliseconds(200))
             if eventCollector.isCancelled { break }
         }
@@ -2905,6 +2936,7 @@ final class AppComposition {
         let fileVerificationAudit = await stageTracker.lastFileAudit
         let fileVerificationAttempts = await stageTracker.fileAttempts
         let turnStopReason = await stageTracker.turnStopReason
+        let executionRoute = await stageTracker.executionRoute
         let recorderFirstVisibleMs = await recorder.firstRealVisibleActionMs
         let firstRealVisibleActionMs: Int? = dryRun
             ? nil
@@ -2920,11 +2952,13 @@ final class AppComposition {
         let failedEvent = sessionEvents.first { $0.hasPrefix("failed:") }
 
         let report = MiniCPMDuplexLiveReport(
+            runID: runID,
             buildCommit: buildCommit,
             mode: settings.mode.rawValue,
             dryRun: dryRun,
             generateAudio: settings.generateAudio,
             minimalToolsOnly: minimalToolsOnly,
+            forceFinderUIRoute: forceFinderUIRoute,
             earlyPrepareEnabled: settings.duplexFlags.earlyPrepareEnabled,
             connected: connected,
             capabilities: capabilities,
@@ -2939,6 +2973,7 @@ final class AppComposition {
             signedVisibleActionLeadTimeMs: signedVisibleActionLeadTimeMs,
             arrivedBeforeSpeechEnd: arrivedBeforeSpeechEnd,
             turnStopReason: turnStopReason,
+            executionRoute: executionRoute,
             stageTimings: stageTimings,
             fileVerificationAudit: fileVerificationAudit,
             fileVerificationAttempts: fileVerificationAttempts,
@@ -2968,6 +3003,8 @@ private struct MiniCPMDuplexLiveToolRecord: Hashable, Codable, Sendable {
     var status: String
     var visibleActionExecuted: Bool
     var finishedRelativeMs: Int
+    var actionSource: String?
+    var executionRoute: String?
 }
 
 private actor MiniCPMDuplexLiveToolRecorder {
@@ -2979,7 +3016,14 @@ private actor MiniCPMDuplexLiveToolRecorder {
         self.origin = origin
     }
 
-    func record(callID: String, toolName: String, status: String, visibleActionExecuted: Bool) {
+    func record(
+        callID: String,
+        toolName: String,
+        status: String,
+        visibleActionExecuted: Bool,
+        actionSource: String? = nil,
+        executionRoute: String? = nil
+    ) {
         let elapsed = ContinuousClock.now - origin
         let ms = max(0, Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
         if visibleActionExecuted, firstRealVisibleActionMs == nil {
@@ -2990,7 +3034,9 @@ private actor MiniCPMDuplexLiveToolRecorder {
             toolName: toolName,
             status: status,
             visibleActionExecuted: visibleActionExecuted,
-            finishedRelativeMs: ms
+            finishedRelativeMs: ms,
+            actionSource: actionSource,
+            executionRoute: executionRoute
         ))
     }
 }
@@ -3016,6 +3062,7 @@ private actor MiniCPMDuplexStageTracker {
     private(set) var lastFileAudit: FileTaskVerificationAudit?
     private(set) var fileAttempts: [FileTaskVerificationAttemptRecord] = []
     private(set) var turnStopReason: String?
+    private(set) var executionRoute: String?
 
     init(origin: ContinuousClock.Instant) {
         self.origin = origin
@@ -3068,6 +3115,10 @@ private actor MiniCPMDuplexStageTracker {
         turnStopReason = reason
     }
 
+    func recordExecutionRoute(_ route: String) {
+        executionRoute = route
+    }
+
     func observeLoopTiming(_ event: LoopTimingEvent) {
         let ms = relMs(event.timestamp)
         switch event.stage {
@@ -3096,11 +3147,13 @@ private actor MiniCPMDuplexStageTracker {
 }
 
 private struct MiniCPMDuplexLiveReport: Codable, Sendable {
+    var runID: String
     var buildCommit: String
     var mode: String
     var dryRun: Bool
     var generateAudio: Bool
     var minimalToolsOnly: Bool
+    var forceFinderUIRoute: Bool
     var earlyPrepareEnabled: Bool
     var connected: Bool
     var capabilities: MiniCPMSessionCapabilities?
@@ -3119,6 +3172,8 @@ private struct MiniCPMDuplexLiveReport: Codable, Sendable {
     var arrivedBeforeSpeechEnd: Bool
     /// 与文件核验终态分开记录的协调器执行停止原因（done / limit / unverified / blocked / cancelled）。
     var turnStopReason: String?
+    /// R5.1：单列文件任务执行路线（file_manager_direct / finder_ui）。
+    var executionRoute: String?
     var stageTimings: MiniCPMDuplexStageTimings
     var fileVerificationAudit: FileTaskVerificationAudit?
     var fileVerificationAttempts: [FileTaskVerificationAttemptRecord]

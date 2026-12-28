@@ -155,6 +155,14 @@ public actor SessionCoordinator {
         public var completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)?
         /// 独立本地文件系统核验器（支持隔离测试目录注入与真实用户授权目录核验）。
         public var fileTaskVerifier: LocalFileTaskVerifier
+        /// R5.1：是否强制走界面访达路线（默认 false 优先走受 SafetyGate 保护的系统安全复制接口；两条路线单列统计）。
+        public var forceFinderUIRoute: Bool
+        /// R5.1：唯一写入编号防重账本（跨重连/重试/改口绝不自动二次写入）。
+        public var fileWriteLedger: FileWriteLedger
+        /// R5.2：可选统一单调时钟原点（注入后所有文件核验与步骤计时共享同一时间尺）。
+        public var sessionClockOrigin: ContinuousClock.Instant?
+        /// R5.2：匿名运行号（用于关联所有时间线与逐次核验记录）。
+        public var runID: String?
 
         public init(
             router: any TurnRouter,
@@ -176,7 +184,11 @@ public actor SessionCoordinator {
             measureVoice: (@Sendable (_ words: String, _ times: [UInt64]) async -> MeasuredVoice?)? = nil,
             webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> WebNavigationOutcome) async -> DedicatedTaskResult?)? = nil,
             completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)? = nil,
-            fileTaskVerifier: LocalFileTaskVerifier = LocalFileTaskVerifier()
+            fileTaskVerifier: LocalFileTaskVerifier = LocalFileTaskVerifier(),
+            forceFinderUIRoute: Bool = false,
+            fileWriteLedger: FileWriteLedger = FileWriteLedger(),
+            sessionClockOrigin: ContinuousClock.Instant? = nil,
+            runID: String? = nil
         ) {
             self.router = router
             self.recentRequest = recentRequest
@@ -184,6 +196,10 @@ public actor SessionCoordinator {
             self.webResearchHandler = webResearchHandler
             self.completionVerifier = completionVerifier
             self.fileTaskVerifier = fileTaskVerifier
+            self.forceFinderUIRoute = forceFinderUIRoute
+            self.fileWriteLedger = fileWriteLedger
+            self.sessionClockOrigin = sessionClockOrigin
+            self.runID = runID
             self.mediaPlayback = mediaPlayback
             self.gate = gate
             self.executor = executor
@@ -320,6 +336,8 @@ public actor SessionCoordinator {
     public private(set) var lastTurnOutcome: SessionTurnOutcome = .noAction
     /// 最近一轮 `runTurn` 的执行停止原因（与文件核验结果严格分列，如 done / limit / unverified / blocked / cancelled）。
     public private(set) var lastTurnStopReason: String = "none"
+    /// R5.1：最近一轮文件任务的执行路线（file_manager_direct / finder_ui），两条路线单列统计。
+    public private(set) var lastFileExecutionRoute: String?
     /// 最近一轮文件任务的脱敏独立核验记录（与界面、语音和工具回复共用同一事实源）。
     public private(set) var lastFileTaskVerificationAudit: FileTaskVerificationAudit?
     /// 最近一轮文件任务的逐次核验尝试记录（R4.1 保留首检与每次补救/末次核验历史）。
@@ -2460,6 +2478,7 @@ public actor SessionCoordinator {
             lastTurnVerificationUnverifiedReason = nil
             lastTurnOutcome = .noAction
             lastTurnStopReason = "none"
+            lastFileExecutionRoute = nil
             lastFileTaskVerificationAudit = nil
             lastFileVerificationAttempts = []
             lastFileReadyTimestamp = nil
@@ -2484,6 +2503,7 @@ public actor SessionCoordinator {
             turnFileSpec = parsedFileSpec
             turnFileBaseline = baseline
             if baseline.destinationURL == nil || !baseline.destinationExists || !baseline.destinationReadable {
+                let checkStart = ContinuousClock.now
                 let preOutcome = await dependencies.fileTaskVerifier.verifyPostAction(
                     spec: parsedFileSpec,
                     baseline: baseline,
@@ -2491,7 +2511,8 @@ public actor SessionCoordinator {
                     revision: 1,
                     settleTimeout: .zero
                 )
-                lastFileTaskVerificationAudit = preOutcome.audit
+                lastFileExecutionRoute = dependencies.forceFinderUIRoute ? "finder_ui" : "file_manager_direct"
+                recordFileVerificationAttempt(trigger: "baseline_observation", startedAt: checkStart, outcome: preOutcome)
                 let blockReason: String
                 if case let .blocked(reason, _) = preOutcome {
                     blockReason = reason
@@ -2505,6 +2526,89 @@ public actor SessionCoordinator {
                 await emitTiming(stage: .turnFinished, turnID: turnID, detail: "blocked")
                 await transition(to: .idle, detail: nil, expectedGeneration: generation)
                 return
+            }
+
+            // R5.1 统一受控文件动作路线：来源与目标明确且未强制走访达界面路线时，经 SafetyGate + 6 重核查 + FileManager.copyItem 一次完成并独立核验。
+            if !dependencies.forceFinderUIRoute, parsedFileSpec.operation == .copy {
+                let copyStart = ContinuousClock.now
+                let directOutcome = await FileCopyOperationExecutor.executeCopy(
+                    spec: parsedFileSpec,
+                    baseline: baseline,
+                    verifier: dependencies.fileTaskVerifier,
+                    ledger: dependencies.fileWriteLedger,
+                    taskID: turnID.uuidString,
+                    revision: 1,
+                    expectedRevision: 1,
+                    pausedByTakeover: false,
+                    conflictResolution: .forbidOverwrite,
+                    requestText: transcript.text
+                )
+                switch directOutcome {
+                case let .copiedAndVerified(verifyOutcome, writeID):
+                    lastFileExecutionRoute = "file_manager_direct"
+                    await emitTiming(stage: .actionStarted, turnID: turnID, detail: "file_copy:\(writeID)")
+                    let step = ActionStep(id: UUID(), action: .openApplication(name: "Finder"), rationale: "authorized_file_copy", origin: .fastPath)
+                    await dependencies.journal.record(
+                        step: step,
+                        outcome: .success,
+                        duration: copyStart.duration(to: ContinuousClock.now),
+                        effectApplied: true
+                    )
+                    await emitTiming(stage: .actionFinished, turnID: turnID, detail: "file_copy:\(writeID)")
+                    recordFileVerificationAttempt(trigger: "first_formal_verification", startedAt: copyStart, outcome: verifyOutcome)
+                    await emitTiming(stage: .verificationFinished, turnID: turnID, detail: "verified")
+                    diagnose("file_copy_direct route=file_manager_direct write_id=\(writeID) status=verified new_copies=\(verifyOutcome.audit.newCopyCount)")
+                    await emitTiming(stage: .turnFinished, turnID: turnID, detail: "done")
+                    await transition(to: .idle, detail: nil, expectedGeneration: generation)
+                    return
+                case let .blocked(reason, statusCode, audit):
+                    lastFileExecutionRoute = "file_manager_direct"
+                    recordFileVerificationAttempt(trigger: "first_formal_verification", startedAt: copyStart, outcome: .blocked(reason: reason, audit: audit))
+                    lastTurnVerificationBlockReason = reason
+                    diagnose("file_copy_direct route=file_manager_direct blocked code=\(statusCode)")
+                    await presentFailure(reason, generation: generation)
+                    guard canContinueGeneration(generation) else { return }
+                    await emitTiming(stage: .turnFinished, turnID: turnID, detail: "blocked")
+                    await transition(to: .idle, detail: nil, expectedGeneration: generation)
+                    return
+                case let .needsSelection(reason, audit):
+                    lastFileExecutionRoute = "file_manager_direct"
+                    recordFileVerificationAttempt(trigger: "baseline_observation", startedAt: copyStart, outcome: .blocked(reason: reason, audit: audit))
+                    lastTurnVerificationBlockReason = reason
+                    diagnose("file_copy_direct route=file_manager_direct needs_selection")
+                    await presentFailure(reason, generation: generation)
+                    guard canContinueGeneration(generation) else { return }
+                    await emitTiming(stage: .turnFinished, turnID: turnID, detail: "blocked")
+                    await transition(to: .idle, detail: nil, expectedGeneration: generation)
+                    return
+                case let .alreadyDispatchedOrUncertain(readonlyOutcome, writeID):
+                    lastFileExecutionRoute = "file_manager_direct"
+                    recordFileVerificationAttempt(trigger: "first_formal_verification", startedAt: copyStart, outcome: readonlyOutcome)
+                    if case .verified = readonlyOutcome {
+                        let step = ActionStep(id: UUID(), action: .openApplication(name: "Finder"), rationale: "authorized_file_copy_readonly_confirmed", origin: .fastPath)
+                        await dependencies.journal.record(
+                            step: step,
+                            outcome: .success,
+                            duration: copyStart.duration(to: ContinuousClock.now),
+                            effectApplied: true
+                        )
+                        await emitTiming(stage: .turnFinished, turnID: turnID, detail: "done")
+                        await transition(to: .idle, detail: nil, expectedGeneration: generation)
+                        return
+                    }
+                    let msg = "写入编号 \(writeID) 已发出但结果未核实，已按只读复查停止（不自动重发也不改走键盘重试）。"
+                    lastTurnVerificationUnverifiedReason = msg
+                    diagnose("file_copy_direct route=file_manager_direct uncertain write_id=\(writeID)")
+                    await presentFailure(msg, generation: generation)
+                    guard canContinueGeneration(generation) else { return }
+                    await emitTiming(stage: .turnFinished, turnID: turnID, detail: "unverified")
+                    await transition(to: .idle, detail: nil, expectedGeneration: generation)
+                    return
+                case .notApplicable:
+                    lastFileExecutionRoute = "finder_ui"
+                }
+            } else {
+                lastFileExecutionRoute = "finder_ui"
             }
         }
         turnChecklist = (continuedQuestion == nil && !pausesPlayer && !inWebResearchNavigation && !isCompletionVerificationBypassedForCurrentTurn)
@@ -4027,6 +4131,26 @@ public actor SessionCoordinator {
                             shouldReplan = true
                             break
                         }
+                        // R5.1 访达路线粘贴前防呆门禁：禁止在源目录内原地按 Cmd+D 或向源目录窗口按 Cmd+V 造出多余 *_副本 文件。
+                        if let fileSpec = turnFileSpec,
+                           fileSpec.operation == .copy,
+                           case let .press(combo) = step.action,
+                           combo.modifiers.contains(.command),
+                           currentObservation?.snapshot.app.bundleID?.lowercased() == "com.apple.finder" {
+                            let keyLower = combo.key.lowercased()
+                            let windowTitle = (currentObservation?.snapshot.windowTitle ?? "").lowercased()
+                            let sourceFolderName = turnFileBaseline?.sourceDirectoryURL?.lastPathComponent.lowercased()
+                            let isStillInSourceWindow = sourceFolderName.map { !$0.isEmpty && windowTitle.contains($0) } ?? false
+                            if keyLower == "d" || (keyLower == "v" && isStillInSourceWindow) {
+                                diagnose("finder_paste_guard blocked key=cmd+\(keyLower) still_in_source=\(isStillInSourceWindow)")
+                                let guardNote = keyLower == "d"
+                                    ? "Blocked Cmd+D in Finder: do NOT duplicate in place inside the source folder. Copy with Cmd+C, switch to the destination folder window first, then paste once with Cmd+V."
+                                    : "Blocked Cmd+V in Finder: the active Finder window is still the source folder, not the destination. Switch to the destination directory first before pasting."
+                                pendingPlannerNote = PlannerRoundPolicy.joinedNotes(pendingPlannerNote, guardNote)
+                                shouldReplan = true
+                                break
+                            }
+                        }
                         if step.origin == .planner, !keptStepIDs.contains(step.id), RepeatedStepGuard.refuses(
                             step.action, scene: scene(of: step.action, on: currentObservation),
                             focusTakesText: focusTakesText, after: worked.last, before: worked.dropLast(), round: iteration,
@@ -5168,14 +5292,14 @@ public actor SessionCoordinator {
         await transition(to: .idle, detail: nil, expectedGeneration: generation)
     }
 
-    /// 统一登记每一次独立文件核验尝试（R4.1 逐次核验记录 + 永久锁存首检失败历史）。
+    /// 统一登记每一次独立文件核验尝试（R4.1/R5.2 统一单调时钟原点 + 永久锁存首检失败历史）。
     private func recordFileVerificationAttempt(
         trigger: String,
         startedAt: ContinuousClock.Instant,
         outcome: FileTaskVerificationOutcome
     ) {
         let finishedAt = ContinuousClock.now
-        let origin = turnStartedInstant ?? startedAt
+        let origin = dependencies.sessionClockOrigin ?? turnStartedInstant ?? startedAt
         func relMs(_ instant: ContinuousClock.Instant) -> Int {
             let elapsed = instant - origin
             return max(0, Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
@@ -5210,7 +5334,12 @@ public actor SessionCoordinator {
             unexpectedExtraCount: finalAudit.unexpectedExtraCount,
             missingConditions: finalAudit.missingConditions,
             fileFirstReadableRelativeMs: outcome.fileFirstReadableAt.map(relMs),
-            fileStableRelativeMs: outcome.fileStableAt.map(relMs)
+            fileStableRelativeMs: outcome.fileStableAt.map(relMs),
+            runID: dependencies.runID,
+            taskID: finalAudit.taskID,
+            revision: finalAudit.revision,
+            callID: nil,
+            executionRoute: lastFileExecutionRoute
         ))
     }
 

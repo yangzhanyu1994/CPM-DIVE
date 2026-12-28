@@ -540,6 +540,70 @@ private actor D4RecordingTools: MiniCPMToolExecuting {
         #expect(summary.standaloneEventsPending == 0)
         #expect(summary.unmatchedCount == 0)
         #expect(summary.userConfirmedCount == 1)
+        // generateAudio=false 时文本回复与真实音频播放严格分列。
+        #expect(summary.spokenAudioPlayedTurnCount == 0)
+
+        await session.stop()
+    }
+
+    /// R5.4 有声打断专项：记录真实音频播放开始、用户开口打断、本地停播、旧音频分片丢弃与打断后新答复恢复。
+    @Test func r5AudioBargeInStopsPlaybackDropsStaleChunksAndTracksUnifiedClock() async throws {
+        let origin = ContinuousClock.now
+        let socket = D4Socket()
+        socket.enqueue(#"{"type":"session.created","session_id":"sess_r5_barge"}"#)
+        let audioOutput = FakeAudioOutput()
+        var settings = MiniCPMRealtimeSettings()
+        settings.enabled = true
+        settings.mode = .audio
+        settings.generateAudio = true
+
+        let session = MiniCPMRealtimeSession(
+            settings: settings,
+            apiKey: Secret("fixture-key"),
+            dependencies: .init(audioInput: FakeAudioInput(staysOpen: true), audioOutput: audioOutput, tools: D4RecordingTools()),
+            locale: "zh-CN",
+            paceUnits: false,
+            clockOrigin: origin,
+            open: { _ in socket }
+        )
+        try await session.start()
+
+        let pcm = MiniCPMPCM.encodeBase64([0.2, -0.2, 0.2, -0.2])
+        socket.enqueue("""
+        {"type":"response.spoken.delta","steps":[{"kind":"text","text":"正在为您查询最新中文说明书。"}],"audio":"\(pcm)","sample_rate":24000}
+        """)
+        try await waitUntil { !audioOutput.playedChunks().isEmpty }
+
+        // 模拟用户在播放中途开口打断：本地立即停播，随后 2 块滞后到达的旧音频必须被丢弃！
+        await session.injectSimulatedUserBargeInForTesting()
+        socket.enqueue("""
+        {"type":"response.spoken.delta","steps":[{"kind":"text","text":"旧内容片段1"}],"audio":"\(pcm)","sample_rate":24000}
+        """)
+        socket.enqueue("""
+        {"type":"response.spoken.delta","steps":[{"kind":"text","text":"旧内容片段2"}],"audio":"\(pcm)","sample_rate":24000}
+        """)
+        socket.enqueue(#"{"type":"response.spoken.end","reason":"listen","full_text":""}"#)
+        // 新轮次思考与新答复恢复正常播报。
+        socket.enqueue(#"{"type":"response.think.begin"}"#)
+        socket.enqueue("""
+        {"type":"response.spoken.delta","steps":[{"kind":"text","text":"好的，已改为 N6。"}],"audio":"\(pcm)","sample_rate":24000}
+        """)
+        socket.enqueue(#"{"type":"response.spoken.end","reason":"listen","full_text":"好的，已改为 N6。"}"#)
+
+        try await waitUntil {
+            let s = await session.ackDeliverySummary
+            return s.postBargeInReplyRelativeMs != nil && s.spokenAudioPlayedTurnCount >= 2
+        }
+
+        let summary = await session.ackDeliverySummary
+        #expect(summary.spokenAudioPlayedTurnCount == 2)
+        #expect(summary.audioBargeInStopCount == 1)
+        #expect(summary.droppedInterruptedAudioChunks == 2)
+        let playMs = try #require(summary.firstAudioPlayRelativeMs)
+        let stopMs = try #require(summary.firstBargeInStopRelativeMs)
+        let replyMs = try #require(summary.postBargeInReplyRelativeMs)
+        #expect(stopMs >= playMs)
+        #expect(replyMs >= stopMs)
 
         await session.stop()
     }

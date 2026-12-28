@@ -17,6 +17,7 @@ public enum MiniCPMDuplexTimelineEventKind: String, Hashable, Codable, Sendable 
     case speechEnded = "speech_ended"
     case firstVisibleAction = "first_visible_action"
     case bargeIn = "barge_in"
+    case audioPlayStarted = "audio_play_started"
     case playbackStopped = "playback_stopped"
     case controlDispatched = "control_dispatched"
     case proactiveFeedback = "proactive_feedback"

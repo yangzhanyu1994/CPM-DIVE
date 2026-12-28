@@ -471,7 +471,11 @@ public struct SessionAssembly: Sendable {
                             synthesis: (any TextToSpeechProvider)?, silent: Bool,
                             events: EventBus, reopenListeningOnAsk: Bool = false,
                             answerShortcut: String? = nil,
-                            disableDedicatedPipelines: Bool = false) throws -> SessionCoordinator {
+                            disableDedicatedPipelines: Bool = false,
+                            fileTaskVerifier: LocalFileTaskVerifier = LocalFileTaskVerifier(),
+                            forceFinderUIRoute: Bool = false,
+                            sessionClockOrigin: ContinuousClock.Instant? = nil,
+                            runID: String? = nil) throws -> SessionCoordinator {
         let filtered = try filteredActivity()
         VoiceInTheRoom.compareWords(with: speech)
         let executor = ActionExecutor(input: input, applications: applications,
@@ -601,7 +605,11 @@ public struct SessionAssembly: Sendable {
             mediaPlayback: mediaPlayback, recentRequest: recentRequest,
             measureVoice: { await VoiceInTheRoom.measure($0, at: $1) },
             webResearchHandler: webResearchHandler,
-            completionVerifier: completionVerifier),
+            completionVerifier: completionVerifier,
+            fileTaskVerifier: fileTaskVerifier,
+            forceFinderUIRoute: forceFinderUIRoute,
+            sessionClockOrigin: sessionClockOrigin,
+            runID: runID),
             configuration: .init(silentMode: silent, reopenListeningOnAsk: reopenListeningOnAsk,
                                  answerShortcut: answerShortcut,
                                  disableDedicatedPipelines: disableDedicatedPipelines),

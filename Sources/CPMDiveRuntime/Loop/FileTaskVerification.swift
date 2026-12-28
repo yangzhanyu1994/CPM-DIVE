@@ -254,45 +254,133 @@ public struct FileEntrySnapshot: Equatable, Hashable, Codable, Sendable {
     }
 }
 
+/// 目录稳定身份标识（基于文件系统设备号与 inode，拒绝符号链接伪造目录身份）。
+public struct FileDirectoryIdentity: Equatable, Hashable, Codable, Sendable {
+    public var deviceID: UInt64
+    public var inode: UInt64
+
+    public init(deviceID: UInt64, inode: UInt64) {
+        self.deviceID = deviceID
+        self.inode = inode
+    }
+
+    public static func inspect(_ url: URL, fileManager fm: FileManager = .default) -> FileDirectoryIdentity? {
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let fileType = attrs[.type] as? FileAttributeType,
+              fileType == .typeDirectory,
+              let dev = (attrs[.systemNumber] as? NSNumber)?.uint64Value,
+              let ino = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+        else { return nil }
+        return FileDirectoryIdentity(deviceID: dev, inode: ino)
+    }
+
+    public static func isIndependentRegularFile(_ url: URL, fileManager fm: FileManager = .default) -> Bool {
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let fileType = attrs[.type] as? FileAttributeType,
+              fileType == .typeRegular
+        else { return false }
+        let linkCount = (attrs[.referenceCount] as? NSNumber)?.intValue ?? 1
+        return linkCount == 1
+    }
+}
+
+/// R5.1 唯一写入编号防重账本：写入一旦发出，即使超时、重连、换模型或改口也不得自动获得第二次写入机会。
+public actor FileWriteLedger {
+    public enum WriteState: String, Equatable, Codable, Sendable {
+        case dispatched
+        case confirmed
+        case uncertain
+    }
+
+    public struct Record: Equatable, Codable, Sendable {
+        public var writeID: String
+        public var taskID: String
+        public var revision: Int
+        public var state: WriteState
+    }
+
+    private var records: [String: Record] = [:]
+
+    public init() {}
+
+    /// 原子尝试登记一次写入；若同 writeKey 已经发出/确认/结果不明，直接返回既有记录禁止二次派发。
+    public func acquireWrite(key: String, writeID: String, taskID: String, revision: Int) -> (acquired: Bool, record: Record) {
+        if let existing = records[key] {
+            return (false, existing)
+        }
+        let fresh = Record(writeID: writeID, taskID: taskID, revision: revision, state: .dispatched)
+        records[key] = fresh
+        return (true, fresh)
+    }
+
+    public func updateState(key: String, state: WriteState) {
+        if var existing = records[key] {
+            existing.state = state
+            records[key] = existing
+        }
+    }
+
+    public func state(for key: String) -> WriteState? {
+        records[key]?.state
+    }
+}
+
+/// 同名文件冲突的显式授权决议（仅当前版本明确确认才可另存，默认严格禁止覆盖）。
+public enum FileConflictResolution: Equatable, Sendable {
+    case forbidOverwrite
+    case keepBoth(newFileName: String)
+    case refuse
+    case cancel
+}
+
 /// 动作前采集的目标目录与源目录基线状态。
 public struct FileDirectoryBaseline: Equatable, Sendable {
     public var destinationLabel: String
     public var destinationURL: URL?
+    public var destinationIdentity: FileDirectoryIdentity?
     public var destinationExists: Bool
     public var destinationReadable: Bool
     public var destinationWritable: Bool
     public var existingFiles: [String: FileEntrySnapshot]
     public var sourceDirectoryURL: URL?
+    public var sourceDirectoryIdentity: FileDirectoryIdentity?
     public var sourceBaselineFiles: [String: FileEntrySnapshot]
     public var matchingSourceCandidates: [FileEntrySnapshot]
+    public var ambiguousSourceCandidateCount: Int
     public var preExistingConflicts: [String]
 
     public init(
         destinationLabel: String,
         destinationURL: URL?,
+        destinationIdentity: FileDirectoryIdentity? = nil,
         destinationExists: Bool,
         destinationReadable: Bool,
         destinationWritable: Bool,
         existingFiles: [String: FileEntrySnapshot],
         sourceDirectoryURL: URL? = nil,
+        sourceDirectoryIdentity: FileDirectoryIdentity? = nil,
         sourceBaselineFiles: [String: FileEntrySnapshot] = [:],
         matchingSourceCandidates: [FileEntrySnapshot] = [],
+        ambiguousSourceCandidateCount: Int = 0,
         preExistingConflicts: [String] = []
     ) {
         self.destinationLabel = destinationLabel
         self.destinationURL = destinationURL
+        self.destinationIdentity = destinationIdentity
         self.destinationExists = destinationExists
         self.destinationReadable = destinationReadable
         self.destinationWritable = destinationWritable
         self.existingFiles = existingFiles
         self.sourceDirectoryURL = sourceDirectoryURL
+        self.sourceDirectoryIdentity = sourceDirectoryIdentity
         self.sourceBaselineFiles = sourceBaselineFiles
         self.matchingSourceCandidates = matchingSourceCandidates
+        self.ambiguousSourceCandidateCount = ambiguousSourceCandidateCount
         self.preExistingConflicts = preExistingConflicts
     }
 }
 
-/// 单次文件核验尝试的脱敏记录（R4.1 逐次核验轨迹，绝不含绝对路径或文件内容）。
+/// 单次文件核验尝试的脱敏记录（R4.1/R5.2 统一原点逐次核验轨迹，绝不含绝对路径或文件内容）。
 public struct FileTaskVerificationAttemptRecord: Equatable, Hashable, Codable, Sendable {
     public var attemptIndex: Int
     public var trigger: String
@@ -304,6 +392,11 @@ public struct FileTaskVerificationAttemptRecord: Equatable, Hashable, Codable, S
     public var missingConditions: [String]
     public var fileFirstReadableRelativeMs: Int?
     public var fileStableRelativeMs: Int?
+    public var runID: String?
+    public var taskID: String?
+    public var revision: Int?
+    public var callID: String?
+    public var executionRoute: String?
 
     public init(
         attemptIndex: Int,
@@ -315,7 +408,12 @@ public struct FileTaskVerificationAttemptRecord: Equatable, Hashable, Codable, S
         unexpectedExtraCount: Int,
         missingConditions: [String],
         fileFirstReadableRelativeMs: Int? = nil,
-        fileStableRelativeMs: Int? = nil
+        fileStableRelativeMs: Int? = nil,
+        runID: String? = nil,
+        taskID: String? = nil,
+        revision: Int? = nil,
+        callID: String? = nil,
+        executionRoute: String? = nil
     ) {
         self.attemptIndex = attemptIndex
         self.trigger = trigger
@@ -327,6 +425,11 @@ public struct FileTaskVerificationAttemptRecord: Equatable, Hashable, Codable, S
         self.missingConditions = missingConditions
         self.fileFirstReadableRelativeMs = fileFirstReadableRelativeMs
         self.fileStableRelativeMs = fileStableRelativeMs
+        self.runID = runID
+        self.taskID = taskID
+        self.revision = revision
+        self.callID = callID
+        self.executionRoute = executionRoute
     }
 }
 
@@ -418,23 +521,31 @@ public enum FileTaskVerificationOutcome: Equatable, Sendable {
     }
 }
 
-/// 本地文件系统独立核验器（便携纯 Foundation，支持隔离测试目录注入与真实用户授权目录核验）。
+/// 本地文件系统独立核验器（便携纯 Foundation，支持任意解耦的已授权来源与目标目录注入）。
 public struct LocalFileTaskVerifier: Sendable {
     public var desktopDirectoryURL: URL
     public var documentsDirectoryURL: URL
     public var downloadsDirectoryURL: URL
+    /// R5.1：显式已授权的来源目录（可位于桌面之外，优先级高于目标子目录枚举，绝不受干扰目录误导）。
+    public var authorizedSourceDirectoryURL: URL?
+    /// R5.1：显式已授权的目标目录（与来源目录完全解耦，互不包含）。
+    public var authorizedDestinationDirectoryURL: URL?
 
     public init(
         desktopDirectoryURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true),
         documentsDirectoryURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents", isDirectory: true),
-        downloadsDirectoryURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+        downloadsDirectoryURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true),
+        authorizedSourceDirectoryURL: URL? = nil,
+        authorizedDestinationDirectoryURL: URL? = nil
     ) {
         self.desktopDirectoryURL = desktopDirectoryURL
         self.documentsDirectoryURL = documentsDirectoryURL
         self.downloadsDirectoryURL = downloadsDirectoryURL
+        self.authorizedSourceDirectoryURL = authorizedSourceDirectoryURL
+        self.authorizedDestinationDirectoryURL = authorizedDestinationDirectoryURL
     }
 
-    /// P0 动作前：确认目标目录身份与权限、记录已有文件与同名冲突，以及源目录候选文件。
+    /// P0/R5.1 动作前：确认目标目录与已授权源目录真实身份与权限、记录已有文件与同名冲突。
     public func captureBaseline(
         spec: FileTaskSpec,
         destinationOverrideURL: URL? = nil,
@@ -444,6 +555,8 @@ public struct LocalFileTaskVerifier: Sendable {
         let destURL: URL?
         if let destinationOverrideURL {
             destURL = destinationOverrideURL
+        } else if let authorizedDestinationDirectoryURL {
+            destURL = authorizedDestinationDirectoryURL
         } else {
             switch spec.destination {
             case .desktop: destURL = desktopDirectoryURL
@@ -459,10 +572,11 @@ public struct LocalFileTaskVerifier: Sendable {
         var exists = false
         var readable = false
         var writable = false
+        var destIdentity: FileDirectoryIdentity?
         var existing: [String: FileEntrySnapshot] = [:]
         if let destURL {
-            var isDir: ObjCBool = false
-            exists = fm.fileExists(atPath: destURL.path, isDirectory: &isDir) && isDir.boolValue
+            destIdentity = FileDirectoryIdentity.inspect(destURL, fileManager: fm)
+            exists = destIdentity != nil
             readable = exists && fm.isReadableFile(atPath: destURL.path)
             writable = exists && fm.isWritableFile(atPath: destURL.path)
             if readable {
@@ -471,23 +585,28 @@ public struct LocalFileTaskVerifier: Sendable {
         }
 
         let resolvedSourceURL: URL?
+        var ambiguousCount = 0
         if let sourceOverrideURL {
             resolvedSourceURL = sourceOverrideURL
+        } else if let authorizedSourceDirectoryURL {
+            // R5.1：验收人显式授权的外部来源目录拥有绝对优先权，绝不被桌面干扰子目录误导。
+            resolvedSourceURL = authorizedSourceDirectoryURL
         } else if let destURL, exists, readable {
-            // R4.4 隐私与性能硬约束：仅在目标目录的直接一级子目录中按文件名定位受控源目录，
-            // 绝不触碰 Documents/Downloads 等无关用户目录，也绝不读取无关目录文件内容。
-            resolvedSourceURL = Self.resolveControlledSourceDirectory(
+            let lookup = Self.resolveControlledSourceDirectory(
                 spec: spec,
                 searchRoots: [destURL],
                 fileManager: fm
             )
+            resolvedSourceURL = lookup.url
+            ambiguousCount = lookup.ambiguousCount
         } else {
             resolvedSourceURL = nil
         }
 
+        let sourceIdentity = resolvedSourceURL.flatMap { FileDirectoryIdentity.inspect($0, fileManager: fm) }
         var sourceBaselineFiles: [String: FileEntrySnapshot] = [:]
         var sourceCandidates: [FileEntrySnapshot] = []
-        if let resolvedSourceURL, fm.isReadableFile(atPath: resolvedSourceURL.path) {
+        if let resolvedSourceURL, sourceIdentity != nil, fm.isReadableFile(atPath: resolvedSourceURL.path) {
             sourceBaselineFiles = Self.snapshotDirectory(resolvedSourceURL, fileManager: fm)
             sourceCandidates = sourceBaselineFiles.values
                 .filter { Self.matchesSpec($0.fileName, spec: spec, ignoreVersionInName: true) }
@@ -502,28 +621,32 @@ public struct LocalFileTaskVerifier: Sendable {
         }
 
         return FileDirectoryBaseline(
-            destinationLabel: spec.destination.redactedLabel,
+            destinationLabel: authorizedDestinationDirectoryURL != nil ? "authorized_target" : spec.destination.redactedLabel,
             destinationURL: destURL,
+            destinationIdentity: destIdentity,
             destinationExists: exists,
             destinationReadable: readable,
             destinationWritable: writable,
             existingFiles: existing,
             sourceDirectoryURL: resolvedSourceURL,
+            sourceDirectoryIdentity: sourceIdentity,
             sourceBaselineFiles: sourceBaselineFiles,
             matchingSourceCandidates: sourceCandidates,
+            ambiguousSourceCandidateCount: ambiguousCount,
             preExistingConflicts: conflicts.sorted()
         )
     }
 
-    /// 通用解析受控源目录（仅枚举目标目录的直接一级子目录并只核对文件名，绝不读取无关文件内容或递归扫盘）。
+    /// 通用解析受控源目录（仅枚举目标目录的直接一级子目录并只核对文件名；发现多个同名候选目录时不盲选，返回歧义数）。
     private static func resolveControlledSourceDirectory(
         spec: FileTaskSpec,
         searchRoots: [URL],
         fileManager fm: FileManager
-    ) -> URL? {
+    ) -> (url: URL?, ambiguousCount: Int) {
         let hintLower = spec.sourceDirectoryHint?.lowercased()
         // 1. 先按指令中的目录名提示匹配直接子目录（支持精确或子串匹配）。
         if let hintLower, !hintLower.isEmpty {
+            var hintMatches: [URL] = []
             for root in searchRoots {
                 guard let children = try? fm.contentsOfDirectory(
                     at: root,
@@ -531,16 +654,18 @@ public struct LocalFileTaskVerifier: Sendable {
                     options: [.skipsHiddenFiles]
                 ) else { continue }
                 for child in children {
-                    guard (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                    guard FileDirectoryIdentity.inspect(child, fileManager: fm) != nil else { continue }
                     let nameLower = child.lastPathComponent.lowercased()
                     if nameLower == hintLower || nameLower.contains(hintLower) {
-                        return child
+                        hintMatches.append(child)
                     }
                 }
             }
+            if hintMatches.count == 1 { return (hintMatches[0], 0) }
+            if hintMatches.count > 1 { return (nil, hintMatches.count) }
         }
         // 2. 若未显式点名目录或未命中名字，仅按文件名（不读文件内容）查找唯一含匹配候选文件的直接子目录。
-        guard spec.modelTag != nil || spec.expectedExtension != nil else { return nil }
+        guard spec.modelTag != nil || spec.expectedExtension != nil else { return (nil, 0) }
         for root in searchRoots {
             guard let children = try? fm.contentsOfDirectory(
                 at: root,
@@ -549,7 +674,7 @@ public struct LocalFileTaskVerifier: Sendable {
             ) else { continue }
             var matchedDirs: [URL] = []
             for child in children {
-                guard (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                guard FileDirectoryIdentity.inspect(child, fileManager: fm) != nil,
                       fm.isReadableFile(atPath: child.path),
                       let entries = try? fm.contentsOfDirectory(at: child, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
                 else { continue }
@@ -557,11 +682,10 @@ public struct LocalFileTaskVerifier: Sendable {
                     matchedDirs.append(child)
                 }
             }
-            if matchedDirs.count == 1 {
-                return matchedDirs[0]
-            }
+            if matchedDirs.count == 1 { return (matchedDirs[0], 0) }
+            if matchedDirs.count > 1 { return (nil, matchedDirs.count) }
         }
-        return nil
+        return (nil, 0)
     }
 
     /// P0 动作后：限时等待写入稳定，重新读取目标位置与受控源目录，独立核实名称、份数、字节内容、源文件保留与零额外副本。
@@ -895,5 +1019,262 @@ public struct LocalFileTaskVerifier: Sendable {
             remaining -= chunk.count
         }
         return hash
+    }
+}
+
+/// R5.1 统一受控文件复制执行器：
+/// 写入前 6 重核验（任务版本/接管态、SafetyGate、独立普通源文件、目录身份互斥、同名冲突拦截、唯一写入编号防重），
+/// 通过后调用系统 `FileManager.copyItem` 并立刻由 `LocalFileTaskVerifier` 独立核验终态，绝不退回键盘重试。
+public enum FileCopyOperationExecutor: Sendable {
+    public enum ExecutionOutcome: Equatable, Sendable {
+        /// 系统复制与动作后独立核验全部通过（含文件首次可读与稳定时刻）。
+        case copiedAndVerified(FileTaskVerificationOutcome, writeID: String)
+        /// 同名冲突且未获当前版本明确确认，或目录不明/无权限/人工接管/版本过期/拒绝或取消。
+        case blocked(reason: String, statusCode: String, audit: FileTaskVerificationAudit)
+        /// 存在多个同名候选目录，需先向用户确认来源（禁止盲猜）。
+        case needsSelection(reason: String, audit: FileTaskVerificationAudit)
+        /// 写入已发出但结果不明或已由先前的同一写入编号登记，仅做只读复查绝不重发。
+        case alreadyDispatchedOrUncertain(FileTaskVerificationOutcome, writeID: String)
+        /// 本执行器无法接管（例如缺少明确来源目录或非普通复制任务），允许上层决定是否走界面路线。
+        case notApplicable
+    }
+
+    public static func executeCopy(
+        spec: FileTaskSpec,
+        baseline: FileDirectoryBaseline,
+        verifier: LocalFileTaskVerifier,
+        ledger: FileWriteLedger,
+        taskID: String,
+        revision: Int,
+        expectedRevision: Int,
+        pausedByTakeover: Bool = false,
+        conflictResolution: FileConflictResolution = .forbidOverwrite,
+        safetyGate: SafetyGate = SafetyGate(),
+        requestText: String
+    ) async -> ExecutionOutcome {
+        guard spec.operation == .copy else { return .notApplicable }
+
+        func makeAudit(status: String, missing: [String], newCopies: Int = 0, firstFail: Bool = true) -> FileTaskVerificationAudit {
+            FileTaskVerificationAudit(
+                taskID: taskID,
+                revision: revision,
+                operation: spec.operation.rawValue,
+                requiresCopy: true,
+                enteredVerification: true,
+                destinationLabel: baseline.destinationLabel,
+                destinationMatched: baseline.destinationIdentity != nil,
+                destinationPermissionOK: baseline.destinationReadable && baseline.destinationWritable,
+                existingConflictCount: baseline.preExistingConflicts.count,
+                newCopyCount: newCopies,
+                unexpectedExtraCount: 0,
+                sourcePreserved: nil,
+                contentMatched: nil,
+                firstCheckFailed: firstFail,
+                missingConditions: missing,
+                finalStatus: status
+            )
+        }
+
+        // 1. 核对人工接管与任务版本：人工接管或版本过期绝不写入。
+        if pausedByTakeover {
+            return .blocked(
+                reason: "当前处于人工接管暂停态，禁止执行文件复制。",
+                statusCode: "blocked_takeover",
+                audit: makeAudit(status: "blocked_takeover", missing: ["paused_by_user_takeover"])
+            )
+        }
+        if revision != expectedRevision {
+            return .blocked(
+                reason: "任务版本已过期，旧版本文件复制已作废。",
+                statusCode: "blocked_stale_revision",
+                audit: makeAudit(status: "blocked_stale_revision", missing: ["stale_task_revision"])
+            )
+        }
+
+        // 2. 核对来源歧义：多个候选源目录且未显式授权唯一来源时必须先询问。
+        if baseline.ambiguousSourceCandidateCount > 1 {
+            return .needsSelection(
+                reason: "发现 \(baseline.ambiguousSourceCandidateCount) 个包含同名候选文件的源目录，请先明确指定来源目录。",
+                audit: makeAudit(status: "needs_selection", missing: ["ambiguous_source_directory"])
+            )
+        }
+
+        // 3. 核对已授权来源文件与目标目录身份：来源或目标不明时按规则停止，目标仍在源目录时禁止写入。
+        guard let sourceDirURL = baseline.sourceDirectoryURL,
+              let sourceIdentity = baseline.sourceDirectoryIdentity,
+              let chosenCandidate = baseline.matchingSourceCandidates.first
+        else {
+            return .notApplicable
+        }
+        guard let destDirURL = baseline.destinationURL,
+              let destIdentity = baseline.destinationIdentity,
+              baseline.destinationExists,
+              baseline.destinationReadable,
+              baseline.destinationWritable
+        else {
+            return .blocked(
+                reason: "目标目录不存在或无读写权限，禁止执行文件复制（不改走键盘重试）。",
+                statusCode: "blocked_permission",
+                audit: makeAudit(status: "blocked_permission", missing: ["destination_unwritable_or_missing"])
+            )
+        }
+        // 目标仍在源目录时禁止原地复制。
+        if sourceIdentity == destIdentity {
+            return .blocked(
+                reason: "目标目录与源目录相同，禁止原地复制。",
+                statusCode: "blocked_same_directory",
+                audit: makeAudit(status: "blocked_same_directory", missing: ["destination_equals_source_directory"])
+            )
+        }
+
+        let fm = FileManager.default
+        let sourceFileURL = sourceDirURL.appendingPathComponent(chosenCandidate.fileName, isDirectory: false)
+        guard FileDirectoryIdentity.isIndependentRegularFile(sourceFileURL, fileManager: fm) else {
+            return .blocked(
+                reason: "源文件不存在或不是独立普通文件（拒绝符号链接/硬链接），已停止。",
+                statusCode: "blocked_invalid_source",
+                audit: makeAudit(status: "blocked_invalid_source", missing: ["invalid_source_file"])
+            )
+        }
+
+        // 4. 保留本地安全门检查（不绕过 SafetyGate）。
+        let gateStep = ActionStep(
+            id: UUID(),
+            action: .openApplication(name: "Finder"),
+            rationale: "authorized_file_copy",
+            origin: .planner
+        )
+        let gateEval = safetyGate.evaluate(
+            step: gateStep,
+            context: SafetyContext(target: TargetContext(), now: Date()),
+            taint: .clean,
+            bundleIdentifier: "com.apple.finder",
+            applicationDisplayName: "Finder",
+            applicationNameFromUserRequest: true,
+            requestText: requestText
+        )
+        if gateEval.verdict != .allow {
+            return .blocked(
+                reason: "安全门拦截了本次文件复制请求。",
+                statusCode: "blocked_safety_gate",
+                audit: makeAudit(status: "blocked_safety_gate", missing: ["safety_gate_blocked"])
+            )
+        }
+
+        // 5. 同名冲突与明确决议检查（拒绝/取消/禁止覆盖均保持原文件原封不动）。
+        let targetFileName: String
+        let allowKeepBoth: Bool
+        switch conflictResolution {
+        case .refuse:
+            return .blocked(
+                reason: "用户拒绝覆盖或另存，保持原文件不变。",
+                statusCode: "blocked_conflict_refused",
+                audit: makeAudit(status: "blocked_conflict_refused", missing: ["conflict_refused_by_user"])
+            )
+        case .cancel:
+            return .blocked(
+                reason: "用户已取消本次文件交付，保持原文件不变。",
+                statusCode: "cancelled_conflict",
+                audit: makeAudit(status: "cancelled_conflict", missing: ["conflict_cancelled_by_user"])
+            )
+        case .forbidOverwrite:
+            if !baseline.preExistingConflicts.isEmpty {
+                return .blocked(
+                    reason: "目标目录已有同名文件，未经当前版本确认禁止覆盖（不改走键盘重试）。",
+                    statusCode: "blocked_conflict",
+                    audit: makeAudit(status: "blocked_conflict", missing: ["unconfirmed_duplicate_filename_conflict"])
+                )
+            }
+            targetFileName = chosenCandidate.fileName
+            allowKeepBoth = false
+        case let .keepBoth(newFileName):
+            let cleanName = newFileName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanName.isEmpty,
+                  !cleanName.contains("/"),
+                  !cleanName.contains("\\"),
+                  cleanName != ".",
+                  cleanName != "..",
+                  !fm.fileExists(atPath: destDirURL.appendingPathComponent(cleanName).path)
+            else {
+                return .blocked(
+                    reason: "另存文件名非法或已存在冲突，禁止覆写。",
+                    statusCode: "blocked_conflict_invalid_alias",
+                    audit: makeAudit(status: "blocked_conflict_invalid_alias", missing: ["invalid_keep_both_filename"])
+                )
+            }
+            targetFileName = cleanName
+            allowKeepBoth = true
+        }
+
+        let targetFileURL = destDirURL.appendingPathComponent(targetFileName, isDirectory: false)
+        // 写入前最后一次实时复查目录身份未漂移、目标文件仍不存在。
+        guard FileDirectoryIdentity.inspect(destDirURL, fileManager: fm) == destIdentity,
+              FileDirectoryIdentity.inspect(sourceDirURL, fileManager: fm) == sourceIdentity
+        else {
+            return .blocked(
+                reason: "写入前目录身份发生变化，已中止复制。",
+                statusCode: "blocked_directory_changed",
+                audit: makeAudit(status: "blocked_directory_changed", missing: ["directory_identity_changed"])
+            )
+        }
+        if fm.fileExists(atPath: targetFileURL.path) {
+            return .blocked(
+                reason: "写入前检测到目标位置已存在同名文件，禁止覆盖。",
+                statusCode: "blocked_conflict",
+                audit: makeAudit(status: "blocked_conflict", missing: ["unconfirmed_duplicate_filename_conflict"])
+            )
+        }
+
+        // 6. 唯一写入编号防重：同一写入一旦发出绝不自动重发，仅只读复查。
+        let writeKey = "\(taskID):\(destIdentity.deviceID):\(destIdentity.inode):\(targetFileName)"
+        let proposedWriteID = "wr_\(UUID().uuidString.prefix(8))"
+        let (acquired, existingRecord) = await ledger.acquireWrite(
+            key: writeKey,
+            writeID: proposedWriteID,
+            taskID: taskID,
+            revision: revision
+        )
+        guard acquired else {
+            let readonlyOutcome = await verifier.verifyPostAction(
+                spec: spec,
+                baseline: baseline,
+                taskID: taskID,
+                revision: revision,
+                allowKeepBothConflict: allowKeepBoth,
+                settleTimeout: .zero
+            )
+            return .alreadyDispatchedOrUncertain(readonlyOutcome, writeID: existingRecord.writeID)
+        }
+
+        // 7. 派发唯一系统复制并立刻独立核验。
+        do {
+            try fm.copyItem(at: sourceFileURL, to: targetFileURL)
+        } catch {
+            await ledger.updateState(key: writeKey, state: .uncertain)
+            let readonlyOutcome = await verifier.verifyPostAction(
+                spec: spec,
+                baseline: baseline,
+                taskID: taskID,
+                revision: revision,
+                allowKeepBothConflict: allowKeepBoth,
+                settleTimeout: .zero
+            )
+            return .alreadyDispatchedOrUncertain(readonlyOutcome, writeID: proposedWriteID)
+        }
+
+        let postOutcome = await verifier.verifyPostAction(
+            spec: spec,
+            baseline: baseline,
+            taskID: taskID,
+            revision: revision,
+            allowKeepBothConflict: allowKeepBoth,
+            settleTimeout: .milliseconds(400)
+        )
+        if case .verified = postOutcome {
+            await ledger.updateState(key: writeKey, state: .confirmed)
+            return .copiedAndVerified(postOutcome, writeID: proposedWriteID)
+        }
+        await ledger.updateState(key: writeKey, state: .uncertain)
+        return .alreadyDispatchedOrUncertain(postOutcome, writeID: proposedWriteID)
     }
 }

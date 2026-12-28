@@ -248,7 +248,8 @@ struct FileTaskVerificationTests {
                 overlay: LoopFakeOverlay(),
                 journal: journal,
                 eventBus: EventBus(),
-                fileTaskVerifier: verifier
+                fileTaskVerifier: verifier,
+                forceFinderUIRoute: true
             ),
             configuration: .init(maxStepsPerTurn: 6, turnTimeLimit: .seconds(10), silentMode: true)
         )
@@ -415,7 +416,8 @@ struct FileTaskVerificationTests {
                 overlay: LoopFakeOverlay(),
                 journal: ActionJournal(),
                 eventBus: EventBus(),
-                fileTaskVerifier: verifier
+                fileTaskVerifier: verifier,
+                forceFinderUIRoute: true
             ),
             configuration: .init(maxStepsPerTurn: 8, turnTimeLimit: .seconds(10), silentMode: true)
         )
@@ -450,6 +452,193 @@ struct FileTaskVerificationTests {
         let stableTs = await coordinator.lastFileStableTimestamp
         #expect(readableTs != nil)
         #expect(stableTs != nil)
+        await coordinator.stop()
+    }
+
+    /// R5.1 + R5.2 统一文件动作执行器全反例：
+    /// 外部非桌面已授权来源 vs 桌面同名干扰文件、多来源歧义询问、同目录禁止原地复制、
+    /// 同名冲突（禁止覆盖/保留两份/拒绝/取消）、唯一写入防重、旧版本/接管拦截，以及 SessionCoordinator 统一时钟直通复制。
+    @Test func r5DirectCopyExecutorHandlesAuthorizedExternalSourceDecoysConflictsAndWriteDedupe() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cpmdive-r5-direct-\(UUID().uuidString)", isDirectory: true)
+        let desktop = root.appendingPathComponent("Desktop", isDirectory: true)
+        let decoyDir = desktop.appendingPathComponent("测试资料夹", isDirectory: true)
+        let externalAuthorizedSource = root.appendingPathComponent("ExternalAuthorizedSource", isDirectory: true)
+        let isolatedTarget = root.appendingPathComponent("AuthorizedTarget", isDirectory: true)
+        try FileManager.default.createDirectory(at: decoyDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: externalAuthorizedSource, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: isolatedTarget, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let decoyContent = "%PDF-1.4 DECOY WRONG FILE ON DESKTOP"
+        let realContent = "%PDF-1.4 REAL AUTHORIZED X7 ZH v1.2 CONTENT (OUTSIDE DESKTOP)"
+        try writeFixture(decoyContent, to: decoyDir.appendingPathComponent("X7_说明书_v1.2_ZH.pdf"))
+        try writeFixture(realContent, to: externalAuthorizedSource.appendingPathComponent("X7_说明书_v1.2_ZH.pdf"))
+
+        // 1. 来源在桌面外，桌面子目录放同名干扰文件 -> 验收人授权外部目录后必须复制外部真实内容！
+        let verifier = LocalFileTaskVerifier(
+            desktopDirectoryURL: desktop,
+            authorizedSourceDirectoryURL: externalAuthorizedSource,
+            authorizedDestinationDirectoryURL: isolatedTarget
+        )
+        let spec = try #require(FileTaskSpec.parse(from: "把测试资料夹里 X7 最新中文版说明书复制到桌面"))
+        let baseline = verifier.captureBaseline(spec: spec)
+        let ledger = FileWriteLedger()
+
+        // 人工接管与旧版本均拦截。
+        let takeoverBlocked = await FileCopyOperationExecutor.executeCopy(
+            spec: spec, baseline: baseline, verifier: verifier, ledger: ledger,
+            taskID: "t_r5", revision: 1, expectedRevision: 1, pausedByTakeover: true, requestText: "复制 X7"
+        )
+        if case let .blocked(_, code, _) = takeoverBlocked { #expect(code == "blocked_takeover") } else {
+            Issue.record("Expected blocked_takeover, got \(takeoverBlocked)")
+        }
+        let staleBlocked = await FileCopyOperationExecutor.executeCopy(
+            spec: spec, baseline: baseline, verifier: verifier, ledger: ledger,
+            taskID: "t_r5", revision: 1, expectedRevision: 2, pausedByTakeover: false, requestText: "复制 X7"
+        )
+        if case let .blocked(_, code, _) = staleBlocked { #expect(code == "blocked_stale_revision") } else {
+            Issue.record("Expected blocked_stale_revision, got \(staleBlocked)")
+        }
+
+        // 同目录禁止原地复制。
+        let sameDirVerifier = LocalFileTaskVerifier(
+            authorizedSourceDirectoryURL: externalAuthorizedSource,
+            authorizedDestinationDirectoryURL: externalAuthorizedSource
+        )
+        let sameBase = sameDirVerifier.captureBaseline(spec: spec)
+        let sameBlocked = await FileCopyOperationExecutor.executeCopy(
+            spec: spec, baseline: sameBase, verifier: sameDirVerifier, ledger: ledger,
+            taskID: "t_same", revision: 1, expectedRevision: 1, requestText: "复制 X7"
+        )
+        if case let .blocked(_, code, _) = sameBlocked { #expect(code == "blocked_same_directory") } else {
+            Issue.record("Expected blocked_same_directory, got \(sameBlocked)")
+        }
+
+        // 正式受控复制：产出唯一目标文件且内容严格等于外部已授权源文件，绝不是桌面干扰文件！
+        let okExec = await FileCopyOperationExecutor.executeCopy(
+            spec: spec, baseline: baseline, verifier: verifier, ledger: ledger,
+            taskID: "t_r5_ok", revision: 1, expectedRevision: 1, requestText: "把 X7 最新中文版说明书复制到桌面"
+        )
+        let copiedTarget = isolatedTarget.appendingPathComponent("X7_说明书_v1.2_ZH.pdf")
+        if case let .copiedAndVerified(verifyOutcome, writeID) = okExec {
+            #expect(!writeID.isEmpty)
+            #expect(verifyOutcome.audit.finalStatus == "verified")
+            #expect(verifyOutcome.audit.newCopyCount == 1)
+            #expect(verifyOutcome.audit.unexpectedExtraCount == 0)
+            #expect(verifyOutcome.audit.contentMatched == true)
+            #expect(verifyOutcome.audit.sourcePreserved == true)
+            #expect(String(data: try Data(contentsOf: copiedTarget), encoding: .utf8) == realContent)
+        } else {
+            Issue.record("Expected copiedAndVerified, got \(okExec)")
+        }
+
+        // 2. 唯一写入编号防重：重入同一写入键（模拟重连/重试）不再二次写入。
+        try FileManager.default.removeItem(at: copiedTarget)
+        let replay = await FileCopyOperationExecutor.executeCopy(
+            spec: spec, baseline: baseline, verifier: verifier, ledger: ledger,
+            taskID: "t_r5_ok", revision: 1, expectedRevision: 1, requestText: "把 X7 最新中文版说明书复制到桌面"
+        )
+        if case .alreadyDispatchedOrUncertain = replay {
+            #expect(!FileManager.default.fileExists(atPath: copiedTarget.path))
+        } else {
+            Issue.record("Expected alreadyDispatchedOrUncertain on write replay, got \(replay)")
+        }
+
+        // 3. 同名冲突 4 分支（禁止覆盖 / 拒绝 / 取消 / 明确保留两份）。
+        let origConflictBytes = Data("%PDF-1.4 ORIGINAL CONFLICT MUST STAY INTACT".utf8)
+        try origConflictBytes.write(to: copiedTarget, options: .atomic)
+        let conflictBase = verifier.captureBaseline(spec: spec)
+        #expect(conflictBase.preExistingConflicts == ["X7_说明书_v1.2_ZH.pdf"])
+
+        for (res, expectedCode) in [(FileConflictResolution.forbidOverwrite, "blocked_conflict"),
+                                    (.refuse, "blocked_conflict_refused"),
+                                    (.cancel, "cancelled_conflict")] {
+            let out = await FileCopyOperationExecutor.executeCopy(
+                spec: spec, baseline: conflictBase, verifier: verifier, ledger: FileWriteLedger(),
+                taskID: "t_conf_\(expectedCode)", revision: 1, expectedRevision: 1, conflictResolution: res, requestText: "复制 X7"
+            )
+            if case let .blocked(_, code, _) = out { #expect(code == expectedCode) } else {
+                Issue.record("Expected \(expectedCode), got \(out)")
+            }
+            #expect((try Data(contentsOf: copiedTarget)) == origConflictBytes)
+        }
+
+        let keepBoth = await FileCopyOperationExecutor.executeCopy(
+            spec: spec, baseline: conflictBase, verifier: verifier, ledger: FileWriteLedger(),
+            taskID: "t_keep_both", revision: 1, expectedRevision: 1,
+            conflictResolution: .keepBoth(newFileName: "X7_说明书_v1.2_ZH_副本.pdf"),
+            requestText: "保留两份"
+        )
+        if case let .copiedAndVerified(outcome, _) = keepBoth {
+            #expect(outcome.audit.finalStatus == "verified")
+            #expect((try Data(contentsOf: copiedTarget)) == origConflictBytes)
+            #expect(String(data: try Data(contentsOf: isolatedTarget.appendingPathComponent("X7_说明书_v1.2_ZH_副本.pdf")), encoding: .utf8) == realContent)
+        } else {
+            Issue.record("Expected copiedAndVerified on keepBoth, got \(keepBoth)")
+        }
+
+        // 4. 多个同名候选目录且无唯一授权 -> needsSelection（禁止盲猜）。
+        let multiDesktop = root.appendingPathComponent("MultiDesktop", isDirectory: true)
+        let dirA = multiDesktop.appendingPathComponent("资料A", isDirectory: true)
+        let dirB = multiDesktop.appendingPathComponent("资料B", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        try writeFixture(realContent, to: dirA.appendingPathComponent("X7_说明书_v1.2_ZH.pdf"))
+        try writeFixture(decoyContent, to: dirB.appendingPathComponent("X7_说明书_v1.2_ZH.pdf"))
+        let ambVerifier = LocalFileTaskVerifier(desktopDirectoryURL: multiDesktop)
+        let ambBase = ambVerifier.captureBaseline(spec: spec)
+        #expect(ambBase.ambiguousSourceCandidateCount == 2)
+        let ambOut = await FileCopyOperationExecutor.executeCopy(
+            spec: spec, baseline: ambBase, verifier: ambVerifier, ledger: FileWriteLedger(),
+            taskID: "t_amb", revision: 1, expectedRevision: 1, requestText: "复制 X7"
+        )
+        if case .needsSelection = ambOut {} else {
+            Issue.record("Expected needsSelection for ambiguous sources, got \(ambOut)")
+        }
+
+        // 5. SessionCoordinator 默认系统直通路线（forceFinderUIRoute=false）+ 统一时钟原点。
+        let cleanTarget = root.appendingPathComponent("DirectCleanTarget", isDirectory: true)
+        try FileManager.default.createDirectory(at: cleanTarget, withIntermediateDirectories: true)
+        let sharedOrigin = ContinuousClock.now
+        try await Task.sleep(for: .milliseconds(25))
+        let directVerifier = LocalFileTaskVerifier(
+            authorizedSourceDirectoryURL: externalAuthorizedSource,
+            authorizedDestinationDirectoryURL: cleanTarget
+        )
+        let coordinator = SessionCoordinator(
+            dependencies: .init(
+                router: FakeTurnRouter(routeHandler: { _, _ in .local(steps: []) }),
+                gate: FakeStepGate(),
+                executor: FakeStepExecutor(),
+                observer: FakeObserver(),
+                voice: FakeVoiceIO(),
+                overlay: LoopFakeOverlay(),
+                journal: ActionJournal(),
+                eventBus: EventBus(),
+                fileTaskVerifier: directVerifier,
+                forceFinderUIRoute: false,
+                sessionClockOrigin: sharedOrigin,
+                runID: "run_r5_direct"
+            ),
+            configuration: .init(maxStepsPerTurn: 6, turnTimeLimit: .seconds(10), silentMode: true)
+        )
+        await coordinator.start(monitorVoice: false)
+        let transcript = Transcript(
+            id: UUID(), text: "把 X7 最新中文版说明书复制到桌面", isFinal: true, locale: "zh-CN",
+            confidence: 1, startedAt: Date(), updatedAt: Date(), providerID: FastPathEngine.typedProviderID, origin: .typed
+        )
+        await coordinator.runTurn(transcript: transcript)
+
+        #expect(await coordinator.lastTurnOutcome == .completed)
+        #expect(await coordinator.lastFileExecutionRoute == "file_manager_direct")
+        let attempts = await coordinator.lastFileVerificationAttempts
+        #expect(attempts.count == 1)
+        #expect(attempts[0].runID == "run_r5_direct")
+        #expect(attempts[0].executionRoute == "file_manager_direct")
+        #expect(attempts[0].startedRelativeMs >= 20)
+        #expect(attempts[0].finishedRelativeMs >= attempts[0].startedRelativeMs)
+        #expect(String(data: try Data(contentsOf: cleanTarget.appendingPathComponent("X7_说明书_v1.2_ZH.pdf")), encoding: .utf8) == realContent)
         await coordinator.stop()
     }
 }
