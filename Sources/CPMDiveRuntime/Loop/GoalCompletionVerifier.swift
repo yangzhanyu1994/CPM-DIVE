@@ -630,11 +630,10 @@ public struct DedicatedTaskResult: Equatable, Sendable {
     }
 }
 
-/// 实时多步与专用任务（网页写笔记 / 终端 / 普通规划）共用的幂等任务注册表：
-/// 1. 在路由到任何执行路径之前先核验 `resumeTaskID` 与原任务类型 `TaskKind`；
-/// 2. 仅无 `task_id` 才分配新任务；
-/// 3. 未知/过期或切换任务类型的 `task_id` 明确拒绝；执行中返回 `in_progress`；已完成/终结的 `task_id` 保留最近结果并幂等重放；
-/// 4. 每次运行分配唯一 `executionToken`，仅当前仍在运行的对应代次可写入暂停/终态，杜绝停止后迟到回调改写已取消状态。
+/// 实时多步与专用任务（网页写笔记 / 终端 / 普通规划）共用的可核验任务进度与幂等任务注册表：
+/// 1. 复用现有 `taskID` 与 `executionToken`，扩展目标版本 `revision`、已验证条件、剩余条件、当前目标引用与有副作用动作状态；
+/// 2. 副作用动作（下载/写入/保存等）在执行前登记步骤标识，按 pending → dispatched → confirmed/uncertain 演进，跨版本保留已发出事实；
+/// 3. 支持可注入时钟与会话 TTL：过期任务拒绝续跑，会话结束清理敏感上下文，旧代次/旧版本晚到回调不能改写任务。
 public actor MiniCPMTaskRegistry {
     public enum TaskKind: String, Equatable, Sendable {
         case webResearch
@@ -643,19 +642,121 @@ public actor MiniCPMTaskRegistry {
         case desktop
     }
 
+    /// 有副作用步骤的状态机（下载、写入、保存、提交等）。
+    public enum SideEffectState: String, Equatable, Hashable, Codable, Sendable {
+        /// 已登记但尚未向系统发出。
+        case pending
+        /// 已向系统/应用发出，禁止重复提交，须先核对结果。
+        case dispatched
+        /// 已通过独立回读/证据证实完成。
+        case confirmed
+        /// 已发出但响应丢失或无法确认结果：暂停并先核对，禁止盲目重发。
+        case uncertain
+        /// 尚未发出即被新目标版本或停止取消作废。
+        case superseded
+    }
+
+    /// 单个有副作用步骤的登记记录。
+    public struct SideEffectRecord: Equatable, Hashable, Codable, Sendable {
+        public var stepKey: String
+        public var actionKind: String
+        public var revision: Int
+        public var state: SideEffectState
+        public var evidence: String?
+
+        public init(
+            stepKey: String,
+            actionKind: String,
+            revision: Int,
+            state: SideEffectState,
+            evidence: String? = nil
+        ) {
+            self.stepKey = stepKey
+            self.actionKind = actionKind
+            self.revision = revision
+            self.state = state
+            self.evidence = evidence
+        }
+    }
+
+    /// 有副作用步骤执行前的登记判定结果。
+    public enum SideEffectRegistration: Equatable, Sendable {
+        /// 准予执行（状态已落盘为 `.pending`）。
+        case registered(SideEffectRecord)
+        /// 该步骤此前已发出/已证实/结果不明：严禁重复提交，必须先复用或核对结果。
+        case alreadyCommitted(SideEffectRecord)
+        /// 当前任务或执行令牌/版本已失效，拒绝执行。
+        case rejectedInactive
+    }
+
+    /// 会话内持有的当前目标引用（会话结束时主动清空敏感上下文）。
+    public struct TargetReference: Equatable, Hashable, Codable, Sendable {
+        public var appBundleID: String?
+        public var windowTitle: String?
+        public var pageIdentity: String?
+        public var targetHint: String?
+
+        public init(
+            appBundleID: String? = nil,
+            windowTitle: String? = nil,
+            pageIdentity: String? = nil,
+            targetHint: String? = nil
+        ) {
+            self.appBundleID = appBundleID
+            self.windowTitle = windowTitle
+            self.pageIdentity = pageIdentity
+            self.targetHint = targetHint
+        }
+    }
+
+    /// 可供核验与续跑读取的结构化任务进度快照。
+    public struct TaskProgressSnapshot: Equatable, Sendable {
+        public var taskID: String
+        public var kind: TaskKind
+        public var revision: Int
+        public var verifiedConditions: [String]
+        public var remainingConditions: [String]
+        public var currentTargetRef: TargetReference?
+        /// 最近步骤文字仅作规划参考，绝不替代 `verifiedConditions` 或 `sideEffects` 事实。
+        public var recentStepNotes: [String]
+        public var sideEffects: [String: SideEffectRecord]
+        public var isPaused: Bool
+        public var isTerminal: Bool
+    }
+
+    /// 用户改口/修订目标后的原子切换结果。
+    public struct RevisionResult: Equatable, Sendable {
+        public var taskID: String
+        public var revision: Int
+        public var executionToken: UInt64
+        public var preservedDispatchedSteps: [SideEffectRecord]
+        public var supersededPendingKeys: [String]
+    }
+
     public enum DispatchDecision: Equatable, Sendable {
         case startNew(taskID: String, executionToken: UInt64)
         case resumePaused(taskID: String, executionToken: UInt64, completedSteps: [String])
         case alreadyRunning(taskID: String)
         case replayTerminal(taskID: String, payload: [String: String])
         case rejectedUnknown(taskID: String)
+        case rejectedExpired(taskID: String)
         case rejectedKindMismatch(taskID: String, expected: TaskKind, actual: TaskKind)
     }
 
+    private struct TaskMetadata {
+        var revision: Int = 1
+        var verifiedConditions: [String] = []
+        var remainingConditions: [String] = []
+        var currentTargetRef: TargetReference? = nil
+        var sideEffects: [String: SideEffectRecord] = [:]
+        var updatedAt: TimeInterval
+        var expiresAt: TimeInterval
+    }
+
     private enum Entry {
-        case running(kind: TaskKind, executionToken: UInt64, completedSteps: [String])
-        case paused(kind: TaskKind, completedSteps: [String])
-        case terminal(kind: TaskKind, payload: [String: String])
+        case running(kind: TaskKind, executionToken: UInt64, completedSteps: [String], meta: TaskMetadata)
+        case paused(kind: TaskKind, completedSteps: [String], meta: TaskMetadata)
+        case terminal(kind: TaskKind, payload: [String: String], meta: TaskMetadata)
     }
 
     private var entries: [String: Entry] = [:]
@@ -664,48 +765,299 @@ public actor MiniCPMTaskRegistry {
     private var cancelHandlers: [String: (token: UInt64, cancel: @Sendable () -> Void)] = [:]
     private var nextExecutionToken: UInt64 = 1
     private let maxEntries: Int
+    private let taskTTLSeconds: TimeInterval
+    private let clock: @Sendable () -> TimeInterval
 
-    public init(maxEntries: Int = 64) {
+    public init(
+        maxEntries: Int = 64,
+        taskTTLSeconds: TimeInterval = 900,
+        clock: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSinceReferenceDate }
+    ) {
         self.maxEntries = max(8, maxEntries)
+        self.taskTTLSeconds = max(1, taskTTLSeconds)
+        self.clock = clock
     }
 
-    /// 路由前唯一准入检查：先校验 `resumeTaskID` 及原任务类型，再决定是否允许进入下游执行路径。
+    /// 路由前唯一准入检查：先校验 `resumeTaskID`、生命周期是否过期及原任务类型，再决定是否允许进入下游执行路径。
     public func begin(kind: TaskKind = .desktop, resumeTaskID: String?) -> DispatchDecision {
+        let now = clock()
         if let rawID = resumeTaskID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawID.isEmpty {
             guard let existing = entries[rawID] else {
                 return .rejectedUnknown(taskID: rawID)
             }
             switch existing {
-            case let .running(storedKind, _, _):
+            case let .running(storedKind, _, _, meta):
+                if now >= meta.expiresAt {
+                    expireEntry(id: rawID, kind: storedKind, meta: meta)
+                    return .rejectedExpired(taskID: rawID)
+                }
                 if storedKind != kind {
                     return .rejectedKindMismatch(taskID: rawID, expected: storedKind, actual: kind)
                 }
                 return .alreadyRunning(taskID: rawID)
-            case let .paused(storedKind, steps):
+            case .paused(let storedKind, let steps, var meta):
+                if now >= meta.expiresAt {
+                    expireEntry(id: rawID, kind: storedKind, meta: meta)
+                    return .rejectedExpired(taskID: rawID)
+                }
                 if storedKind != kind {
                     return .rejectedKindMismatch(taskID: rawID, expected: storedKind, actual: kind)
                 }
                 let token = allocateToken()
-                entries[rawID] = .running(kind: storedKind, executionToken: token, completedSteps: steps)
+                meta.updatedAt = now
+                meta.expiresAt = now + taskTTLSeconds
+                entries[rawID] = .running(kind: storedKind, executionToken: token, completedSteps: steps, meta: meta)
                 return .resumePaused(taskID: rawID, executionToken: token, completedSteps: steps)
-            case let .terminal(_, payload):
+            case let .terminal(_, payload, meta):
+                if now >= meta.expiresAt {
+                    return .rejectedExpired(taskID: rawID)
+                }
                 return .replayTerminal(taskID: rawID, payload: payload)
             }
         }
         let newID = String(UUID().uuidString.prefix(8))
         let token = allocateToken()
-        entries[newID] = .running(kind: kind, executionToken: token, completedSteps: [])
+        let meta = TaskMetadata(updatedAt: now, expiresAt: now + taskTTLSeconds)
+        entries[newID] = .running(kind: kind, executionToken: token, completedSteps: [], meta: meta)
         order.append(newID)
         evictIfNeeded()
         return .startNew(taskID: newID, executionToken: token)
     }
 
-    /// 核对指定任务与执行代次目前是否仍处于合法运行态（用于在执行写入或展示成功结果前做最终资格复核）。
-    public func isActive(taskID: String, executionToken: UInt64) -> Bool {
-        guard case let .running(_, currentToken, _) = entries[taskID] else {
+    /// 核对指定任务与执行代次（以及可选目标版本）目前是否仍处于合法未过期运行态。
+    public func isActive(taskID: String, executionToken: UInt64, expectedRevision: Int? = nil) -> Bool {
+        guard case let .running(_, currentToken, _, meta) = entries[taskID] else {
+            return false
+        }
+        guard clock() < meta.expiresAt else { return false }
+        if let expectedRevision, meta.revision != expectedRevision {
             return false
         }
         return currentToken == executionToken
+    }
+
+    /// 查询任务当前的结构化进度快照（用于核验、改口保留已验证条件及续跑参考）。
+    public func progress(for taskID: String) -> TaskProgressSnapshot? {
+        guard let entry = entries[taskID] else { return nil }
+        switch entry {
+        case let .running(kind, _, steps, meta):
+            return TaskProgressSnapshot(
+                taskID: taskID, kind: kind, revision: meta.revision,
+                verifiedConditions: meta.verifiedConditions, remainingConditions: meta.remainingConditions,
+                currentTargetRef: meta.currentTargetRef, recentStepNotes: steps,
+                sideEffects: meta.sideEffects, isPaused: false, isTerminal: false
+            )
+        case let .paused(kind, steps, meta):
+            return TaskProgressSnapshot(
+                taskID: taskID, kind: kind, revision: meta.revision,
+                verifiedConditions: meta.verifiedConditions, remainingConditions: meta.remainingConditions,
+                currentTargetRef: meta.currentTargetRef, recentStepNotes: steps,
+                sideEffects: meta.sideEffects, isPaused: true, isTerminal: false
+            )
+        case let .terminal(kind, _, meta):
+            return TaskProgressSnapshot(
+                taskID: taskID, kind: kind, revision: meta.revision,
+                verifiedConditions: meta.verifiedConditions, remainingConditions: meta.remainingConditions,
+                currentTargetRef: meta.currentTargetRef, recentStepNotes: [],
+                sideEffects: meta.sideEffects, isPaused: false, isTerminal: true
+            )
+        }
+    }
+
+    /// 更新当前任务的已验证条件、剩余条件与当前目标引用（仅当前合法执行令牌与未过期任务可写）。
+    @discardableResult
+    public func updateProgress(
+        taskID: String,
+        executionToken: UInt64,
+        expectedRevision: Int? = nil,
+        verifiedConditions: [String]? = nil,
+        remainingConditions: [String]? = nil,
+        currentTargetRef: TargetReference?? = nil,
+        recentStepNote: String? = nil
+    ) -> Bool {
+        let now = clock()
+        guard case .running(let kind, let currentToken, var steps, var meta) = entries[taskID],
+              currentToken == executionToken,
+              now < meta.expiresAt,
+              expectedRevision == nil || expectedRevision == meta.revision else {
+            return false
+        }
+        if let verifiedConditions { meta.verifiedConditions = verifiedConditions }
+        if let remainingConditions { meta.remainingConditions = remainingConditions }
+        if let targetUpdate = currentTargetRef { meta.currentTargetRef = targetUpdate }
+        if let note = recentStepNote, !note.isEmpty {
+            steps.append(note)
+            if steps.count > 12 { steps = Array(steps.suffix(12)) }
+        }
+        meta.updatedAt = now
+        meta.expiresAt = now + taskTTLSeconds
+        entries[taskID] = .running(kind: kind, executionToken: currentToken, completedSteps: steps, meta: meta)
+        return true
+    }
+
+    /// 用户改口/补充条件：递增 `revision` 并签发新 `executionToken`，立即作废旧代次与旧版本尚未发出的 `.pending` 步骤，
+    /// 同时**跨版本保留所有已发出/已证实/结果不明的副作用事实**，避免换版本后重复提交。
+    public func reviseGoal(
+        taskID: String,
+        keepVerifiedConditions: [String]? = nil,
+        newRemainingConditions: [String]
+    ) -> RevisionResult? {
+        let now = clock()
+        guard let existing = entries[taskID] else { return nil }
+        let kind: TaskKind
+        let steps: [String]
+        var meta: TaskMetadata
+        switch existing {
+        case let .running(k, _, s, m), let .paused(k, s, m):
+            guard now < m.expiresAt else {
+                expireEntry(id: taskID, kind: k, meta: m)
+                return nil
+            }
+            kind = k
+            steps = s
+            meta = m
+        case .terminal:
+            return nil
+        }
+
+        // 先触发旧代次取消句柄，确保旧版本仍在执行的输入立刻刹停。
+        let previousCancel = cancelHandlers.removeValue(forKey: taskID)?.cancel
+        previousCancel?()
+
+        meta.revision += 1
+        if let keepVerifiedConditions {
+            meta.verifiedConditions = keepVerifiedConditions
+        }
+        meta.remainingConditions = newRemainingConditions
+        meta.updatedAt = now
+        meta.expiresAt = now + taskTTLSeconds
+
+        var supersededKeys: [String] = []
+        var preserved: [SideEffectRecord] = []
+        for (key, var record) in meta.sideEffects {
+            switch record.state {
+            case .pending:
+                record.state = .superseded
+                meta.sideEffects[key] = record
+                supersededKeys.append(key)
+            case .dispatched, .confirmed, .uncertain:
+                preserved.append(record)
+            case .superseded:
+                break
+            }
+        }
+        let newToken = allocateToken()
+        entries[taskID] = .running(kind: kind, executionToken: newToken, completedSteps: steps, meta: meta)
+        return RevisionResult(
+            taskID: taskID,
+            revision: meta.revision,
+            executionToken: newToken,
+            preservedDispatchedSteps: preserved.sorted { $0.stepKey < $1.stepKey },
+            supersededPendingKeys: supersededKeys.sorted()
+        )
+    }
+
+    /// 有副作用步骤（点击下载、写入、保存、提交）执行前登记：
+    /// 若相同 `stepKey` 在本版本或旧版本中已发出/已证实/结果不明，直接返回 `.alreadyCommitted` 阻止重复提交。
+    public func registerSideEffect(
+        taskID: String,
+        executionToken: UInt64,
+        stepKey: String,
+        actionKind: String,
+        expectedRevision: Int? = nil
+    ) -> SideEffectRegistration {
+        let now = clock()
+        guard case .running(let kind, let currentToken, let steps, var meta) = entries[taskID],
+              currentToken == executionToken,
+              now < meta.expiresAt,
+              expectedRevision == nil || expectedRevision == meta.revision else {
+            return .rejectedInactive
+        }
+        if let existing = meta.sideEffects[stepKey] {
+            switch existing.state {
+            case .dispatched, .confirmed, .uncertain:
+                return .alreadyCommitted(existing)
+            case .pending:
+                if existing.revision == meta.revision {
+                    return .registered(existing)
+                }
+            case .superseded:
+                break
+            }
+        }
+        let record = SideEffectRecord(
+            stepKey: stepKey,
+            actionKind: actionKind,
+            revision: meta.revision,
+            state: .pending
+        )
+        meta.sideEffects[stepKey] = record
+        meta.updatedAt = now
+        meta.expiresAt = now + taskTTLSeconds
+        entries[taskID] = .running(kind: kind, executionToken: currentToken, completedSteps: steps, meta: meta)
+        return .registered(record)
+    }
+
+    /// 推进有副作用步骤的状态（`pending -> dispatched -> confirmed | uncertain`）；
+    /// 旧代次/旧版本回调不得覆盖或回退已发出的状态。
+    @discardableResult
+    public func transitionSideEffect(
+        taskID: String,
+        executionToken: UInt64,
+        stepKey: String,
+        to newState: SideEffectState,
+        evidence: String? = nil
+    ) -> Bool {
+        let now = clock()
+        guard case .running(let kind, let currentToken, let steps, var meta) = entries[taskID],
+              currentToken == executionToken,
+              now < meta.expiresAt,
+              var record = meta.sideEffects[stepKey] else {
+            return false
+        }
+        // 已证实或已作废的步骤不允许回退为 pending。
+        if newState == .pending && record.state != .pending {
+            return false
+        }
+        // 已证实不可被不确定态降级覆盖。
+        if record.state == .confirmed && newState != .confirmed {
+            return false
+        }
+        record.state = newState
+        if let evidence { record.evidence = evidence }
+        meta.sideEffects[stepKey] = record
+        meta.updatedAt = now
+        meta.expiresAt = now + taskTTLSeconds
+        entries[taskID] = .running(kind: kind, executionToken: currentToken, completedSteps: steps, meta: meta)
+        return true
+    }
+
+    /// 会话结束时清理全部敏感上下文（窗口标题、页面标识、目标提示与步骤详情）并取消活动句柄。
+    public func endSessionCleanup() {
+        let pendingCancels = Array(cancelHandlers.values.map(\.cancel))
+        cancelHandlers.removeAll()
+        for cancel in pendingCancels {
+            cancel()
+        }
+        for (id, entry) in entries {
+            switch entry {
+            case .running(let kind, _, _, var meta), .paused(let kind, _, var meta):
+                meta.currentTargetRef = nil
+                meta.verifiedConditions = []
+                meta.remainingConditions = []
+                entries[id] = .terminal(
+                    kind: kind,
+                    payload: ["task_id": id, "status": "ended", "message": "Session ended; sensitive context cleared."],
+                    meta: meta
+                )
+            case .terminal(let kind, var payload, var meta):
+                meta.currentTargetRef = nil
+                payload.removeValue(forKey: "page_title")
+                payload.removeValue(forKey: "page_url")
+                payload.removeValue(forKey: "page_excerpt")
+                entries[id] = .terminal(kind: kind, payload: payload, meta: meta)
+            }
+        }
     }
 
     /// 原子校验执行资格并登记取消句柄（第六轮 P1-2）：
@@ -716,8 +1068,9 @@ public actor MiniCPMTaskRegistry {
         executionToken: UInt64,
         cancel: @escaping @Sendable () -> Void
     ) -> Bool {
-        guard case let .running(_, currentToken, _) = entries[taskID],
-              currentToken == executionToken else {
+        guard case let .running(_, currentToken, _, meta) = entries[taskID],
+              currentToken == executionToken,
+              clock() < meta.expiresAt else {
             cancel()
             return false
         }
@@ -737,47 +1090,60 @@ public actor MiniCPMTaskRegistry {
         cancelHandlers.count
     }
 
-    /// 仅当任务仍处于对应 `executionToken` 的运行态时，才允许标记为暂停（停止后迟到的回调会被拒掉）。
+    /// 仅当任务仍处于对应 `executionToken` 的运行态且未过期时，才允许标记为暂停（停止后迟到的回调会被拒掉）。
     @discardableResult
     public func markPaused(taskID: String, executionToken: UInt64, completedSteps: [String]) -> Bool {
-        guard case let .running(kind, currentToken, _) = entries[taskID],
-              currentToken == executionToken else {
+        let now = clock()
+        guard case .running(let kind, let currentToken, _, var meta) = entries[taskID],
+              currentToken == executionToken,
+              now < meta.expiresAt else {
             return false
         }
         if cancelHandlers[taskID]?.token == executionToken {
             cancelHandlers.removeValue(forKey: taskID)
         }
-        entries[taskID] = .paused(kind: kind, completedSteps: Array(completedSteps.suffix(12)))
+        meta.updatedAt = now
+        meta.expiresAt = now + taskTTLSeconds
+        entries[taskID] = .paused(kind: kind, completedSteps: Array(completedSteps.suffix(12)), meta: meta)
         return true
     }
 
-    /// 仅当任务仍处于对应 `executionToken` 的运行态时，才允许提交终态（停止后迟到的成功回调绝不能覆盖已取消状态）。
+    /// 仅当任务仍处于对应 `executionToken` 的运行态且未过期时，才允许提交终态（停止后迟到的成功回调绝不能覆盖已取消状态）。
     @discardableResult
     public func markTerminal(taskID: String, executionToken: UInt64, payload: [String: String]) -> Bool {
-        guard case let .running(kind, currentToken, _) = entries[taskID],
-              currentToken == executionToken else {
+        let now = clock()
+        guard case .running(let kind, let currentToken, _, var meta) = entries[taskID],
+              currentToken == executionToken,
+              now < meta.expiresAt else {
             return false
         }
         if cancelHandlers[taskID]?.token == executionToken {
             cancelHandlers.removeValue(forKey: taskID)
         }
+        meta.updatedAt = now
+        meta.expiresAt = now + taskTTLSeconds
         var stored = payload
         stored["task_id"] = taskID
-        entries[taskID] = .terminal(kind: kind, payload: stored)
+        entries[taskID] = .terminal(kind: kind, payload: stored, meta: meta)
         return true
     }
 
     /// 显式停止会话时先令所有 `.running` 与 `.paused` 任务失效为已取消终态，再统一触发并清空所有已登记的取消句柄。
     public func cancelAllActive() {
+        let now = clock()
         for (id, entry) in entries {
             switch entry {
-            case let .running(kind, _, steps), let .paused(kind, steps):
+            case let .running(kind, _, steps, meta), let .paused(kind, steps, meta):
+                var updatedMeta = meta
+                updatedMeta.updatedAt = now
+                updatedMeta.currentTargetRef = nil
                 entries[id] = .terminal(kind: kind, payload: [
                     "task_id": id,
                     "status": "cancelled",
+                    "revision": "\(meta.revision)",
                     "completed_steps": steps.joined(separator: "; "),
                     "message": "Task was stopped by the user; do NOT restart automatically.",
-                ])
+                ], meta: updatedMeta)
             case .terminal:
                 break
             }
@@ -787,6 +1153,19 @@ public actor MiniCPMTaskRegistry {
         for cancel in pendingCancels {
             cancel()
         }
+    }
+
+    private func expireEntry(id: String, kind: TaskKind, meta: TaskMetadata) {
+        if let pending = cancelHandlers.removeValue(forKey: id) {
+            pending.cancel()
+        }
+        var cleared = meta
+        cleared.currentTargetRef = nil
+        entries[id] = .terminal(kind: kind, payload: [
+            "task_id": id,
+            "status": "expired",
+            "message": "Task expired and cannot be resumed.",
+        ], meta: cleared)
     }
 
     private func allocateToken() -> UInt64 {

@@ -1749,6 +1749,12 @@ final class AppComposition {
                             "status": "rejected",
                             "message": "Unknown or expired task_id '\(unknownID)'. Do NOT replay expired tasks; omit task_id only for a genuinely new user request.",
                         ])
+                    case let .rejectedExpired(expiredID):
+                        return Self.miniCPMToolJSON([
+                            "task_id": expiredID,
+                            "status": "rejected",
+                            "message": "Task '\(expiredID)' has expired and cannot be resumed; start a new task only if explicitly asked by the user.",
+                        ])
                     case let .rejectedKindMismatch(id, expected, actual):
                         return Self.miniCPMToolJSON([
                             "task_id": id,
