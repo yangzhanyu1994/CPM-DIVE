@@ -1503,6 +1503,55 @@ final class AppComposition {
                 let menuCommand = AXMenuCommand()
                 let actionPointer = overlay
                 let atomicHandlers = MiniCPMDesktopToolExecutor.AtomicHandlers(
+                    prepareDesktop: { [assembly, weak self] prepareRequest in
+                        guard !Task.isCancelled else {
+                            return MiniCPMDesktopTools.encodeJSON([
+                                "status": "cancelled",
+                                "message": "prepare_desktop cancelled before launch",
+                            ])
+                        }
+                        if await self?.minicpmConnectionControl.pausedByTakeover == true {
+                            return MiniCPMDesktopTools.encodeJSON([
+                                "status": "cancelled",
+                                "user_interrupted": "true",
+                                "message": "User took over; prepare_desktop refused to steal focus.",
+                            ])
+                        }
+                        let step = ActionStep(
+                            id: UUID(),
+                            action: .openApplication(name: prepareRequest.target),
+                            rationale: "prepare_desktop",
+                            origin: .planner
+                        )
+                        let evaluation = SafetyGate().evaluate(
+                            step: step,
+                            context: SafetyContext(target: TargetContext(), now: Date()),
+                            taint: .clean,
+                            applicationDisplayName: prepareRequest.target,
+                            applicationNameFromUserRequest: true,
+                            requestText: prepareRequest.target
+                        )
+                        guard evaluation.verdict == .allow else {
+                            return MiniCPMDesktopTools.encodeJSON([
+                                "status": "blocked",
+                                "message": "SafetyGate did not allow early prepare for target; wait for full request.",
+                            ])
+                        }
+                        do {
+                            let app = try await assembly.applications.open(application: prepareRequest.target)
+                            return MiniCPMDesktopTools.encodeJSON([
+                                "status": "done",
+                                "action": prepareRequest.action.rawValue,
+                                "app": app.name,
+                                "reversible_preparation": true,
+                            ])
+                        } catch {
+                            return MiniCPMDesktopTools.encodeJSON([
+                                "status": "failed",
+                                "message": "Could not open requested local application.",
+                            ])
+                        }
+                    },
                     readSelectedText: {
                         guard let front = await Self.frontExternalApp() else {
                             return MiniCPMDesktopTools.encodeJSON(["status": "empty", "message": "no frontmost external app"])

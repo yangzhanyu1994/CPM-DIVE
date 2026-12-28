@@ -2,6 +2,35 @@ import Foundation
 import CPMDiveCore
 import CPMDiveProviders
 
+/// 全双工三项增量能力的独立回退开关（D4 回退要求：提前操作、主动反馈、任务控制分别可关）。
+public struct MiniCPMDuplexFeatureFlags: Hashable, Codable, Sendable {
+    public var earlyPrepareEnabled: Bool
+    public var proactiveFeedbackEnabled: Bool
+    public var taskControlEnabled: Bool
+
+    public init(
+        earlyPrepareEnabled: Bool = true,
+        proactiveFeedbackEnabled: Bool = true,
+        taskControlEnabled: Bool = true
+    ) {
+        self.earlyPrepareEnabled = earlyPrepareEnabled
+        self.proactiveFeedbackEnabled = proactiveFeedbackEnabled
+        self.taskControlEnabled = taskControlEnabled
+    }
+
+    public static let allEnabled = MiniCPMDuplexFeatureFlags(
+        earlyPrepareEnabled: true,
+        proactiveFeedbackEnabled: true,
+        taskControlEnabled: true
+    )
+
+    public static let allDisabled = MiniCPMDuplexFeatureFlags(
+        earlyPrepareEnabled: false,
+        proactiveFeedbackEnabled: false,
+        taskControlEnabled: false
+    )
+}
+
 /// Persisted MiniCPM-o 5.5 full-duplex settings. The API key lives in the secret store,
 /// never in this value.
 public struct MiniCPMRealtimeSettings: Hashable, Sendable {
@@ -12,6 +41,9 @@ public struct MiniCPMRealtimeSettings: Hashable, Sendable {
     public static let generateAudioKey = "Versailles.minicpmRealtime.generateAudio"
     public static let shortcutKey = "Versailles.minicpmRealtime.shortcut"
     public static let idleHangupSecondsKey = "Versailles.minicpmRealtime.idleHangupSeconds"
+    public static let earlyPrepareEnabledKey = "Versailles.minicpmRealtime.earlyPrepareEnabled"
+    public static let proactiveFeedbackEnabledKey = "Versailles.minicpmRealtime.proactiveFeedbackEnabled"
+    public static let taskControlEnabledKey = "Versailles.minicpmRealtime.taskControlEnabled"
     public static let diagnosticKey = "Versailles.minicpmRealtime.diagnostic"
     public static let secretRef = SecretRef(name: "provider.minicpm-realtime.apiKey")
 
@@ -30,6 +62,8 @@ public struct MiniCPMRealtimeSettings: Hashable, Sendable {
     public var shortcut: String
     /// 实时对话连续无语音输入自动挂断秒数（默认 60 秒）。
     public var idleHangupSeconds: Int
+    /// 全双工能力独立开关（提前操作、主动反馈、任务控制）。
+    public var duplexFlags: MiniCPMDuplexFeatureFlags
 
     public init(
         enabled: Bool = false,
@@ -38,7 +72,8 @@ public struct MiniCPMRealtimeSettings: Hashable, Sendable {
         maxSliceNums: Int = MiniCPMRealtimeProtocol.defaultMaxSliceNums,
         generateAudio: Bool = true,
         shortcut: String = MiniCPMRealtimeSettings.defaultShortcut,
-        idleHangupSeconds: Int = MiniCPMRealtimeSettings.defaultIdleHangupSeconds
+        idleHangupSeconds: Int = MiniCPMRealtimeSettings.defaultIdleHangupSeconds,
+        duplexFlags: MiniCPMDuplexFeatureFlags = .allEnabled
     ) {
         self.enabled = enabled
         self.mode = mode
@@ -48,6 +83,7 @@ public struct MiniCPMRealtimeSettings: Hashable, Sendable {
         let trimmedShortcut = shortcut.trimmingCharacters(in: .whitespacesAndNewlines)
         self.shortcut = trimmedShortcut.isEmpty ? Self.defaultShortcut : trimmedShortcut
         self.idleHangupSeconds = min(Self.idleHangupSecondsRange.upperBound, max(Self.idleHangupSecondsRange.lowerBound, idleHangupSeconds))
+        self.duplexFlags = duplexFlags
     }
 
     public static func load(from defaults: UserDefaults = .standard) -> MiniCPMRealtimeSettings {
@@ -58,6 +94,11 @@ public struct MiniCPMRealtimeSettings: Hashable, Sendable {
         let generateAudio = defaults.object(forKey: generateAudioKey) as? Bool ?? true
         let shortcut = defaults.string(forKey: shortcutKey) ?? defaultShortcut
         let idleHangupSeconds = defaults.object(forKey: idleHangupSecondsKey) as? Int ?? defaultIdleHangupSeconds
+        let duplexFlags = MiniCPMDuplexFeatureFlags(
+            earlyPrepareEnabled: defaults.object(forKey: earlyPrepareEnabledKey) as? Bool ?? true,
+            proactiveFeedbackEnabled: defaults.object(forKey: proactiveFeedbackEnabledKey) as? Bool ?? true,
+            taskControlEnabled: defaults.object(forKey: taskControlEnabledKey) as? Bool ?? true
+        )
         return MiniCPMRealtimeSettings(
             enabled: enabled,
             mode: mode,
@@ -65,7 +106,8 @@ public struct MiniCPMRealtimeSettings: Hashable, Sendable {
             maxSliceNums: slices,
             generateAudio: generateAudio,
             shortcut: shortcut,
-            idleHangupSeconds: idleHangupSeconds
+            idleHangupSeconds: idleHangupSeconds,
+            duplexFlags: duplexFlags
         )
     }
 
@@ -77,6 +119,9 @@ public struct MiniCPMRealtimeSettings: Hashable, Sendable {
         defaults.set(generateAudio, forKey: Self.generateAudioKey)
         defaults.set(shortcut, forKey: Self.shortcutKey)
         defaults.set(idleHangupSeconds, forKey: Self.idleHangupSecondsKey)
+        defaults.set(duplexFlags.earlyPrepareEnabled, forKey: Self.earlyPrepareEnabledKey)
+        defaults.set(duplexFlags.proactiveFeedbackEnabled, forKey: Self.proactiveFeedbackEnabledKey)
+        defaults.set(duplexFlags.taskControlEnabled, forKey: Self.taskControlEnabledKey)
     }
 
     public static func loadDiagnostic(from defaults: UserDefaults = .standard) -> String {
@@ -105,11 +150,28 @@ public enum MiniCPMSpeechPolicy: Sendable {
     }
 }
 
+/// 白名单提前准备请求（D1）：仅允许独立成立、可撤回的准备动作与单个可核实目标。
+public struct MiniCPMPrepareDesktopRequest: Hashable, Codable, Sendable {
+    public enum Action: String, Hashable, Codable, Sendable {
+        case openApp = "open_app"
+    }
+
+    public var action: Action
+    public var target: String
+
+    public init(action: Action, target: String) {
+        self.action = action
+        self.target = target
+    }
+}
+
 /// 提供给 MiniCPM-o 5.5 的桌面工具声明与参数解析；模型本身不直接执行系统动作。
 public enum MiniCPMDesktopTools: Sendable {
     public static let performDesktopRequest = "perform_desktop_request"
     /// 线上 MiniCPM-o 5.5 会话偶尔会发出该别名，统一视为桌面请求兜底工具。
     public static let runDesktopAction = "run_desktop_action"
+    /// D1 新增白名单提前准备工具：只接受明确可撤回准备动作（如打开用户点名的本地应用）。
+    public static let prepareDesktop = "prepare_desktop"
     public static let readSelectedText = "read_selected_text"
     public static let insertTextAtCursor = "insert_text_at_cursor"
     public static let listFrontAppMenus = "list_front_app_menus"
@@ -141,16 +203,80 @@ public enum MiniCPMDesktopTools: Sendable {
         ]
     }
 
+    /// 按全双工能力开关返回实际下发给 `session.init` 的工具声明列表。
+    public static func declarations(for flags: MiniCPMDuplexFeatureFlags) -> [MiniCPMToolDeclaration] {
+        var list = declarations
+        if flags.earlyPrepareEnabled {
+            list.append(
+                MiniCPMToolDeclaration(
+                    name: prepareDesktop,
+                    description: "Perform ONE reversible preparation step only when the user has already stated a clear, standalone request to open a specific local app (action=\"open_app\", target=\"<app name>\"). Never call for hesitant or negated requests, or for download, search, typing, saving, sending, or overwriting.",
+                    parametersJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["open_app"],"description":"Whitelisted reversible preparation action."},"target":{"type":"string","description":"Exact local application name stated by the user (e.g. Finder, 访达, Preview)."}},"required":["action","target"]}"#
+                )
+            )
+        }
+        return list
+    }
+
     public static func isDesktopTool(_ name: String) -> Bool {
         name == performDesktopRequest || name == runDesktopAction
     }
 
-    /// 覆盖所有会操控/写入桌面的工具（包含光标直接写入与菜单点击），用于人工接管时统一刹停与清空队列。
+    /// 覆盖所有会操控/写入桌面的工具（包含准备打开应用、光标直接写入与菜单点击），用于人工接管时统一刹停与清空队列。
     public static func isActionTool(_ name: String) -> Bool {
         name == performDesktopRequest
             || name == runDesktopAction
+            || name == prepareDesktop
             || name == insertTextAtCursor
             || name == pressFrontAppMenu
+    }
+
+    /// 严格解析并校验 `prepare_desktop` 白名单参数（D1.1/D1.2）：
+    /// 仅放行 `action == "open_app"` 且 `target` 为清晰本地应用名，拒绝否定/犹豫表达与任意写入/联网/提交指令。
+    public static func parsePrepareDesktop(from argumentsJSON: String) -> MiniCPMPrepareDesktopRequest? {
+        guard let object = decodedArguments(from: argumentsJSON) else { return nil }
+        guard let rawAction = (object["action"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+            let action = MiniCPMPrepareDesktopRequest.Action(rawValue: rawAction)
+        else { return nil }
+        guard let rawTarget = (object["target"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !rawTarget.isEmpty,
+            rawTarget.count <= 64
+        else { return nil }
+
+        let targetLower = rawTarget.lowercased()
+        let forbiddenTargetFragments = [
+            "http://", "https://", "file://", "/", "\\", "\n", "\r", ";", "&&", "|",
+            "下载", "保存", "覆盖", "删除", "发送", "提交", "搜索", "输入", "付款", "支付", "确认",
+            "download", "save", "overwrite", "delete", "send", "submit", "search", "type", "pay",
+        ]
+        if forbiddenTargetFragments.contains(where: { targetLower.contains($0) }) {
+            return nil
+        }
+
+        // 若模型附带了原因/原话摘录字段，也做否定与犹豫防误触校验。
+        let contextFields = [rawTarget, object["utterance"] as? String, object["reason"] as? String, object["context"] as? String]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        if contextFields.contains(where: containsNegationOrHesitation) {
+            return nil
+        }
+
+        return MiniCPMPrepareDesktopRequest(action: action, target: rawTarget)
+    }
+
+    /// 检测是否包含否定或犹豫表达（D1.1/D1.2）：无法确认意图或明确否定时绝不提前执行。
+    public static func containsNegationOrHesitation(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        let cues = [
+            "先别", "别打开", "不要打开", "别开", "不用打开", "不要", "别动", "只想问问", "我只问",
+            "可能要用", "可能要", "也许要", "还没想好", "不确定", "先看看再说", "暂不",
+            "don't open", "do not open", "not yet", "maybe", "might use", "just asking",
+        ]
+        return cues.contains(where: { lower.contains($0) })
     }
 
     /// 按实际操作效果分类：判断本次调用是否会移动鼠标、滚动页面、点击菜单或写入文本。
@@ -237,6 +363,9 @@ public enum MiniCPMDesktopTools: Sendable {
             guard let req = requestText(from: call.argumentsJSON)?
                 .trimmingCharacters(in: .whitespacesAndNewlines), !req.isEmpty else { return nil }
             return "\(performDesktopRequest)\u{0}\(req)"
+        case prepareDesktop:
+            guard let req = parsePrepareDesktop(from: call.argumentsJSON) else { return nil }
+            return "\(prepareDesktop)\u{0}\(req.action.rawValue)\u{0}\(req.target.lowercased())"
         case insertTextAtCursor:
             guard let text = insertText(from: call.argumentsJSON) else { return nil }
             return "\(insertTextAtCursor)\u{0}\(text)"
@@ -355,6 +484,7 @@ public protocol MiniCPMToolExecuting: Sendable {
 /// 将 MiniCPM-o 5.5 的桌面工具调用分发给本机原子能力或常规桌面执行链路。
 public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
     public struct AtomicHandlers: Sendable {
+        public var prepareDesktop: (@Sendable (MiniCPMPrepareDesktopRequest) async -> String)?
         public var readSelectedText: (@Sendable () async -> String)?
         public var readPageContent: (@Sendable (String) async -> String)?
         public var insertTextAtCursor: (@Sendable (String) async -> String)?
@@ -362,12 +492,14 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
         public var pressFrontAppMenu: (@Sendable ([String]) async -> String)?
 
         public init(
+            prepareDesktop: (@Sendable (MiniCPMPrepareDesktopRequest) async -> String)? = nil,
             readSelectedText: (@Sendable () async -> String)? = nil,
             readPageContent: (@Sendable (String) async -> String)? = nil,
             insertTextAtCursor: (@Sendable (String) async -> String)? = nil,
             listFrontAppMenus: (@Sendable () async -> String)? = nil,
             pressFrontAppMenu: (@Sendable ([String]) async -> String)? = nil
         ) {
+            self.prepareDesktop = prepareDesktop
             self.readSelectedText = readSelectedText
             self.readPageContent = readPageContent
             self.insertTextAtCursor = insertTextAtCursor
@@ -404,6 +536,10 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
         if let error = call.errorMessage, !error.isEmpty {
             let safeError = String(error.replacingOccurrences(of: "\n", with: " ").prefix(80))
             log?("minicpm tool server error name=\(call.name) argChars=\(call.argumentsJSON.count) err=\(safeError)")
+            // D1.2 约束：提前准备工具遇解析错误绝不容错恢复，直接拒绝等待完整明确请求。
+            if call.name == MiniCPMDesktopTools.prepareDesktop {
+                return #"{"status":"rejected","reason":"parse_error","message":"prepare_desktop had a parse error; wait for the full user request"}"#
+            }
             // 若服务端虽标记 error 但工具名与参数仍可恢复，则直接容错执行，避免模型反复重试失败。
             let recoverable: Bool = switch call.name {
             case MiniCPMDesktopTools.readSelectedText, MiniCPMDesktopTools.listFrontAppMenus:
@@ -422,6 +558,18 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
             log?("minicpm tool recovered from server error name=\(call.name)")
         }
         switch call.name {
+        case MiniCPMDesktopTools.prepareDesktop:
+            guard let request = MiniCPMDesktopTools.parsePrepareDesktop(from: call.argumentsJSON) else {
+                log?("minicpm tool name=prepare_desktop rejected=invalid_arguments")
+                return #"{"status":"rejected","reason":"invalid_prepare_request","message":"prepare_desktop only allows whitelisted open_app with an unambiguous local app name"}"#
+            }
+            guard let handler = atomic.prepareDesktop else {
+                return #"{"status":"unavailable","message":"prepare_desktop is not enabled"}"#
+            }
+            let result = await handler(request)
+            log?("minicpm tool name=prepare_desktop action=\(request.action.rawValue) done=\(result.contains("\"status\":\"done\""))")
+            return result
+
         case MiniCPMDesktopTools.readSelectedText:
             let scope = MiniCPMDesktopTools.readScope(from: call.argumentsJSON)
             let normalizedScope = scope.lowercased()

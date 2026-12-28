@@ -190,13 +190,18 @@ public actor MiniCPMRealtimeSession {
         if settings.mode == .omni, dependencies.screen == nil {
             throw CPMDiveError.invalidInput("Omni mode needs a screen source")
         }
-        let prompt = Self.systemPrompt(locale: locale, mode: settings.mode, muted: muted)
+        let prompt = Self.systemPrompt(
+            locale: locale,
+            mode: settings.mode,
+            muted: muted,
+            duplexFlags: settings.duplexFlags
+        )
         let configuration = MiniCPMRealtimeConfiguration(
             endpoint: settings.endpoint,
             mode: settings.mode,
             apiKey: apiKey,
             systemPrompt: prompt,
-            tools: MiniCPMDesktopTools.declarations,
+            tools: MiniCPMDesktopTools.declarations(for: settings.duplexFlags),
             generateAudio: settings.generateAudio && !muted,
             maxSliceNums: settings.maxSliceNums
         )
@@ -430,6 +435,24 @@ public actor MiniCPMRealtimeSession {
             currentUserTurnID &+= 1
             awaitingUserClarification = false
             completedToolRequestsInVoiceTurn.removeAll(keepingCapacity: true)
+            if let rawText = text, MiniCPMDesktopTools.containsNegationOrHesitation(rawText) {
+                // D1.3：目标被否定或犹豫时取消尚未发出的准备动作，不强行关闭已打开窗口或抢焦点。
+                actionGeneration &+= 1
+                var cancelledPrepare = 0
+                for (id, task) in toolTasks where activeToolRequest?.hasPrefix("\(MiniCPMDesktopTools.prepareDesktop)\u{0}") == true {
+                    task.cancel()
+                    toolTasks.removeValue(forKey: id)
+                    cancelledPrepare += 1
+                }
+                if activeToolRequest?.hasPrefix("\(MiniCPMDesktopTools.prepareDesktop)\u{0}") == true {
+                    activeToolTask = nil
+                    activeToolID = nil
+                    activeToolRequest = nil
+                    activeToolUserTurnID = nil
+                }
+                onLog?("minicpm negated early prepare cancelled=\(cancelledPrepare)")
+                return .ambiguous
+            }
             let hasActive = activeToolTask != nil
             let directive = text.map { RealtimeDirectiveClassifier.classify($0, hasActiveTask: hasActive) }
             pendingTrustedDirective = directive
@@ -742,6 +765,57 @@ public actor MiniCPMRealtimeSession {
     private func startTool(_ call: MiniCPMToolCall) {
         guard !call.id.isEmpty, !handledTools.contains(call.id) else { return }
         handledTools.insert(call.id)
+
+        // D1.1 / D1.2 / D1.3：白名单提前准备工具独立校验与开关回退。
+        if call.name == MiniCPMDesktopTools.prepareDesktop {
+            guard settings.duplexFlags.earlyPrepareEnabled else {
+                let callID = call.id
+                toolTasks[callID] = Task { [weak self] in
+                    await self?.replyFeatureDisabled(
+                        id: callID,
+                        reason: "early_prepare_disabled",
+                        message: "Early prepare is disabled; wait for the complete request and use perform_desktop_request."
+                    )
+                }
+                return
+            }
+            if let error = call.errorMessage, !error.isEmpty {
+                let callID = call.id
+                toolTasks[callID] = Task { [weak self] in
+                    await self?.replyRejectedPrepare(id: callID, reason: "parse_error")
+                }
+                return
+            }
+            guard MiniCPMDesktopTools.parsePrepareDesktop(from: call.argumentsJSON) != nil else {
+                let callID = call.id
+                toolTasks[callID] = Task { [weak self] in
+                    await self?.replyRejectedPrepare(id: callID, reason: "invalid_prepare_request")
+                }
+                return
+            }
+            if pausedByUserTakeover {
+                let callID = call.id
+                toolTasks[callID] = Task { [weak self] in
+                    await self?.replyUserInterrupted(id: callID)
+                }
+                return
+            }
+            if awaitingUserClarification {
+                let callID = call.id
+                toolTasks[callID] = Task { [weak self] in
+                    await self?.replyClarificationNeeded(id: callID)
+                }
+                return
+            }
+            if activeToolTask != nil {
+                let callID = call.id
+                toolTasks[callID] = Task { [weak self] in
+                    await self?.replyToolInProgress(id: callID)
+                }
+                return
+            }
+        }
+
         let isMutating = MiniCPMDesktopTools.isMutatingOrInputCall(call)
         let callRequestText = MiniCPMDesktopTools.requestText(from: call.argumentsJSON) ?? ""
         let directive = RealtimeDirectiveClassifier.classify(callRequestText, hasActiveTask: activeToolTask != nil)
@@ -941,6 +1015,30 @@ public actor MiniCPMRealtimeSession {
         )
     }
 
+    private func replyFeatureDisabled(id: String, reason: String, message: String) async {
+        defer { toolTasks.removeValue(forKey: id) }
+        guard running, !Task.isCancelled else { return }
+        let payload = MiniCPMDesktopTools.encodeJSON([
+            "status": "disabled",
+            "reason": reason,
+            "message": message,
+        ])
+        try? await client?.sendToolResult(id: id, content: payload)
+        timeline.record(.toolResultSent, anonymousID: id, status: "disabled")
+    }
+
+    private func replyRejectedPrepare(id: String, reason: String) async {
+        defer { toolTasks.removeValue(forKey: id) }
+        guard running, !Task.isCancelled else { return }
+        let payload = MiniCPMDesktopTools.encodeJSON([
+            "status": "rejected",
+            "reason": reason,
+            "message": "prepare_desktop rejected by local whitelist guard; wait for complete request.",
+        ])
+        try? await client?.sendToolResult(id: id, content: payload)
+        timeline.record(.toolResultSent, anonymousID: id, status: "rejected")
+    }
+
     private func handleTool(_ call: MiniCPMToolCall, requestKey: String?, expectedGeneration: UInt64, expectedRevision: Int) async {
         defer {
             toolTasks.removeValue(forKey: call.id)
@@ -981,6 +1079,9 @@ public actor MiniCPMRealtimeSession {
         if isMutating, settings.mode == .omni, visualStale {
             await replyVisualStale(id: call.id)
             return
+        }
+        if call.name == MiniCPMDesktopTools.prepareDesktop || MiniCPMDesktopTools.isDesktopTool(call.name) {
+            timeline.record(.firstVisibleAction, anonymousID: call.id, status: call.name)
         }
         let result = await dependencies.tools.execute(call)
         guard running, !Task.isCancelled else { return }
@@ -1029,6 +1130,8 @@ public actor MiniCPMRealtimeSession {
     private func toolBadge(for call: MiniCPMToolCall) -> String {
         let zh = locale.lowercased().hasPrefix("zh")
         switch call.name {
+        case MiniCPMDesktopTools.prepareDesktop:
+            return zh ? "MiniCPM-o 5.5 · 提前准备应用" : "MiniCPM-o 5.5 · Preparing app"
         case MiniCPMDesktopTools.readSelectedText:
             let scope = MiniCPMDesktopTools.readScope(from: call.argumentsJSON).lowercased()
             if scope != "selection" {
@@ -1086,12 +1189,20 @@ public actor MiniCPMRealtimeSession {
         await stop()
     }
 
-    static func systemPrompt(locale: String, mode: MiniCPMRealtimeMode, muted: Bool = false) -> String {
+    static func systemPrompt(
+        locale: String,
+        mode: MiniCPMRealtimeMode,
+        muted: Bool = false,
+        duplexFlags: MiniCPMDuplexFeatureFlags = .allEnabled
+    ) -> String {
         let chinese = locale.lowercased().hasPrefix("zh")
         if chinese {
             let outputStyle = muted ? "当前为纯文字静默模式，请用简洁清晰的文字直接回答。" : "你可以说话回复。"
             let perception = mode == .omni ? "你可以听、看屏幕。" : "你可以听用户的指令。"
-            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)规则：(1) 所有桌面任务（包括整理官网/网页内容写进备忘录、玩游戏到结束、打开应用、点击、滚屏、删除/付款）直接把用户完整原话传给 perform_desktop_request，不要拆成多个零碎工具。(2) 若返回 status=in_progress，不要汇报，立即再次调用 perform_desktop_request 继续；若返回 status=blocked，如实告诉用户卡点。(3) 仅需读取选中文字或当前网页时调 read_selected_text；直接写回光标用 insert_text_at_cursor；安全菜单用 press_front_app_menu。(4) 未收到 status=done 前绝不声称完成；收到 status=done 或 already_completed 后直接简短口头汇报并停止，绝不重复调用同一工具；删除/付款由本地确认框处理，无需口头反问。"
+            let earlyClause = duplexFlags.earlyPrepareEnabled
+                ? "听到可以独立成立的准备请求时，只调用一次 prepare_desktop；后面补充的条件归到原任务，用户提问时先回答；犹豫或否定语句绝不提前调用。"
+                : ""
+            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)\(earlyClause)规则：(1) 完整桌面任务（包括整理官网/网页内容写进备忘录、玩游戏到结束、点击、滚屏、保存/提交/覆盖、删除/付款）直接把用户完整原话传给 perform_desktop_request，不要拆成多个零碎工具。(2) 要保存、提交或覆盖时，按客户端给出的权限和当前目标处理；若返回 status=blocked，如实告诉用户卡点。(3) 仅需读取选中文字或当前网页时调 read_selected_text；直接写回光标用 insert_text_at_cursor；安全菜单用 press_front_app_menu。(4) 未收到 status=done 前绝不声称完成；收到 status=done 或 already_completed 后直接简短口头汇报并停止，绝不重复调用同一工具；删除/付款由本地确认框处理，无需口头反问。"
         }
         if locale.lowercased().hasPrefix("pt") {
             return "Você é o assistente do CPM DIVE. Para tarefas complexas (pesquisar num site, organizar e escrever em Notas), abra a página com perform_desktop_request, leia o texto completo com read_selected_text(scope=\"page\"), organize bem o conteúdo, abra o app de destino e escreva tudo de uma vez com insert_text_at_cursor. Nunca diga que concluiu antes de receber status=done."
