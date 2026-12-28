@@ -73,6 +73,7 @@ public actor MiniCPMRealtimeClient {
     private var receiver: Task<Void, Never>?
     private var continuation: AsyncThrowingStream<MiniCPMRealtimeEvent, Error>.Continuation?
     public private(set) var sessionID: String?
+    public private(set) var sessionCapabilities: MiniCPMSessionCapabilities?
     public private(set) var requestID: String?
     private var created = false
     private var closed = false
@@ -125,6 +126,7 @@ public actor MiniCPMRealtimeClient {
                 continue
             case .created(let sessionID):
                 self.sessionID = sessionID
+                self.sessionCapabilities = MiniCPMRealtimeProtocol.decodeSessionCapabilities(text)
                 created = true
             case .error(let code, let message):
                 await close()
@@ -197,6 +199,11 @@ public actor MiniCPMRealtimeClient {
                 let event = try MiniCPMRealtimeProtocol.decodeEvent(text)
                 if case .queueDone = event { continue }
                 continuation?.yield(event)
+                if case .unitStarted = event {
+                    for ack in MiniCPMRealtimeProtocol.decodeUnitConsumedAcks(text) {
+                        continuation?.yield(ack)
+                    }
+                }
                 if case .closed = event { break }
                 if case .error = event { break }
             }
@@ -214,11 +221,18 @@ public struct MiniCPMRealtimeDiagnostic: Hashable, Sendable {
     public var ok: Bool
     public var sessionID: String
     public var message: String
+    public var capabilities: MiniCPMSessionCapabilities?
 
-    public init(ok: Bool, sessionID: String = "", message: String) {
+    public init(
+        ok: Bool,
+        sessionID: String = "",
+        message: String,
+        capabilities: MiniCPMSessionCapabilities? = nil
+    ) {
         self.ok = ok
         self.sessionID = sessionID
         self.message = message
+        self.capabilities = capabilities
     }
 }
 
@@ -232,11 +246,13 @@ public enum MiniCPMRealtimeProbe: Sendable {
         do {
             _ = try await client.connect()
             let sessionID = await client.sessionID ?? ""
+            let capabilities = await client.sessionCapabilities
             await client.close()
             return MiniCPMRealtimeDiagnostic(
                 ok: true,
                 sessionID: sessionID,
-                message: sessionID.isEmpty ? "connected" : "connected \(sessionID)"
+                message: sessionID.isEmpty ? "connected" : "connected \(sessionID)",
+                capabilities: capabilities
             )
         } catch {
             await client.close()

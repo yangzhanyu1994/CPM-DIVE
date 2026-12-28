@@ -164,6 +164,40 @@ import CPMDiveCore
         #expect(converted.count == 3)
         #expect(abs(converted[1] - 0.5) < 0.01)
     }
+
+    @Test func decodeSessionCapabilitiesAndConsumedAcks() throws {
+        let createdJSON = """
+        {"type":"session.created","session_id":"sess_d0","config":{"fc_duplex":true,"generate_audio":true,"mode":"omni","max_slice_nums":2,"model":"MiniCPM-o-5.5","server_version":"5.5.0","supported_input_events":["input.tool_result","input.standalone_event"],"api_key":"should-never-appear"}}
+        """
+        let caps = try #require(MiniCPMRealtimeProtocol.decodeSessionCapabilities(createdJSON))
+        #expect(caps.fcDuplex == true)
+        #expect(caps.generateAudio == true)
+        #expect(caps.mode == "omni")
+        #expect(caps.maxSliceNums == 2)
+        #expect(caps.model == "MiniCPM-o-5.5")
+        #expect(caps.supportedInputEvents == ["input.tool_result", "input.standalone_event"])
+        let encodedCaps = String(data: try JSONEncoder().encode(caps), encoding: .utf8) ?? ""
+        #expect(!encodedCaps.contains("should-never-appear"))
+
+        #expect(
+            try MiniCPMRealtimeProtocol.decodeEvent(#"{"type":"input.tool_result.ack","tool_call_id":"tc_10","consumed":true,"unit_index":4}"#)
+                == .toolResultAck(id: "tc_10", consumed: true, unitIndex: 4)
+        )
+        #expect(
+            try MiniCPMRealtimeProtocol.decodeEvent(#"{"type":"input.standalone_event.consumed","event_id":"evt_7","unit_index":5}"#)
+                == .standaloneEventAck(id: "evt_7", consumed: true, unitIndex: 5)
+        )
+
+        let unitStarted = """
+        {"type":"response.unit.started","unit_index":6,"input_id":"unit_000006","consumed_tool_call_ids":["tc_11"],"consumed_event_ids":["evt_8"]}
+        """
+        #expect(try MiniCPMRealtimeProtocol.decodeEvent(unitStarted) == .unitStarted(unitIndex: 6, inputID: "unit_000006"))
+        let acks = MiniCPMRealtimeProtocol.decodeUnitConsumedAcks(unitStarted)
+        #expect(acks == [
+            .toolResultAck(id: "tc_11", consumed: true, unitIndex: 6),
+            .standaloneEventAck(id: "evt_8", consumed: true, unitIndex: 6),
+        ])
+    }
 }
 
 private enum MiniCPMFixture {

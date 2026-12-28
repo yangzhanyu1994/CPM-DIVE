@@ -53,6 +53,35 @@ public struct MiniCPMToolCall: Hashable, Sendable {
     }
 }
 
+/// 服务端 `session.created` 返回的非敏感能力项快照（严禁记录 API Key、token 或原始提示词）。
+public struct MiniCPMSessionCapabilities: Hashable, Codable, Sendable {
+    public var fcDuplex: Bool?
+    public var generateAudio: Bool?
+    public var mode: String?
+    public var maxSliceNums: Int?
+    public var model: String?
+    public var serverVersion: String?
+    public var supportedInputEvents: [String]
+
+    public init(
+        fcDuplex: Bool? = nil,
+        generateAudio: Bool? = nil,
+        mode: String? = nil,
+        maxSliceNums: Int? = nil,
+        model: String? = nil,
+        serverVersion: String? = nil,
+        supportedInputEvents: [String] = []
+    ) {
+        self.fcDuplex = fcDuplex
+        self.generateAudio = generateAudio
+        self.mode = mode
+        self.maxSliceNums = maxSliceNums
+        self.model = model
+        self.serverVersion = serverVersion
+        self.supportedInputEvents = supportedInputEvents
+    }
+}
+
 /// Decoded server event. Unknown types are kept so a newer server does not break the client.
 public enum MiniCPMRealtimeEvent: Hashable, Sendable {
     case queueDone
@@ -66,6 +95,8 @@ public enum MiniCPMRealtimeEvent: Hashable, Sendable {
     case toolCallBegin(id: String)
     case toolCallDelta(id: String, argumentsDelta: String)
     case toolCallDone(MiniCPMToolCall)
+    case toolResultAck(id: String, consumed: Bool, unitIndex: Int?)
+    case standaloneEventAck(id: String, consumed: Bool, unitIndex: Int?)
     case spokenDelta(text: String, audio: Data?, sampleRate: Double)
     case spokenEnd(reason: String, fullText: String?)
     case nonSpokenEnd(reason: String)
@@ -331,6 +362,30 @@ public enum MiniCPMRealtimeProtocol: Sendable {
             return .toolCallDelta(id: object["tool_call_id"] as? String ?? "", argumentsDelta: delta)
         case "response.tool_call.done":
             return .toolCallDone(decodeToolCall(object))
+        case "input.tool_result.ack", "input.tool_result.consumed",
+             "response.tool_result.ack", "tool_result.ack", "tool_result.consumed":
+            let id = (object["tool_call_id"] as? String)
+                ?? (object["id"] as? String)
+                ?? ""
+            let consumed = boolValue(object["consumed"])
+                ?? ((object["status"] as? String)?.lowercased() != "rejected")
+            return .toolResultAck(
+                id: id,
+                consumed: consumed,
+                unitIndex: intValue(object["unit_index"])
+            )
+        case "input.standalone_event.ack", "input.standalone_event.consumed",
+             "response.standalone_event.ack", "standalone_event.ack", "standalone_event.consumed":
+            let id = (object["event_id"] as? String)
+                ?? (object["id"] as? String)
+                ?? ""
+            let consumed = boolValue(object["consumed"])
+                ?? ((object["status"] as? String)?.lowercased() != "rejected")
+            return .standaloneEventAck(
+                id: id,
+                consumed: consumed,
+                unitIndex: intValue(object["unit_index"])
+            )
         case "response.spoken.delta":
             let text = spokenText(object["steps"])
             let audio = (object["audio"] as? String).flatMap(MiniCPMPCM.decodeBase64)
@@ -345,6 +400,83 @@ public enum MiniCPMRealtimeProtocol: Sendable {
         default:
             return .unknown(type: type)
         }
+    }
+
+    /// 从 `session.created` 帧提取非敏感能力与生效配置，绝不读取密钥、token 或原始提示词。
+    public static func decodeSessionCapabilities(_ text: String) -> MiniCPMSessionCapabilities? {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (object["type"] as? String) == "session.created"
+        else { return nil }
+        let config = (object["config"] as? [String: Any])
+            ?? (object["session"] as? [String: Any])
+            ?? (object["capabilities"] as? [String: Any])
+            ?? object
+        let fcDuplex = boolValue(config["fc_duplex"]) ?? boolValue(object["fc_duplex"])
+        let generateAudio = boolValue(config["generate_audio"]) ?? boolValue(object["generate_audio"])
+        let mode = safeCapabilityString(config["mode"] ?? object["mode"])
+        let maxSliceNums = intValue(config["max_slice_nums"]) ?? intValue(object["max_slice_nums"])
+        let model = safeCapabilityString(config["model"] ?? object["model"])
+        let serverVersion = safeCapabilityString(config["server_version"] ?? object["server_version"] ?? object["version"])
+        let rawEvents = (config["supported_input_events"] as? [String])
+            ?? (object["supported_input_events"] as? [String])
+            ?? []
+        let supportedInputEvents = rawEvents
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && $0.count <= 64 }
+        return MiniCPMSessionCapabilities(
+            fcDuplex: fcDuplex,
+            generateAudio: generateAudio,
+            mode: mode,
+            maxSliceNums: maxSliceNums,
+            model: model,
+            serverVersion: serverVersion,
+            supportedInputEvents: supportedInputEvents
+        )
+    }
+
+    /// 从 `response.unit.started` 帧中解析服务端随同上报的已消费 `tool_result` 与 `standalone_event` 回执列表。
+    public static func decodeUnitConsumedAcks(_ text: String) -> [MiniCPMRealtimeEvent] {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (object["type"] as? String) == "response.unit.started"
+        else { return [] }
+        let unitIndex = intValue(object["unit_index"])
+        var acks: [MiniCPMRealtimeEvent] = []
+        let toolKeys = ["consumed_tool_call_ids", "tool_call_ids", "acked_tool_call_ids"]
+        for key in toolKeys {
+            if let ids = object[key] as? [String] {
+                for id in ids where !id.isEmpty {
+                    acks.append(.toolResultAck(id: id, consumed: true, unitIndex: unitIndex))
+                }
+            }
+        }
+        let eventKeys = ["consumed_event_ids", "event_ids", "acked_event_ids", "consumed_standalone_event_ids"]
+        for key in eventKeys {
+            if let ids = object[key] as? [String] {
+                for id in ids where !id.isEmpty {
+                    acks.append(.standaloneEventAck(id: id, consumed: true, unitIndex: unitIndex))
+                }
+            }
+        }
+        if let consumed = object["consumed"] as? [[String: Any]] {
+            for item in consumed {
+                let kind = (item["type"] as? String ?? item["kind"] as? String ?? "").lowercased()
+                let ok = boolValue(item["consumed"]) ?? true
+                if let tid = item["tool_call_id"] as? String, !tid.isEmpty {
+                    acks.append(.toolResultAck(id: tid, consumed: ok, unitIndex: unitIndex))
+                } else if let eid = item["event_id"] as? String, !eid.isEmpty {
+                    acks.append(.standaloneEventAck(id: eid, consumed: ok, unitIndex: unitIndex))
+                } else if let id = item["id"] as? String, !id.isEmpty {
+                    if kind.contains("tool") {
+                        acks.append(.toolResultAck(id: id, consumed: ok, unitIndex: unitIndex))
+                    } else if kind.contains("event") || kind.contains("standalone") {
+                        acks.append(.standaloneEventAck(id: id, consumed: ok, unitIndex: unitIndex))
+                    }
+                }
+            }
+        }
+        return acks
     }
 
     public static func unitID(_ index: Int) -> String {
@@ -389,6 +521,26 @@ public enum MiniCPMRealtimeProtocol: Sendable {
             throw CPMDiveError.decoding("Could not encode MiniCPM realtime message")
         }
         return text
+    }
+
+    private static func boolValue(_ value: Any?) -> Bool? {
+        if let flag = value as? Bool { return flag }
+        if let number = value as? NSNumber { return number.boolValue }
+        if let text = value as? String {
+            switch text.lowercased() {
+            case "true", "1": return true
+            case "false", "0": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
+
+    private static func safeCapabilityString(_ value: Any?) -> String? {
+        guard let raw = value as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 64 else { return nil }
+        return trimmed
     }
 
     private static func intValue(_ value: Any?) -> Int? {

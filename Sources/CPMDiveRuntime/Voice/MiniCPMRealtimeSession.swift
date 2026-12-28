@@ -117,6 +117,16 @@ public actor MiniCPMRealtimeSession {
     private var lastJPEG: (data: Data, capturedAt: ContinuousClock.Instant, appID: String?)?
     /// 当最近截图失败且缓存画面已过期或窗口已切换时为 true，暂停依赖视觉的桌面动作直到重新抓到新帧。
     private var visualStale = false
+    /// 脱敏双工时间线记录器（D0）：仅记录事件类别、相对毫秒、匿名标识与状态。
+    private var timeline = MiniCPMDuplexTimelineRecorder()
+    /// 服务端在 `session.created` 返回的非敏感能力项。
+    private var negotiatedCapabilities: MiniCPMSessionCapabilities?
+    /// 服务端已确认消费的 `input.tool_result` 与 `input.standalone_event` ID 集合。
+    private var consumedToolResultIDs: Set<String> = []
+    private var consumedStandaloneEventIDs: Set<String> = []
+    /// 最近一次收到 `response.unit.started` 与 `response.unit.committed` 的单元序号。
+    private var lastStartedUnitIndex: Int?
+    private var lastCommittedUnitIndex: Int?
     private var handledTools: Set<String> = []
     private var spokenText = ""
     /// After barge-in, late PCM from the interrupted spoken turn is dropped until that turn ends
@@ -195,8 +205,19 @@ public actor MiniCPMRealtimeSession {
         let stream = try await client.connect()
         running = true
         let sid = await client.sessionID ?? ""
+        negotiatedCapabilities = await client.sessionCapabilities
+        timeline.reset()
+        consumedToolResultIDs.removeAll(keepingCapacity: false)
+        consumedStandaloneEventIDs.removeAll(keepingCapacity: false)
+        lastStartedUnitIndex = nil
+        lastCommittedUnitIndex = nil
+        timeline.record(.sessionCreated, anonymousID: sid.isEmpty ? "session" : sid, status: settings.mode.rawValue)
         eventsContinuation.yield(.connected(sessionID: sid))
-        onLog?("minicpm connected session=\(sid) mode=\(settings.mode.rawValue)")
+        if let caps = negotiatedCapabilities {
+            onLog?("minicpm connected session=\(sid) mode=\(settings.mode.rawValue) fc_duplex=\(caps.fcDuplex.map(String.init) ?? "unknown") model=\(caps.model ?? "unknown")")
+        } else {
+            onLog?("minicpm connected session=\(sid) mode=\(settings.mode.rawValue)")
+        }
         await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
         eventsContinuation.yield(.listening)
 
@@ -379,11 +400,17 @@ public actor MiniCPMRealtimeSession {
         onLog?("minicpm desktop control resumed gen=\(actionGeneration)")
     }
 
-    /// 供测试与诊断读取当前是否处于人工接管暂停态、画面过期态、当前目标版本与待澄清状态。
+    /// 供测试与诊断读取当前是否处于人工接管暂停态、画面过期态、当前目标版本、待澄清状态及 D0 双工观测信息。
     public var isDesktopPausedByTakeover: Bool { pausedByUserTakeover }
     public var isVisualFrameStale: Bool { visualStale }
     public var currentGoalRevision: Int { activeGoalRevision }
     public var isAwaitingUserClarification: Bool { awaitingUserClarification }
+    public var sessionCapabilities: MiniCPMSessionCapabilities? { negotiatedCapabilities }
+    public var duplexTimelineSnapshot: [MiniCPMDuplexTimelineEntry] { timeline.snapshot }
+    public var acknowledgedToolResultIDs: Set<String> { consumedToolResultIDs }
+    public var acknowledgedStandaloneEventIDs: Set<String> { consumedStandaloneEventIDs }
+    public var latestStartedUnitIndex: Int? { lastStartedUnitIndex }
+    public var latestCommittedUnitIndex: Int? { lastCommittedUnitIndex }
 
     /// 登记来自可信或不可信通道的新用户输入事件（04.1 / 04.2 / 04.3）：
     /// - 网页文字（`.untrustedPageContent`）绝不能改变任务目标或版本号；
@@ -545,11 +572,13 @@ public actor MiniCPMRealtimeSession {
         } else {
             padded = samples + Array(repeating: 0, count: MiniCPMPCM.samplesPerUnit - samples.count)
         }
+        let unitInputID = MiniCPMRealtimeProtocol.unitID(unitIndex)
         try await client.append(
-            inputID: MiniCPMRealtimeProtocol.unitID(unitIndex),
+            inputID: unitInputID,
             audio: padded,
             jpegFrame: frame
         )
+        timeline.record(.unitSent, anonymousID: unitInputID, status: settings.mode.rawValue)
         unitIndex += 1
     }
 
@@ -620,10 +649,31 @@ public actor MiniCPMRealtimeSession {
 
     private func handle(_ event: MiniCPMRealtimeEvent) async {
         switch event {
-        case .queueDone, .created, .unknown, .unitStarted, .unitCommitted,
-             .thinkDelta, .thinkEnd, .toolCallBegin, .toolCallDelta,
-             .nonSpokenEnd:
+        case .queueDone, .created, .unknown,
+             .thinkDelta, .thinkEnd, .nonSpokenEnd:
             break
+        case .unitStarted(let unitIndex, let inputID):
+            lastStartedUnitIndex = unitIndex
+            timeline.record(.unitStarted, anonymousID: inputID ?? MiniCPMRealtimeProtocol.unitID(unitIndex))
+        case .unitCommitted(let unitIndex):
+            lastCommittedUnitIndex = unitIndex
+            timeline.record(.unitCommitted, anonymousID: MiniCPMRealtimeProtocol.unitID(unitIndex))
+        case .toolCallBegin(let id):
+            // D0/D1 约束：begin 仅用于计时记录，绝不提前执行工具。
+            timeline.record(.toolCallBegin, anonymousID: id)
+        case .toolCallDelta(let id, _):
+            // D0/D1 约束：delta 仅用于计时记录，绝不记录原始参数正文，绝不提前执行工具。
+            timeline.record(.toolCallDelta, anonymousID: id)
+        case .toolResultAck(let id, let consumed, _):
+            if consumed, !id.isEmpty {
+                consumedToolResultIDs.insert(id)
+            }
+            timeline.record(.toolResultAck, anonymousID: id, status: consumed ? "consumed" : "rejected")
+        case .standaloneEventAck(let id, let consumed, _):
+            if consumed, !id.isEmpty {
+                consumedStandaloneEventIDs.insert(id)
+            }
+            timeline.record(.standaloneEventAck, anonymousID: id, status: consumed ? "consumed" : "rejected")
         case .thinkBegin:
             // 单纯服务端思考事件不代表用户发言，不刷新空闲自动挂断计时器。
             dropInterruptedSpeech = false
@@ -664,6 +714,11 @@ public actor MiniCPMRealtimeSession {
                 spokenText = ""
             }
         case .toolCallDone(let call):
+            timeline.record(
+                .toolCallDone,
+                anonymousID: call.id,
+                status: call.errorMessage == nil ? call.name : "error"
+            )
             startTool(call)
         case .error(let code, let message):
             onLog?("minicpm server error code=\(code) chars=\(message.count)")
@@ -946,6 +1001,7 @@ public actor MiniCPMRealtimeSession {
         }
         do {
             try await client?.sendToolResult(id: call.id, content: result)
+            timeline.record(.toolResultSent, anonymousID: call.id, status: status ?? "sent")
             eventsContinuation.yield(.toolFinished)
         } catch {
             await fail("tool result failed")
