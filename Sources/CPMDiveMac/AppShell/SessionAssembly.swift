@@ -503,7 +503,12 @@ public struct SessionAssembly: Sendable {
         let completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)?
         if let generator = (router as? TextGeneratorProviding)?.textGenerator {
             webResearchHandler = { @Sendable request, locale, navigate in
-                if FruitSlicerFastPathPipeline.isEnabled, FruitSlicerFastPathPipeline.matches(request) {
+                switch DedicatedTaskRouter.classify(
+                    request: request,
+                    hasTextGenerator: true,
+                    disableDedicatedPipelines: disableDedicatedPipelines
+                ) {
+                case .fruitSlicer:
                     let outcome = await FruitSlicerFastPathPipeline.run(
                         request: request,
                         locale: locale,
@@ -520,8 +525,7 @@ public struct SessionAssembly: Sendable {
                     case .failed: turnOutcome = .failed(outcome.message)
                     }
                     return DedicatedTaskResult(outcome: turnOutcome, message: outcome.message, routeTag: "dedicated:fruitSlicer")
-                }
-                if WebResearchToNotesPipeline.matches(request) {
+                case .webResearch:
                     let outcome = await WebResearchToNotesPipeline.run(
                         request: request,
                         generator: generator,
@@ -552,8 +556,7 @@ public struct SessionAssembly: Sendable {
                     case .failed: turnOutcome = .failed(outcome.message)
                     }
                     return DedicatedTaskResult(outcome: turnOutcome, message: outcome.message, routeTag: "dedicated:webResearch")
-                }
-                if ShellTaskPipeline.matches(request) {
+                case .shell:
                     let outcome = await ShellTaskPipeline.run(
                         request: request,
                         generator: generator,
@@ -573,8 +576,9 @@ public struct SessionAssembly: Sendable {
                     case .timedOut, .failed, .planFailed:
                         return DedicatedTaskResult(outcome: .failed(outcome.message), message: outcome.message, routeTag: "dedicated:shell")
                     }
+                case .desktop:
+                    return nil
                 }
-                return nil
             }
             completionVerifier = { @Sendable request, history, snapshot, screenImage in
                 await GoalCompletionVerifier.verifyWithModel(

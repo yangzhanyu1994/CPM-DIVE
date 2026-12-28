@@ -1511,7 +1511,11 @@ final class AppComposition {
                             return MiniCPMDesktopTools.encodeJSON(["status": "blocked", "app": front.name, "message": "cannot read from a password manager"])
                         }
                         guard let selected = AXTextInserter.readSelectedTextInFrontApp(), !selected.isEmpty else {
-                            return MiniCPMDesktopTools.encodeJSON(["status": "empty", "app": front.name, "message": "no text selected"])
+                            return MiniCPMDesktopTools.encodeJSON([
+                                "status": "empty",
+                                "app": front.name,
+                                "message": "no text selected; tell the user no selection could be read and do NOT substitute the full page",
+                            ])
                         }
                         return MiniCPMDesktopTools.encodeJSON(["status": "done", "app": front.name, "text": selected])
                     },
@@ -1729,17 +1733,11 @@ final class AppComposition {
                     log: { ShortcutTrace.log($0) },
                     atomic: atomicHandlers,
                     runRequestWithTaskID: { [assembly, weak self] request, resumeTaskID in
-                    // 先按请求判定归属任务类型，再在路由前经任务注册表核验 task_id 与原任务类型，并获取唯一执行代次！
-                    let taskKind: MiniCPMTaskRegistry.TaskKind
-                    if FruitSlicerFastPathPipeline.isEnabled, FruitSlicerFastPathPipeline.matches(request) {
-                        taskKind = .fruitSlicer
-                    } else if WebResearchToNotesPipeline.matches(request), researchGenerator != nil {
-                        taskKind = .webResearch
-                    } else if ShellTaskPipeline.matches(request), researchGenerator != nil {
-                        taskKind = .shell
-                    } else {
-                        taskKind = .desktop
-                    }
+                    // 与单次入口共用 `DedicatedTaskRouter.classify`，保证两端校验完全相同的来源、目标与写入意图。
+                    let taskKind = DedicatedTaskRouter.classify(
+                        request: request,
+                        hasTextGenerator: researchGenerator != nil
+                    )
                     let dispatch = await taskRegistry.begin(kind: taskKind, resumeTaskID: resumeTaskID)
                     let taskID: String
                     let executionToken: UInt64
@@ -1799,7 +1797,7 @@ final class AppComposition {
                                     let navTask = Task {
                                         await current.runTurn(
                                             transcript: navTranscript,
-                                            bypassCompletionVerification: true
+                                            verificationBypassScope: .dedicatedPipelineNavigationSubstep
                                         )
                                     }
                                     let navGuard = Task {
@@ -1917,7 +1915,7 @@ final class AppComposition {
                                     let navTask = Task {
                                         await current.runTurn(
                                             transcript: navTranscript,
-                                            bypassCompletionVerification: true
+                                            verificationBypassScope: .dedicatedPipelineNavigationSubstep
                                         )
                                     }
                                     let navGuard = Task {
@@ -2073,9 +2071,10 @@ final class AppComposition {
                     let transcript = MiniCPMDesktopTools.addressedTranscript(request: effectiveRequest, locale: locale)
                     let before = Set(await assembly.journal.entries().map(\.id))
                     let answerBefore = await MainActor.run { self?.overlay.currentAnswerText }
-                    let isContinuous = PlannerPromptBuilder.isContinuousUntilGoalRequest(request)
-                    // 持续/游戏任务按 28s 切分续跑保活（足够流畅推进十几步且避免频繁腰斩切 task_id）；普通任务 35s。
-                    let watchdogSeconds = isContinuous ? 28 : 35
+                    let taskSpec = TaskExecutionSpec.resolve(for: request)
+                    let isContinuous = taskSpec.continuationMode == .playGameUntilEnd
+                    // 统一由 TaskExecutionSpec 给出实时续跑切片预算（游戏 28s / 条件查找 30s / 常规 35s）。
+                    let watchdogSeconds = taskSpec.budget.realtimeWatchdogSeconds
                     final class WatchdogYieldBox: @unchecked Sendable {
                         private let lock = NSLock()
                         private var triggered = false
@@ -2117,7 +2116,8 @@ final class AppComposition {
                         verificationUnverifiedReason: unverifiedReason,
                         screenChanged: screenChanged,
                         answerShown: answerShown,
-                        isContinuousTask: isContinuous
+                        isContinuousTask: isContinuous,
+                        taskSpec: taskSpec
                     )
                     if evaluation.countsAsRequestMade {
                         await MainActor.run { self?.requestMade = true }

@@ -149,6 +149,93 @@ struct WebResearchToNotesPipelineTests {
         #expect(!WebResearchToNotesPipeline.matches("不要整理到备忘录"))
         #expect(!WebResearchToNotesPipeline.matches("帮我一直玩2048直到游戏结束"))
         #expect(!WebResearchToNotesPipeline.matches("把网页产品下单付款放到备忘录"))
+        // PR02 回归：单字“录”“记”不得将只读备忘录请求误判为写入；单次入口与实时入口路由完全一致。
+        #expect(!WebResearchToNotesPipeline.matches("总结备忘录里的内容"))
+        #expect(!WebResearchToNotesPipeline.matches("概括笔记里的重点内容"))
+        #expect(DedicatedTaskRouter.classify(request: "总结备忘录里的内容", hasTextGenerator: true) == .desktop)
+        #expect(DedicatedTaskRouter.classify(request: "向下滚动，直到看到退货政策", hasTextGenerator: true) == .desktop)
+        #expect(DedicatedTaskRouter.classify(request: "将图片宽度改为 2048 像素", hasTextGenerator: true) == .desktop)
+        #expect(DedicatedTaskRouter.classify(request: "整理整篇网页内容写进备忘录", hasTextGenerator: true) == .webResearch)
+        #expect(DedicatedTaskRouter.classify(request: "把选中文本存入备忘录", hasTextGenerator: true) == .webResearch)
+    }
+
+    @Test func selectionToNotesUsesOnlySelectionAndNeverFallsBackToFullPage() async {
+        // 02.3 回归：“把选中文本存入备忘录”来源只能是选区；无法读取就提示用户，绝不改用整页；读到选区则仅写一条。
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _v = 0
+            var value: Int { lock.withLock { _v } }
+            func inc() { lock.withLock { _v += 1 } }
+        }
+        final class UnusedGen: GeneratorProvider, @unchecked Sendable {
+            let id = ProviderID(rawValue: "test-selection-gen")
+            let kind = ProviderKind.generator
+            let displayName = "UnusedGen"
+            let capabilities: Set<Capability> = []
+            let calls = Counter()
+            func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                calls.inc()
+                return AsyncThrowingStream { $0.finish() }
+            }
+        }
+        let fullPage = PageContentSnapshot(
+            app: "Google Chrome",
+            title: "整页内容不应被使用",
+            url: "https://example.org/full-page",
+            text: "FULL_PAGE_MUST_NEVER_BE_USED " + String(repeating: "无关整页内容 ", count: 30)
+        )
+        let browserReads = Counter()
+        let scrollReads = Counter()
+        let htmlFetches = Counter()
+        let writes = Counter()
+        let gen = UnusedGen()
+
+        // 场景 1：选区为空/不可读 -> 返回失败提示用户，0 次整页读取、0 次模型、0 次写入。
+        let emptySelection = await WebResearchToNotesPipeline.run(
+            request: "把选中文本存入备忘录",
+            generator: gen,
+            locale: "zh-CN",
+            readSelectedText: { nil },
+            readActiveBrowser: { browserReads.inc(); return fullPage },
+            scrollCollectPage: { _ in scrollReads.inc(); return fullPage },
+            fetchPublicWeb: { _ in htmlFetches.inc(); return fullPage },
+            writeNotes: { _ in writes.inc(); return .written(actualChars: 10) }
+        )
+        #expect(emptySelection.status == .failed)
+        #expect(emptySelection.message.contains("选中"))
+        #expect(browserReads.value == 0)
+        #expect(scrollReads.value == 0)
+        #expect(htmlFetches.value == 0)
+        #expect(gen.calls.value == 0)
+        #expect(writes.value == 0)
+
+        // 场景 2：选区可读 -> 仅写入选区内容一次，同样 0 次整页读取。
+        final class WrittenBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var texts: [String] = []
+            func append(_ t: String) { lock.withLock { texts.append(t) } }
+        }
+        let writtenBox = WrittenBox()
+        let okSelection = await WebResearchToNotesPipeline.run(
+            request: "把选中文本存入备忘录",
+            generator: gen,
+            locale: "zh-CN",
+            readSelectedText: { "退货期限为签收后 30 天内" },
+            readActiveBrowser: { browserReads.inc(); return fullPage },
+            scrollCollectPage: { _ in scrollReads.inc(); return fullPage },
+            fetchPublicWeb: { _ in htmlFetches.inc(); return fullPage },
+            writeNotes: { text in
+                writes.inc()
+                writtenBox.append(text)
+                return .written(actualChars: text.count)
+            }
+        )
+        #expect(okSelection.status == .succeeded)
+        #expect(browserReads.value == 0)
+        #expect(scrollReads.value == 0)
+        #expect(htmlFetches.value == 0)
+        #expect(writes.value == 1)
+        #expect(writtenBox.texts == ["退货期限为签收后 30 天内"])
     }
 
     @Test func detectsWhetherBrowserNeedsNavigationFirst() {

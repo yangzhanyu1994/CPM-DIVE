@@ -694,4 +694,127 @@ struct GoalCompletionVerifierTests {
         listenTask.cancel()
         await coordinator.stop()
     }
+
+    @Test func decoupledStopConditionsHandleScrollTargetNumericReadbackPlay2048AndOpenedSubstep() {
+        // 02.1 & 02.2 回归：
+        // 1. “向下滚动，直到看到退货政策”：只看到 Try again 不得完成；看到退货政策才放行；实时续跑提示不提 Game Over。
+        let chrome = AppRef(bundleID: "com.google.Chrome", name: "Google Chrome", pid: 701)
+        let tryAgainSnap = AccessibilitySnapshot(
+            app: chrome,
+            windowTitle: "帮助中心",
+            elements: [
+                ScreenElement(
+                    id: ElementID(rawValue: "e1"), role: .button, rawRole: "AXButton",
+                    subrole: nil, title: "Try again", label: nil, value: nil, frame: nil,
+                    isEnabled: true, isFocused: false, isSelected: false, actions: [], depth: 1, app: chrome
+                ),
+            ],
+            capturedAt: Date(), truncated: false, focusedElement: nil
+        )
+        let scrollSpec = TaskExecutionSpec.resolve(for: "向下滚动，直到看到退货政策")
+        #expect(scrollSpec.continuationMode == .untilCondition)
+        #expect(scrollSpec.stopCondition == .targetVisible(target: "退货政策"))
+        #expect(scrollSpec.allowedOperations == .readOnly)
+
+        let tryAgainVerdict = GoalCompletionVerifier.verifyDeterministic(
+            request: "向下滚动，直到看到退货政策",
+            checklist: GoalChecklist.build(for: "向下滚动，直到看到退货政策"),
+            history: [entry("scroll focused 0,-300")],
+            snapshot: tryAgainSnap,
+            lastScreenChanged: true
+        )
+        if case let .incomplete(missing) = tryAgainVerdict {
+            #expect(missing.contains("退货政策"))
+        } else {
+            Issue.record("Expected incomplete when only Try again is visible, got \(tryAgainVerdict)")
+        }
+
+        let scrollProgress = MiniCPMToolOutcomeEvaluator.evaluate(
+            taskID: "t-scroll",
+            added: [entry("scroll focused 0,-300")],
+            finalState: .interrupted,
+            turnOutcome: .cancelled,
+            watchdogYielded: true,
+            verificationBlockReason: nil,
+            verificationUnverifiedReason: nil,
+            screenChanged: true,
+            answerShown: false,
+            isContinuousTask: false,
+            taskSpec: scrollSpec
+        )
+        #expect(scrollProgress.payload["message"]?.contains("退货政策") == true)
+        #expect(scrollProgress.payload["message"]?.contains("Game Over") == false)
+
+        // 2. “将图片宽度改为 2048 像素”：不进游戏逻辑；未回读到 2048 时拒绝完成；回读到 2048 放行。
+        let preview = AppRef(bundleID: "com.apple.Preview", name: "Preview", pid: 702)
+        let oldWidthSnap = AccessibilitySnapshot(
+            app: preview,
+            windowTitle: "调整大小",
+            elements: [
+                ScreenElement(
+                    id: ElementID(rawValue: "e3"), role: .textField, rawRole: "AXTextField",
+                    subrole: nil, title: "宽度", label: "宽度", value: "1024", frame: nil,
+                    isEnabled: true, isFocused: true, isSelected: false, actions: [], depth: 1, app: preview
+                ),
+            ],
+            capturedAt: Date(), truncated: false, focusedElement: ElementID(rawValue: "e3")
+        )
+        let newWidthSnap = AccessibilitySnapshot(
+            app: preview,
+            windowTitle: "调整大小",
+            elements: [
+                ScreenElement(
+                    id: ElementID(rawValue: "e3"), role: .textField, rawRole: "AXTextField",
+                    subrole: nil, title: "宽度", label: "宽度", value: "2048", frame: nil,
+                    isEnabled: true, isFocused: true, isSelected: false, actions: [], depth: 1, app: preview
+                ),
+            ],
+            capturedAt: Date(), truncated: false, focusedElement: ElementID(rawValue: "e3")
+        )
+        let resizeSpec = TaskExecutionSpec.resolve(for: "将图片宽度改为 2048 像素")
+        #expect(resizeSpec.continuationMode == .standard)
+        #expect(resizeSpec.stopCondition == .valueReadback(expectedValue: "2048"))
+        #expect(!PlannerPromptBuilder.isContinuousUntilGoalRequest("将图片宽度改为 2048 像素"))
+
+        let notReadBack = GoalCompletionVerifier.verifyDeterministic(
+            request: "将图片宽度改为 2048 像素",
+            checklist: nil,
+            history: [entry("type [4 chars]")],
+            snapshot: oldWidthSnap,
+            lastScreenChanged: true
+        )
+        if case let .incomplete(missing) = notReadBack {
+            #expect(missing.contains("2048"))
+        } else {
+            Issue.record("Expected incomplete before width readback shows 2048, got \(notReadBack)")
+        }
+        let readBackOK = GoalCompletionVerifier.verifyDeterministic(
+            request: "将图片宽度改为 2048 像素",
+            checklist: nil,
+            history: [entry("set-value @e3 \"2048\"")],
+            snapshot: newWidthSnap,
+            lastScreenChanged: true
+        )
+        #expect(readBackOK == .verified)
+
+        // 3. 另测“玩 2048 到结束”：保留原游戏结束逻辑。
+        let play2048Spec = TaskExecutionSpec.resolve(for: "玩 2048 到结束")
+        #expect(play2048Spec.continuationMode == .playGameUntilEnd)
+        #expect(play2048Spec.stopCondition == .gameOver)
+        #expect(PlannerPromptBuilder.isContinuousUntilGoalRequest("玩 2048 到结束"))
+
+        // 4. 子步骤“已打开”不能代表包含后续操作的父任务完成。
+        let onlyOpened = GoalCompletionVerifier.verifyDeterministic(
+            request: "打开预览，然后把图片宽度改为 2048 像素",
+            checklist: GoalChecklist.build(for: "打开预览，然后把图片宽度改为 2048 像素"),
+            history: [entry("open \"Preview\""), entry("activate \"Preview\"")],
+            snapshot: newWidthSnap,
+            lastScreenChanged: true
+        )
+        if case let .incomplete(missing) = onlyOpened {
+            #expect(missing.contains("打开"))
+        } else {
+            Issue.record("Expected incomplete when only open/activate substeps ran, got \(onlyOpened)")
+        }
+    }
 }

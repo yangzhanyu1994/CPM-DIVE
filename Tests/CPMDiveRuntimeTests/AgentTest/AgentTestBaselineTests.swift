@@ -237,9 +237,9 @@ struct AgentTestBaselineTests {
         #expect(generalBlocked.executedCount == 0)
     }
 
-    @Test func baselineReproCapturesExpectedVsActualGapBeforePR02Fixes() {
-        // 01.3 反例复现基线对照（在 PR01 阶段记录脱敏差异，行为修复断言将在 PR02 接入主测试集）：
-        // 反例 1：“向下滚动，直到看到退货政策”在仅出现“Try again”时，基线错误命中持续游戏结束信号。
+    @Test func pr02CounterexamplesVerifyDecoupledStopConditionsAndReadOnlyRouting() {
+        // 01.3 / 02.2 行为断言随 PR02 修复进入主测试集：
+        // 反例 1：“向下滚动，直到看到退货政策” -> 目标可见才停；只见 Try again 时不得判为完成。
         let chrome = AppRef(bundleID: "com.google.Chrome", name: "Google Chrome", pid: 601)
         let tryAgainSnap = AccessibilitySnapshot(
             app: chrome,
@@ -259,18 +259,56 @@ struct AgentTestBaselineTests {
             effectApplied: true, duration: .milliseconds(30), recordedAt: Date(),
             undoStrategy: .none(reason: "test")
         )
-        let scrollVerdict = GoalCompletionVerifier.verifyDeterministic(
+        let scrollSpec = TaskExecutionSpec.resolve(for: "向下滚动，直到看到退货政策")
+        #expect(scrollSpec.continuationMode == .untilCondition)
+        #expect(scrollSpec.stopCondition == .targetVisible(target: "退货政策"))
+        #expect(scrollSpec.allowedOperations == .readOnly)
+        #expect(!PlannerPromptBuilder.isContinuousUntilGoalRequest("向下滚动，直到看到退货政策"))
+
+        let tryAgainVerdict = GoalCompletionVerifier.verifyDeterministic(
             request: "向下滚动，直到看到退货政策",
             checklist: GoalChecklist.build(for: "向下滚动，直到看到退货政策"),
             history: [scrollEntry],
             snapshot: tryAgainSnap,
             lastScreenChanged: true
         )
-        // PR01 基线实际差异：命中“直到”导致按游戏结束判定，仅见 Try again 就误判为 .verified。
-        #expect(PlannerPromptBuilder.isContinuousUntilGoalRequest("向下滚动，直到看到退货政策") == true)
-        #expect(scrollVerdict == .verified)
+        if case let .incomplete(missing) = tryAgainVerdict {
+            #expect(missing.contains("退货政策"))
+        } else {
+            Issue.record("Expected incomplete when only Try again is visible, got \(tryAgainVerdict)")
+        }
 
-        // 反例 2：“将图片宽度改为 2048 像素”命中“2048”，基线错误归类为持续游戏。
-        #expect(PlannerPromptBuilder.isContinuousUntilGoalRequest("将图片宽度改为 2048 像素") == true)
+        // 真正看到“退货政策”时放行完成。
+        let policySnap = AccessibilitySnapshot(
+            app: chrome,
+            windowTitle: "支持页",
+            elements: [
+                ScreenElement(
+                    id: ElementID(rawValue: "e2"), role: .staticText, rawRole: "AXStaticText",
+                    subrole: nil, title: "退货政策：支持 30 天无理由退货", label: nil, value: nil, frame: nil,
+                    isEnabled: true, isFocused: false, isSelected: false, actions: [], depth: 1, app: chrome
+                ),
+            ],
+            capturedAt: Date(), truncated: false, focusedElement: nil
+        )
+        let visibleVerdict = GoalCompletionVerifier.verifyDeterministic(
+            request: "向下滚动，直到看到退货政策",
+            checklist: GoalChecklist.build(for: "向下滚动，直到看到退货政策"),
+            history: [scrollEntry],
+            snapshot: policySnap,
+            lastScreenChanged: true
+        )
+        #expect(visibleVerdict == .verified)
+
+        // 反例 2：“将图片宽度改为 2048 像素”不触发游戏逻辑，而是要求回读宽度 2048。
+        let resizeSpec = TaskExecutionSpec.resolve(for: "将图片宽度改为 2048 像素")
+        #expect(resizeSpec.continuationMode == .standard)
+        #expect(resizeSpec.stopCondition == .valueReadback(expectedValue: "2048"))
+        #expect(!PlannerPromptBuilder.isContinuousUntilGoalRequest("将图片宽度改为 2048 像素"))
+        // 反例 3：“总结备忘录里的内容”为只读，不触发写入备忘录管道。
+        let readNotesIntent = TaskIntentClassification.analyze("总结备忘录里的内容")
+        #expect(readNotesIntent.source == .notes)
+        #expect(readNotesIntent.isWriteIntent == false)
+        #expect(readNotesIntent.matchesNotesWritePipeline == false)
     }
 }

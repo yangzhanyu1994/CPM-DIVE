@@ -48,15 +48,23 @@ public struct GoalChecklist: Equatable, Sendable {
         let lower = trimmed.lowercased()
 
         // 内部“仅打开/开局但不玩”的导航子回合不需要多步 Checklist，避免字面提示词（如“勿停在搜索结果页”）误建子项。
-        if ["仅打开", "不要玩", "navigation only", "navigation and start only", "do not play"].contains(where: { lower.contains($0) }) {
+        if TaskExecutionSpec.isDedicatedNavigationSubstep(trimmed) {
             return nil
         }
 
-        // 持续循环类目标（如玩 2048 直到游戏结束）单独生成清晰闭环项。
-        if PlannerPromptBuilder.isContinuousUntilGoalRequest(trimmed) {
+        let spec = TaskExecutionSpec.resolve(for: trimmed)
+        // 仅明确要求玩游戏到结束时生成游戏持续闭环项。
+        if spec.continuationMode == .playGameUntilEnd {
             return GoalChecklist(items: [
-                GoalChecklistItem(title: "持续推进操作", kind: .continuousLoop, status: .inProgress),
-                GoalChecklistItem(title: "确认目标达成或结束", kind: .genericClause, status: .pending),
+                GoalChecklistItem(title: "持续推进游戏操作", kind: .continuousLoop, status: .inProgress),
+                GoalChecklistItem(title: "确认游戏结束", kind: .genericClause, status: .pending),
+            ])
+        }
+        // 非游戏的“直到看到/找到某目标”：与游戏彻底拆分，核验目标可见性。
+        if case let .targetVisible(target) = spec.stopCondition {
+            return GoalChecklist(items: [
+                GoalChecklistItem(title: "持续查找「\(compactTitle(target))」", kind: .collectOrSearch, status: .inProgress),
+                GoalChecklistItem(title: "确认「\(compactTitle(target))」可见", kind: .genericClause, status: .pending),
             ])
         }
 
@@ -123,6 +131,7 @@ public struct GoalChecklist: Equatable, Sendable {
                 return Self.containsAny(name, ["删除", "废纸篓", "delete", "trash"])
             })
         let didInteractOrRead = verbs.contains(where: { $0 == "click" || $0 == "scroll" || $0 == "element-action" || $0 == "press" || $0 == "drag" })
+        let onlyOpenedSoFar = !verbs.isEmpty && verbs.allSatisfy { $0 == "open" || $0 == "open-url" || $0 == "activate" }
 
         var genericCursor = 0
         for index in items.indices {
@@ -145,6 +154,10 @@ public struct GoalChecklist: Equatable, Sendable {
                 items[index].status = Self.looksLikeGameOver(snapshot) ? .done : .inProgress
             case .genericClause:
                 genericCursor += 1
+                // 子步骤“已打开”绝不能把后续操作子句一并标为完成。
+                if onlyOpenedSoFar && (index > 0 || items.count > 1) {
+                    continue
+                }
                 if succeeded.count >= genericCursor {
                     items[index].status = .done
                 }
@@ -249,16 +262,21 @@ public enum GoalCompletionVerifier: Sendable {
     /// 每次 turn 最多自动打回补救的次数，避免死循环。
     public static let maxAutoRepairRounds = 2
 
-    /// 第一级：0ms 本地确定性硬证据核验（基于原始需求、已执行步骤、当前界面快照与 Checklist 状态）。
+    /// 第一级：0ms 本地确定性硬证据核验（基于统一 `TaskExecutionSpec`、已执行步骤、当前界面快照与 Checklist 状态）。
     public static func verifyDeterministic(
         request: String,
         checklist: GoalChecklist?,
         history: [JournalEntry],
         snapshot: AccessibilitySnapshot?,
-        lastScreenChanged: Bool?
+        lastScreenChanged: Bool?,
+        spec overrideSpec: TaskExecutionSpec? = nil
     ) -> CompletionVerdict {
+        let spec = overrideSpec ?? TaskExecutionSpec.resolve(for: request)
         let lower = request.lowercased()
         let succeeded = history.filter { $0.outcome == .success }
+        let succeededVerbs = succeeded.compactMap { $0.redactedLine?.split(separator: " ").first.map(String.init) }
+        let onlyOpenStepsSucceeded = !succeededVerbs.isEmpty
+            && succeededVerbs.allSatisfy { $0 == "open" || $0 == "open-url" || $0 == "activate" }
 
         // 0. 末尾步骤明确失败、被取消或被拦截时，绝不允许因前面有成功步骤而放行完成。
         if let last = history.last, last.outcome != .success {
@@ -279,9 +297,9 @@ public enum GoalCompletionVerifier: Sendable {
             return .blocked(reason: blocker)
         }
 
-        // 2. 持续游戏/直到结束类目标：必须看到真实的游戏结束信号才允许放行 `done`；
-        //    单次方向键未引起盘面变化（例如 2048 朝死方向按了一下）绝不等于游戏结束，必须打回提示换方向。
-        if PlannerPromptBuilder.isContinuousUntilGoalRequest(request) {
+        // 2. 按 `TaskExecutionSpec.stopCondition` 独立核验停止条件：仅明确要求玩到结束才采用游戏结束信号。
+        switch spec.stopCondition {
+        case .gameOver:
             if GoalChecklist.looksLikeGameOver(snapshot) {
                 return .verified
             }
@@ -289,10 +307,32 @@ public enum GoalCompletionVerifier: Sendable {
                 return .incomplete(missing: "游戏尚未结束，且上一步方向未引起盘面变化；请换一个不同方向键（或先点击棋盘区域聚焦）继续推进，未出现 Game Over/游戏结束/再来一局 前不要输出 done。")
             }
             return .incomplete(missing: "目标仍在进行中（画面未出现结束/Game Over 标识），请基于当前画面继续推进 1–2 步且不要输出 done。")
+
+        case let .targetVisible(target):
+            // 目标可见才允许停止；页面仅出现 Try again 等无关文本绝不当作完成。
+            if snapshotContainsTarget(snapshot, target: target) {
+                return .verified
+            }
+            if lastScreenChanged == false {
+                return .incomplete(missing: "当前界面仍未看到「\(target)」，且上一步未引起画面变化；请换一种方式继续查找，或确认受阻后向用户说明，未看到「\(target)」前不要输出 done。")
+            }
+            return .incomplete(missing: "当前界面尚未看到目标「\(target)」（无关按钮如 Try again 不代表完成），请继续查找直到「\(target)」可见。")
+
+        case let .valueReadback(expectedValue):
+            if onlyOpenStepsSucceeded {
+                return .incomplete(missing: "仅打开了目标应用或页面，尚未将数值修改为「\(expectedValue)」并回读确认。")
+            }
+            if !snapshotContainsTarget(snapshot, target: expectedValue) {
+                return .incomplete(missing: "尚未在当前界面回读到目标数值「\(expectedValue)」，请确认已提交修改并回读核对后再结束。")
+            }
+
+        case .goalCompleted:
+            break
         }
 
-        // 3. 要求写入/整理内容进备忘录/文档，但从未发生过任何文本写入操作。
-        let asksWrite = containsAny(lower, ["写进", "写到", "写入", "放到备忘录", "存入备忘录", "整理到", "总结到", "write into", "put in notes"])
+        // 3. 要求写入/整理内容进备忘录/文档（排除“总结备忘录里的内容”这类只读请求），但从未发生过任何文本写入操作。
+        let asksWrite = (spec.intent.isWriteIntent && spec.intent.destination == .notes)
+            || containsAny(lower, ["写进", "写到", "写入", "放到备忘录", "存入备忘录", "整理到", "总结到", "write into", "put in notes"])
         if asksWrite {
             let didWrite = succeeded.contains { entry in
                 let line = entry.redactedLine ?? ""
@@ -316,13 +356,40 @@ public enum GoalCompletionVerifier: Sendable {
             }
         }
 
-        // 5. Checklist 中仍有明确未完成子目标。
+        // 5. 子步骤“已打开”绝不能代表包含后续目标的父任务完成。
+        let hasPostOpenSubgoal = (checklist?.items.contains(where: { $0.kind != .openTarget }) == true)
+            || spec.intent.isWriteIntent
+            || spec.stopCondition != .goalCompleted
+        if onlyOpenStepsSucceeded && hasPostOpenSubgoal {
+            return .incomplete(missing: "仅完成了打开目标应用或页面的子步骤，父任务后续目标尚未完成，请继续执行。")
+        }
+
+        // 6. Checklist 中仍有明确未完成子目标。
         if let checklist, !checklist.remainingItems.isEmpty {
             let missing = checklist.remainingItems.map(\.title).joined(separator: "、")
             return .incomplete(missing: "尚有未完成步骤：\(missing)，请继续补齐后再结束。")
         }
 
         return .verified
+    }
+
+    /// 检查当前界面快照（窗口标题与可见元素文本/值）是否可见目标关键字。
+    public static func snapshotContainsTarget(_ snapshot: AccessibilitySnapshot?, target: String) -> Bool {
+        guard let snapshot else { return false }
+        let normalizedTarget = target
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        guard !normalizedTarget.isEmpty else { return false }
+        let texts = ([snapshot.windowTitle ?? ""] + snapshot.elements.flatMap {
+            [$0.title ?? "", $0.label ?? "", $0.value ?? "", $0.placeholder ?? ""]
+        })
+            .joined(separator: " ")
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+        return texts.contains(normalizedTarget)
     }
 
     /// 检测界面是否弹出登录窗 / 扫码登录 / 验证码等需要用户亲自介入的阻断界面。
@@ -797,7 +864,8 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
         verificationUnverifiedReason: String?,
         screenChanged: Bool?,
         answerShown: Bool,
-        isContinuousTask: Bool
+        isContinuousTask: Bool,
+        taskSpec: TaskExecutionSpec? = nil
     ) -> Evaluation {
         let succeeded = added.filter { $0.outcome == .success }
         let completedSummary = succeeded.map(\.redactedSummary).joined(separator: "; ")
@@ -870,11 +938,16 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
             )
         }
 
-        // 4. 预算让出保活（05）：附带 task_id 与已完成步骤，严禁续跑时重复新建或重复写入。
+        // 4. 预算让出保活（05）：按统一 `TaskExecutionSpec` 生成续跑提示，只有明确游戏任务才提 Game Over。
         if watchdogYielded, !succeeded.isEmpty {
-            let hint = isContinuousTask
-                ? "Completed a batch of steps; the continuous task is NOT finished yet. Continue by passing task_id=\"\(taskID)\" from the current screen until Game Over."
-                : "Task paused for realtime keepalive with task_id=\"\(taskID)\". Already completed: [\(completedSummary)]. Pass task_id=\"\(taskID)\" to resume ONLY remaining steps; do NOT recreate documents or paste again."
+            let hint: String
+            if let taskSpec {
+                hint = taskSpec.resumePrompt(taskID: taskID, completedSummary: completedSummary)
+            } else {
+                hint = isContinuousTask
+                    ? "Completed a batch of steps; the continuous task is NOT finished yet. Continue by passing task_id=\"\(taskID)\" from the current screen until Game Over."
+                    : "Task paused for realtime keepalive with task_id=\"\(taskID)\". Already completed: [\(completedSummary)]. Pass task_id=\"\(taskID)\" to resume ONLY remaining steps; do NOT recreate documents or paste again."
+            }
             return Evaluation(
                 status: "in_progress",
                 payload: [

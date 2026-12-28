@@ -104,6 +104,7 @@ public struct PlannerPromptBuilder: Sendable {
         let isLaterRound = !actionHistory.isEmpty
         let complexTask = Self.isComplexMultiStepRequest(transcript.text)
         let deservesThinking = Self.deservesThinking(transcript.text)
+        let taskSpec = TaskExecutionSpec.resolve(for: transcript.text)
         // 仅在首轮简单直给且无报错/重规划备注时关闭思考以换极速；
         // 凡进入后续轮次重试、带报错修正、高风险删除/付款或复杂跨应用任务，一律开启真实思考档位。
         let notesInsteadOfThinking = canTurnThinkingOff
@@ -113,7 +114,7 @@ public struct PlannerPromptBuilder: Sendable {
             && note == nil
         let effectiveReasoningEffort: String? = configuration.reasoningEffort ?? {
             guard !notesInsteadOfThinking else { return nil }
-            return (complexTask || Self.isContinuousUntilGoalRequest(transcript.text) || (isLaterRound && note != nil)) ? "medium" : "low"
+            return (complexTask || taskSpec.continuationMode != .standard || (isLaterRound && note != nil)) ? "medium" : "low"
         }()
         let systemInstructions = systemInstructions(notesInsteadOfThinking: notesInsteadOfThinking)
         let systemMessage = ChatMessage(role: .system, content: [.text(systemInstructions)])
@@ -228,29 +229,17 @@ public struct PlannerPromptBuilder: Sendable {
     /// screen, an app or a site. Measured on 21/12/2026 with Claude Haiku 5.5: thinking took about 0.6 s of the
     /// 1.4 s before the first step, and most wrong plans without it were bare prose, not a wrong target.
     static func deservesThinking(_ requestText: String) -> Bool {
-        if isComplexMultiStepRequest(requestText) || isContinuousUntilGoalRequest(requestText) { return true }
+        let spec = TaskExecutionSpec.resolve(for: requestText)
+        if isComplexMultiStepRequest(requestText) || spec.continuationMode != .standard { return true }
         return !ConfirmationCategoryPolicy.requestedCategories(in: requestText).isDisjoint(with: [
             .sendOrPublish, .payOrBuy, .deleteRecoverably, .deletePermanently, .closeOrQuit,
         ])
     }
 
-    /// 识别“持续执行直到目标达成/游戏结束/批量循环”类长程多步任务，
-    /// 用于放宽单轮步数与时间预算、放行画面持续变化时的连续按键，并指导规划器每轮看新画面后不提前 `done`。
+    /// 识别“明确要求玩游戏直到结束”的长程游戏目标（仅此类任务允许采用 Game Over 信号）；
+    /// 非游戏的“直到看到某目标”或“将宽度改为 2048 像素”已由 `TaskExecutionSpec` 独立分流，不再误判为游戏。
     public static func isContinuousUntilGoalRequest(_ requestText: String) -> Bool {
-        let normalized = requestText.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return false }
-        // 内部“仅打开/开局但不玩”的导航子回合绝不应进入持续游戏验收门，避免开局完成后的 `done` 被误拦截。
-        let nonPlayMarkers = ["仅打开", "不要玩", "navigation only", "navigation and start only", "do not play"]
-        if nonPlayMarkers.contains(where: { normalized.contains($0) }) {
-            return false
-        }
-        let keywords = [
-            "一直", "持续", "直到", "玩到", "玩游戏", "帮我玩", "自动玩", "继续玩", "通关", "游戏结束",
-            "2048", "一局", "打完", "玩完", "循环", "不停",
-            "keep playing", "play until", "until game over", "until finished", "until done",
-            "until the end", "keep going", "all the way", "auto play", "autoplay",
-        ]
-        return keywords.contains { normalized.contains($0) }
+        TaskExecutionSpec.resolve(for: requestText).continuationMode == .playGameUntilEnd
     }
 
     /// 识别包含跨应用收集、整理、总结、分析或串联多阶段操作的复杂任务，自动保留规划器深度思考并启用跨屏工作记忆。

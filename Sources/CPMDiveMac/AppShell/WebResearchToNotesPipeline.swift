@@ -12,7 +12,29 @@ public protocol TextGeneratorProviding: Sendable {
     var textGenerator: (any GeneratorProvider)? { get }
 }
 
-/// 端到端「网页采集 → 强模型深度整理 → 一键写入备忘录」通用执行闭环。
+/// 单次入口与实时入口共用的专用管道分类器：确保两端对来源、目标、写入意图和专用路由保持完全一致。
+public enum DedicatedTaskRouter: Sendable {
+    public static func classify(
+        request: String,
+        hasTextGenerator: Bool,
+        fruitSlicerEnabled: Bool = FruitSlicerFastPathPipeline.isEnabled,
+        disableDedicatedPipelines: Bool = false
+    ) -> MiniCPMTaskRegistry.TaskKind {
+        guard !disableDedicatedPipelines else { return .desktop }
+        if fruitSlicerEnabled, FruitSlicerFastPathPipeline.matches(request) {
+            return .fruitSlicer
+        }
+        if hasTextGenerator, WebResearchToNotesPipeline.matches(request) {
+            return .webResearch
+        }
+        if hasTextGenerator, ShellTaskPipeline.matches(request) {
+            return .shell
+        }
+        return .desktop
+    }
+}
+
+/// 端到端「网页/选区采集 → 强模型整理 → 一键写入备忘录」通用执行闭环。
 /// 彻底避免由轻量实时语音模型手动串联 7 步或规划器在网页上反复盲点。
 public enum WebResearchToNotesPipeline: Sendable {
     private struct RunGuard: Sendable {
@@ -58,29 +80,10 @@ public enum WebResearchToNotesPipeline: Sendable {
         }
     }
 
-    /// 通用判断是否属于「读取/调研网页或产品列表，并整理写入备忘录/笔记」类任务。
-    /// 严格排除否定语境及删除/付款/密码等敏感操作，绝不绕过安全门。
+    /// 通用判断是否属于「将网页或选中文本写入备忘录/笔记」类任务。
+    /// 复用统一 `TaskIntentClassification`，排除只读备忘录（如“总结备忘录里的内容”）、否定语境及删除/付款/密码等敏感操作。
     public static func matches(_ request: String) -> Bool {
-        let lower = request.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard lower.count >= 6 else { return false }
-
-        let forbidden = [
-            "不要", "别", "不用", "勿", "删除", "删掉", "移除", "清空", "废纸篓", "回收站",
-            "付款", "支付", "下单", "购买", "转账", "密码", "delete", "remove", "pay", "buy", "password",
-        ]
-        if forbidden.contains(where: { lower.contains($0) }) { return false }
-
-        let notesSignals = ["备忘录", "笔记", "notes"]
-        guard notesSignals.contains(where: { lower.contains($0) }) else { return false }
-
-        let organizeSignals = [
-            "整理", "总结", "汇总", "梳理", "提炼", "归纳", "清单", "产品", "都有什么",
-            "网页", "官网", "页面", "文章", "正文", "内容", "资料", "信息",
-            "summarize", "organize", "compile", "products", "webpage", "website", "article",
-        ]
-        let writeSignals = ["写", "放", "存", "记", "贴", "录", "整理到", "总结到", "汇总到", "save", "write", "put", "into"]
-        return organizeSignals.contains(where: { lower.contains($0) })
-            && writeSignals.contains(where: { lower.contains($0) })
+        TaskIntentClassification.analyze(request).matchesNotesWritePipeline
     }
 
     /// 判断请求是否明确只针对“当前正在看的网页”（即使正文主题里提到英文术语如 Matter，也不应误触发跳转导航）。
@@ -302,7 +305,7 @@ public enum WebResearchToNotesPipeline: Sendable {
         return lines.joined(separator: "\n")
     }
 
-    /// 执行完整的「智能导航检查 → 双源采集 → 强模型整理 → 自动写入 Apple 备忘录」闭环。
+    /// 执行完整的「智能导航检查 → 双源采集（或严格仅选区读取） → 整理 → 自动写入 Apple 备忘录」闭环。
     public static func run(
         request: String,
         generator: any GeneratorProvider,
@@ -311,6 +314,7 @@ public enum WebResearchToNotesPipeline: Sendable {
         onPointerActivity: (@Sendable (Point, Bool) async -> Void)? = nil,
         onTypingPoint: (@MainActor @Sendable (Point) -> Void)? = nil,
         navigateToTargetPage: (@Sendable (String) async -> WebNavigationOutcome)? = nil,
+        readSelectedText: (@Sendable () async -> String?)? = nil,
         readActiveBrowser: (@Sendable () async -> PageContentSnapshot?)? = nil,
         scrollCollectPage: (@Sendable (PageContentSnapshot) async -> PageContentSnapshot?)? = nil,
         fetchPublicWeb: (@Sendable (String) async -> PageContentSnapshot?)? = nil,
@@ -349,6 +353,101 @@ public enum WebResearchToNotesPipeline: Sendable {
                 status: .cancelled, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: 0, writtenChars: 0,
                 message: zh ? "已取消本次整理任务。" : "Cancelled."
             )
+        }
+
+        // 0.5 选区专用路径：当用户要求“把选中文本存入备忘录”时，来源只能是选区；无法读取就明确提示用户，严禁改用整页。
+        let intent = TaskIntentClassification.analyze(request)
+        if intent.source == .selection {
+            await onStatus?(appText("Lendo o texto selecionado…", "Reading selected text…", chinese: "正在读取选中文本…"))
+            let selectedRaw: String?
+            if let readSelectedText {
+                selectedRaw = await readSelectedText()
+            } else {
+                selectedRaw = AXTextInserter.readSelectedTextInFrontApp()
+            }
+            let selected = selectedRaw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !selected.isEmpty else {
+                let notice = zh
+                    ? appText("Não consegui ler o texto selecionado. Selecione o trecho e tente novamente (não usei a página inteira).",
+                              "Could not read the selected text. Select the text and try again (did not fall back to the full page).",
+                              chinese: "未能读取到当前选中的文本，请先选中需要保存的内容后再试（未改用整页内容）。")
+                    : "Could not read the selected text. Please select the text and try again (did not fall back to the full page)."
+                return Outcome(
+                    status: .failed,
+                    succeeded: false,
+                    pageTitle: "",
+                    pageURL: nil,
+                    sourceChars: 0,
+                    writtenChars: 0,
+                    message: notice
+                )
+            }
+            guard await isStillAuthorized() else {
+                return Outcome(
+                    status: .cancelled, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: selected.count, writtenChars: 0,
+                    message: zh ? "已取消本次保存任务。" : "Cancelled."
+                )
+            }
+            let lowerReq = request.lowercased()
+            let asksSummarize = ["总结", "整理", "归纳", "汇总", "提炼", "summarize", "organize"].contains { lowerReq.contains($0) }
+            let noteBody: String
+            if asksSummarize {
+                do {
+                    let selectionSnap = PageContentSnapshot(app: "Selection", title: zh ? "选中文本" : "Selected Text", url: nil, text: selected)
+                    noteBody = try await summarizeWithStrongModel(request: request, snapshot: selectionSnap, generator: generator, locale: locale)
+                } catch {
+                    return Outcome(
+                        status: .failed, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: selected.count, writtenChars: 0,
+                        message: zh ? "选中文本整理失败，请稍后重试。" : "Failed to organize selected text."
+                    )
+                }
+            } else {
+                noteBody = selected
+            }
+            guard !noteBody.isEmpty else {
+                return Outcome(
+                    status: .failed, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: selected.count, writtenChars: 0,
+                    message: zh ? "未能生成可写入备忘录的选区内容。" : "No selected text content to write."
+                )
+            }
+            guard await isStillAuthorized() else {
+                return Outcome(
+                    status: .cancelled, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: selected.count, writtenChars: 0,
+                    message: zh ? "已取消本次保存任务。" : "Cancelled."
+                )
+            }
+            await onStatus?(zh ? "正在将选中文本写入备忘录…" : "Writing selected text to Apple Notes…")
+            let writeResult: WriteResult
+            if let writeNotes {
+                writeResult = await writeNotes(noteBody)
+            } else {
+                writeResult = await writeToAppleNotes(noteBody, onTypingPoint: onTypingPoint, isAuthorized: isExecutionStillAuthorized)
+            }
+            switch writeResult {
+            case let .written(actualChars):
+                return Outcome(
+                    status: .succeeded, succeeded: true, pageTitle: zh ? "选中文本" : "Selected Text", pageURL: nil,
+                    sourceChars: selected.count, writtenChars: actualChars,
+                    message: zh
+                        ? "已将选中文本存入备忘录（实写 \(actualChars) 字）。"
+                        : "Saved selected text to Apple Notes (\(actualChars) chars)."
+                )
+            case .cancelled:
+                return Outcome(
+                    status: .cancelled, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: selected.count, writtenChars: 0,
+                    message: zh ? "已取消写入备忘录，保留你当前的剪贴板内容。" : "Cancelled writing to Apple Notes."
+                )
+            case let .unverified(actualChars):
+                return Outcome(
+                    status: .unverified, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: selected.count, writtenChars: actualChars,
+                    message: zh ? "未核实选中文本是否完整写入备忘录（仅确认新增 \(actualChars) 字），已停止自动重贴。" : "Unverified Notes write for selection."
+                )
+            case let .failed(reason):
+                return Outcome(
+                    status: .failed, succeeded: false, pageTitle: "", pageURL: nil, sourceChars: selected.count, writtenChars: 0,
+                    message: zh ? "未能将选中文本写入备忘录（\(reason)）。" : "Failed to save selected text to Notes (\(reason))."
+                )
+            }
         }
 
         // 1. 检查当前活跃浏览器是否已在目标网页；若请求明确点名网站而当前页无关，必须先导航并核实最终落地页匹配。

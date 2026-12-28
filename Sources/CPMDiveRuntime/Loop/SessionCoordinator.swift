@@ -319,7 +319,11 @@ public actor SessionCoordinator {
     /// 防止端到端网页调研管道在触发导航子目标时递归重入。
     private var inWebResearchNavigation = false
     /// 供外部快通道（如切水果前置导航开局、网页调研导航）显式豁免多步 Checklist、专用管道重入与完成验收门。
-    private var bypassCompletionVerificationForTurn = false
+    /// 限制跳过范围：仅限专用流程内部的纯导航前置子步骤，绝不允许对普通父任务跳过完成验证。
+    private var bypassCompletionVerificationScope: CompletionVerificationBypassScope = .none
+    private var isCompletionVerificationBypassedForCurrentTurn: Bool {
+        bypassCompletionVerificationScope == .dedicatedPipelineNavigationSubstep
+    }
     /// 独立保存导航子任务的时钟与终态，绝不覆盖外层父任务的 `activeTurnClock` / `lastTurnOutcome`。
     private var webResearchNavClock: TurnClock?
     private var webResearchNavOutcome: SessionTurnOutcome = .noAction
@@ -411,24 +415,23 @@ public actor SessionCoordinator {
     private var recentScreens: [(generation: UInt64, snapshot: AccessibilitySnapshot)] = []
     private var recentScreensKept: Int { configuration.maxStepsPerTurn + 4 }
 
-    /// 对“一直执行 / 玩游戏直到结束”类长程目标，在常规配置下动态放宽单轮步数（80 步）与时长（180 秒），
-    /// 同时保留显式收紧配置（例如测试用的极小步数或短超时）原样不变。
+    /// 统一通过 `TaskExecutionSpec` 计算单轮步数与时长预算，严格区分游戏持续循环、条件查找与普通任务。
     private func effectiveMaxStepsPerTurn(for requestText: String?) -> Int {
-        guard let requestText,
-              configuration.maxStepsPerTurn >= 12,
-              PlannerPromptBuilder.isContinuousUntilGoalRequest(requestText) else {
-            return configuration.maxStepsPerTurn
-        }
-        return max(configuration.maxStepsPerTurn, 80)
+        guard let requestText else { return configuration.maxStepsPerTurn }
+        return TaskExecutionSpec.resolve(
+            for: requestText,
+            baseMaxSteps: configuration.maxStepsPerTurn,
+            baseTurnTimeLimit: configuration.turnTimeLimit
+        ).budget.maxStepsPerTurn
     }
 
     private func effectiveTurnTimeLimit(for requestText: String?) -> Duration {
-        guard let requestText,
-              configuration.turnTimeLimit >= .seconds(60),
-              PlannerPromptBuilder.isContinuousUntilGoalRequest(requestText) else {
-            return configuration.turnTimeLimit
-        }
-        return max(configuration.turnTimeLimit, .seconds(180))
+        guard let requestText else { return configuration.turnTimeLimit }
+        return TaskExecutionSpec.resolve(
+            for: requestText,
+            baseMaxSteps: configuration.maxStepsPerTurn,
+            baseTurnTimeLimit: configuration.turnTimeLimit
+        ).budget.turnTimeLimit
     }
     private var pendingConfirmation: PendingConfirmation?
     /// The last question that ended, and how: an answer that comes late is told from one that was already given.
@@ -904,11 +907,19 @@ public actor SessionCoordinator {
     public func runTurn(
         transcript: Transcript,
         createdItemApplication: AppRef? = nil,
-        bypassCompletionVerification: Bool = false
+        bypassCompletionVerification: Bool = false,
+        verificationBypassScope: CompletionVerificationBypassScope = .none
     ) async {
-        let previousBypass = bypassCompletionVerificationForTurn
-        bypassCompletionVerificationForTurn = bypassCompletionVerification
-        defer { bypassCompletionVerificationForTurn = previousBypass }
+        let previousScope = bypassCompletionVerificationScope
+        // 限制跳过验证范围：仅专用流程纯导航子步骤允许豁免，普通父任务即使误传 bypass=true 也不得跳过验证。
+        if verificationBypassScope == .dedicatedPipelineNavigationSubstep {
+            bypassCompletionVerificationScope = .dedicatedPipelineNavigationSubstep
+        } else if bypassCompletionVerification, TaskExecutionSpec.isDedicatedNavigationSubstep(transcript.text) {
+            bypassCompletionVerificationScope = .dedicatedPipelineNavigationSubstep
+        } else {
+            bypassCompletionVerificationScope = .none
+        }
+        defer { bypassCompletionVerificationScope = previousScope }
         await processIncomingTranscript(transcript, awaitCompletion: true, createdItemApplication: createdItemApplication)
     }
 
@@ -2425,7 +2436,7 @@ public actor SessionCoordinator {
             lastTurnVerificationUnverifiedReason = nil
             lastTurnOutcome = .noAction
         }
-        turnChecklist = (continuedQuestion == nil && !pausesPlayer && !inWebResearchNavigation && !bypassCompletionVerificationForTurn)
+        turnChecklist = (continuedQuestion == nil && !pausesPlayer && !inWebResearchNavigation && !isCompletionVerificationBypassedForCurrentTurn)
             ? GoalChecklist.build(for: transcript.text) : nil
         if let checklist = turnChecklist {
             let zh = transcript.locale.lowercased().hasPrefix("zh")
@@ -2459,7 +2470,7 @@ public actor SessionCoordinator {
         let answeredText = continuedQuestion == nil ? transcript.text : requestText + "\n" + transcript.text
         // 若命中端到端专用管道（网页调研写备忘录 / 受控终端），按其真实状态落盘终态，绝不把失败/取消/未核实记成 completed。
         if !configuration.disableDedicatedPipelines,
-           continuedQuestion == nil, !pausesPlayer, !inWebResearchNavigation, !bypassCompletionVerificationForTurn,
+           continuedQuestion == nil, !pausesPlayer, !inWebResearchNavigation, !isCompletionVerificationBypassedForCurrentTurn,
            let handler = dependencies.webResearchHandler {
             let locale = transcript.locale
             let navTranscriptLocale = locale
@@ -4047,7 +4058,12 @@ public actor SessionCoordinator {
                             if currentObservation?.elementsInvalidated == true, step.origin != .fastPath {
                                 screenChangedSinceAnswer = true
                             }
-                            if PlannerPromptBuilder.isContinuousUntilGoalRequest(transcript.text) {
+                            let stepSpec = TaskExecutionSpec.resolve(
+                                for: transcript.text,
+                                baseMaxSteps: configuration.maxStepsPerTurn,
+                                baseTurnTimeLimit: configuration.turnTimeLimit
+                            )
+                            if stepSpec.continuationMode == .playGameUntilEnd {
                                 if lastStepChangedScreen {
                                     // 画面仍在有效推进时重置打回计数，避免长局游戏被偶发早吐的 done 累计打满上限。
                                     verificationRepairRounds = 0
@@ -4067,6 +4083,17 @@ public actor SessionCoordinator {
                                         diagnose("planner round=\(iteration) continuous key batch reached 2; replanning from fresh screen")
                                         shouldReplan = true
                                     }
+                                }
+                            } else if case let .targetVisible(target) = stepSpec.stopCondition {
+                                if lastStepChangedScreen {
+                                    verificationRepairRounds = 0
+                                } else {
+                                    diagnose("planner round=\(iteration) until-condition step made no change; replanning from fresh screen")
+                                    pendingPlannerNote = PlannerRoundPolicy.joinedNotes(
+                                        pendingPlannerNote,
+                                        "Last action did not change the page and target \"\(target)\" is not visible yet. Try another scroll/navigation method or report the blocker; do NOT treat unrelated buttons like Try again as completion."
+                                    )
+                                    shouldReplan = true
                                 }
                             }
                         case .stopTurnCleanly, .stopTurnLimitReached:
@@ -4420,9 +4447,14 @@ public actor SessionCoordinator {
             }
 
             // 独立完成验收门（Completion Verifier）：在规划器声称 `done` 前先拦截核验，
-            // 防止“刚打开应用/卡在登录窗/没写入内容/游戏未结束”就提前谎报完成。
-            if sawTerminal, untoldRefusal == nil, unrecoveredFailure == nil, executedSteps > 0, !inWebResearchNavigation, !bypassCompletionVerificationForTurn,
-               (turnChecklist != nil || PlannerPromptBuilder.isComplexMultiStepRequest(transcript.text) || PlannerPromptBuilder.isContinuousUntilGoalRequest(transcript.text)) {
+            // 防止“刚打开应用/卡在登录窗/没写入内容/目标不可见/数值未回读/游戏未结束”就提前谎报完成。
+            let verificationSpec = TaskExecutionSpec.resolve(
+                for: transcript.text,
+                baseMaxSteps: configuration.maxStepsPerTurn,
+                baseTurnTimeLimit: configuration.turnTimeLimit
+            )
+            if sawTerminal, untoldRefusal == nil, unrecoveredFailure == nil, executedSteps > 0, !inWebResearchNavigation, !isCompletionVerificationBypassedForCurrentTurn,
+               (turnChecklist != nil || PlannerPromptBuilder.isComplexMultiStepRequest(transcript.text) || verificationSpec.requiresCompletionVerification) {
                 let historyNow = await currentTurnHistory().map { entry -> JournalEntry in
                     var copy = entry
                     copy.scene = turnScenes[entry.stepID]
@@ -4435,7 +4467,8 @@ public actor SessionCoordinator {
                     checklist: turnChecklist,
                     history: historyNow,
                     snapshot: currentObservation?.snapshot,
-                    lastScreenChanged: lastObservedScreenChanged
+                    lastScreenChanged: lastObservedScreenChanged,
+                    spec: verificationSpec
                 )
                 await emitTiming(stage: .verificationFinished, detail: Self.verificationTimingDetail(verdict))
                 if case .verified = verdict,
