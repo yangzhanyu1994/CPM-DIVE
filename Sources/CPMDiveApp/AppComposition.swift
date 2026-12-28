@@ -2258,9 +2258,17 @@ final class AppComposition {
                     let blockReason = await current.lastTurnVerificationBlockReason
                     let unverifiedReason = await current.lastTurnVerificationUnverifiedReason
                     let screenChanged = await current.lastObservedScreenChanged
+                    let fileAudit = await current.lastFileTaskVerificationAudit
                     let answerAfter = await MainActor.run { self?.overlay.currentAnswerText }
                     let answerShown = (answerAfter != nil && !(answerAfter?.isEmpty ?? true) && answerAfter != answerBefore)
-                    ShortcutTrace.log("minicpm tool task=\(taskID) journal=\(added.count) succeeded=\(succeeded.count) yielded=\(watchdogYielded.value) state=\(finalState.rawValue) outcome=\(turnOutcome)")
+                    let activeRevision = await taskRegistry.progress(for: taskID)?.revision ?? 1
+                    ShortcutTrace.log(
+                        "minicpm tool pre-eval task=\(taskID) rev=\(activeRevision) requires_copy=\(taskSpec.fileTaskSpec?.operation == .copy) " +
+                        "entered_verify=\(fileAudit?.enteredVerification ?? false) dest_matched=\(fileAudit?.destinationMatched ?? false) " +
+                        "new_copies=\(fileAudit?.newCopyCount ?? 0) source_preserved=\(fileAudit?.sourcePreserved.map { $0 ? "true" : "false" } ?? "na") " +
+                        "missing=\(fileAudit?.missingConditions.joined(separator: ",") ?? "none") " +
+                        "journal=\(added.count) succeeded=\(succeeded.count) yielded=\(watchdogYielded.value) state=\(finalState.rawValue) outcome=\(turnOutcome)"
+                    )
 
                     let evaluation = MiniCPMToolOutcomeEvaluator.evaluate(
                         taskID: taskID,
@@ -2273,8 +2281,10 @@ final class AppComposition {
                         screenChanged: screenChanged,
                         answerShown: answerShown,
                         isContinuousTask: isContinuous,
-                        taskSpec: taskSpec
+                        taskSpec: taskSpec,
+                        fileVerificationAudit: fileAudit
                     )
+                    ShortcutTrace.log("minicpm tool post-eval task=\(taskID) rev=\(activeRevision) final_status=\(evaluation.status) file_status=\(fileAudit?.finalStatus ?? "na")")
                     if evaluation.countsAsRequestMade {
                         await MainActor.run { self?.requestMade = true }
                     }
@@ -2617,6 +2627,8 @@ final class AppComposition {
         let audioInput = RecordedMiniCPMAudioInput(samples: wav.samples, tailSilenceSeconds: tailSeconds)
         let audioOutput = SilentMiniCPMAudioOutput()
         let recorder = MiniCPMDuplexLiveToolRecorder(origin: testOrigin)
+        let stageTracker = MiniCPMDuplexStageTracker(origin: testOrigin)
+        let buildCommit = env["VERSAILLES_BUILD_COMMIT"] ?? "unknown"
         let router = await makeRouter()
         let currentSession = try? assembly.makeSession(
             router: router,
@@ -2627,6 +2639,14 @@ final class AppComposition {
             disableDedicatedPipelines: executionMode == .general
         )
         await currentSession?.start(monitorVoice: false)
+        let timingMonitorTask: Task<Void, Never>? = currentSession.map { session in
+            Task {
+                let stream = await session.subscribeTiming()
+                for await event in stream {
+                    await stageTracker.observeLoopTiming(event)
+                }
+            }
+        }
 
         let executor = MiniCPMDesktopToolExecutor(
             log: { ShortcutTrace.log($0) },
@@ -2701,27 +2721,56 @@ final class AppComposition {
                     return MiniCPMDesktopTools.encodeJSON(["status": "empty", "message": "test mode page read recorded"])
                 }
             ),
-            runRequestWithTaskID: { request, _ in
+            runRequestWithTaskID: { [assembly] request, taskID in
+                await stageTracker.markToolCallReceived()
+                await stageTracker.markAuthorizationChecked()
                 if dryRun {
                     await recorder.record(callID: "desktop", toolName: MiniCPMDesktopTools.performDesktopRequest, status: "dry_run_recorded", visibleActionExecuted: false)
+                    await stageTracker.markActionReturned()
                     return MiniCPMDesktopTools.encodeJSON(["status": "done", "dry_run": true])
                 }
                 guard let currentSession else {
                     await recorder.record(callID: "desktop", toolName: MiniCPMDesktopTools.performDesktopRequest, status: "unavailable", visibleActionExecuted: false)
+                    await stageTracker.markActionReturned()
                     return MiniCPMDesktopTools.encodeJSON(["status": "failed"])
                 }
+                let effectiveTaskID = (taskID?.isEmpty == false ? taskID! : "live_task")
+                let taskSpec = TaskExecutionSpec.resolve(for: request)
+                let beforeIDs = Set(await assembly.journal.entries().map(\.id))
                 let transcript = MiniCPMDesktopTools.addressedTranscript(request: request, locale: locale)
                 await currentSession.runTurn(transcript: transcript)
+                await stageTracker.markActionReturned()
+                let finalState = await currentSession.state
                 let outcome = await currentSession.lastTurnOutcome
-                let status: String = switch outcome {
-                case .completed, .answered: "done"
-                case .cancelled: "cancelled"
-                case .blocked: "blocked"
-                case .unverified: "unverified"
-                default: "failed"
+                let added = await assembly.journal.entries().filter { !beforeIDs.contains($0.id) }
+                let blockReason = await currentSession.lastTurnVerificationBlockReason
+                let unverifiedReason = await currentSession.lastTurnVerificationUnverifiedReason
+                let screenChanged = await currentSession.lastObservedScreenChanged
+                let fileAudit = await currentSession.lastFileTaskVerificationAudit
+                if let fileReady = await currentSession.lastFileReadyTimestamp {
+                    await stageTracker.markFileReady(at: fileReady)
                 }
-                await recorder.record(callID: "desktop", toolName: MiniCPMDesktopTools.performDesktopRequest, status: status, visibleActionExecuted: status == "done")
-                return MiniCPMDesktopTools.encodeJSON(["status": status])
+                if let fileAudit {
+                    await stageTracker.recordFileAudit(fileAudit)
+                }
+                await stageTracker.markFinalVerification()
+                let evaluation = MiniCPMToolOutcomeEvaluator.evaluate(
+                    taskID: effectiveTaskID,
+                    added: added,
+                    finalState: finalState,
+                    turnOutcome: outcome,
+                    watchdogYielded: false,
+                    verificationBlockReason: blockReason,
+                    verificationUnverifiedReason: unverifiedReason,
+                    screenChanged: screenChanged,
+                    answerShown: false,
+                    isContinuousTask: taskSpec.continuationMode == .playGameUntilEnd,
+                    taskSpec: taskSpec,
+                    fileVerificationAudit: fileAudit
+                )
+                let visibleActionOccurred = !added.filter({ $0.outcome == .success }).isEmpty
+                await recorder.record(callID: effectiveTaskID, toolName: MiniCPMDesktopTools.performDesktopRequest, status: evaluation.status, visibleActionExecuted: visibleActionOccurred)
+                return MiniCPMDesktopTools.encodeJSON(evaluation.payload)
             }
         )
 
@@ -2808,10 +2857,16 @@ final class AppComposition {
         let ackEvents = Array(await realtime.acknowledgedStandaloneEventIDs).sorted()
         let unmatchedAcks = await realtime.unmatchedAcknowledgementCount
         await realtime.stop()
+        timingMonitorTask?.cancel()
         await currentSession?.stop()
         let sessionEvents = await eventCollector.value
         let toolRecords = await recorder.records
-        let firstRealVisibleActionMs = await recorder.firstRealVisibleActionMs
+        let stageTimings = await stageTracker.snapshotTimings()
+        let fileVerificationAudit = await stageTracker.lastFileAudit
+        let recorderFirstVisibleMs = await recorder.firstRealVisibleActionMs
+        let firstRealVisibleActionMs: Int? = dryRun
+            ? nil
+            : (stageTimings.firstObservableChangeMs ?? stageTimings.firstInputDispatchedMs ?? recorderFirstVisibleMs)
         let outputStats = audioOutput.stats()
 
         let firstToolBeginMs = timeline.first { $0.kind == .toolCallBegin }?.relativeMs
@@ -2823,6 +2878,7 @@ final class AppComposition {
         let failedEvent = sessionEvents.first { $0.hasPrefix("failed:") }
 
         let report = MiniCPMDuplexLiveReport(
+            buildCommit: buildCommit,
             mode: settings.mode.rawValue,
             dryRun: dryRun,
             earlyPrepareEnabled: settings.duplexFlags.earlyPrepareEnabled,
@@ -2838,6 +2894,8 @@ final class AppComposition {
             signedCallLeadTimeMs: signedCallLeadTimeMs,
             signedVisibleActionLeadTimeMs: signedVisibleActionLeadTimeMs,
             arrivedBeforeSpeechEnd: arrivedBeforeSpeechEnd,
+            stageTimings: stageTimings,
+            fileVerificationAudit: fileVerificationAudit,
             acknowledgedToolResultIDs: ackTools,
             acknowledgedStandaloneEventIDs: ackEvents,
             unmatchedAcknowledgementCount: unmatchedAcks,
@@ -2889,7 +2947,81 @@ private actor MiniCPMDuplexLiveToolRecorder {
     }
 }
 
+/// 细粒度阶段计时（相对测试起点毫秒数），拆分模型等待与客户端规划/输入/观察/文件就绪/核验耗时。
+private struct MiniCPMDuplexStageTimings: Codable, Sendable {
+    var toolCallReceivedMs: Int?
+    var authorizationCheckedMs: Int?
+    var firstPlannerActionMs: Int?
+    var firstInputDispatchedMs: Int?
+    var firstObservableChangeMs: Int?
+    var actionReturnedMs: Int?
+    var fileReadyMs: Int?
+    var finalVerificationMs: Int?
+}
+
+private actor MiniCPMDuplexStageTracker {
+    private let origin: ContinuousClock.Instant
+    private var timings = MiniCPMDuplexStageTimings()
+    private(set) var lastFileAudit: FileTaskVerificationAudit?
+
+    init(origin: ContinuousClock.Instant) {
+        self.origin = origin
+    }
+
+    private func relMs(_ instant: ContinuousClock.Instant = ContinuousClock.now) -> Int {
+        let elapsed = instant - origin
+        return max(0, Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+    }
+
+    func markToolCallReceived() {
+        if timings.toolCallReceivedMs == nil { timings.toolCallReceivedMs = relMs() }
+    }
+
+    func markAuthorizationChecked() {
+        if timings.authorizationCheckedMs == nil { timings.authorizationCheckedMs = relMs() }
+    }
+
+    func markActionReturned() {
+        timings.actionReturnedMs = relMs()
+    }
+
+    func markFileReady(at instant: ContinuousClock.Instant) {
+        if timings.fileReadyMs == nil { timings.fileReadyMs = relMs(instant) }
+    }
+
+    func markFinalVerification() {
+        if timings.finalVerificationMs == nil { timings.finalVerificationMs = relMs() }
+    }
+
+    func recordFileAudit(_ audit: FileTaskVerificationAudit) {
+        lastFileAudit = audit
+    }
+
+    func observeLoopTiming(_ event: LoopTimingEvent) {
+        let ms = relMs(event.timestamp)
+        switch event.stage {
+        case .gateEvaluated:
+            if timings.authorizationCheckedMs == nil { timings.authorizationCheckedMs = ms }
+        case .firstPlannerLine:
+            if timings.firstPlannerActionMs == nil { timings.firstPlannerActionMs = ms }
+        case .actionStarted:
+            if timings.firstInputDispatchedMs == nil { timings.firstInputDispatchedMs = ms }
+        case .snapshotUpdated, .actionFinished:
+            if timings.firstObservableChangeMs == nil { timings.firstObservableChangeMs = ms }
+        case .verificationFinished:
+            timings.finalVerificationMs = ms
+        default:
+            break
+        }
+    }
+
+    func snapshotTimings() -> MiniCPMDuplexStageTimings {
+        timings
+    }
+}
+
 private struct MiniCPMDuplexLiveReport: Codable, Sendable {
+    var buildCommit: String
     var mode: String
     var dryRun: Bool
     var earlyPrepareEnabled: Bool
@@ -2901,13 +3033,15 @@ private struct MiniCPMDuplexLiveReport: Codable, Sendable {
     var speechEndMs: Int
     var firstToolCallBeginMs: Int?
     var firstToolCallDoneMs: Int?
-    /// 仅当真机实际执行了可见系统动作后才填写；dry_run 或未执行则为 nil（未测）。
+    /// 仅当真机实际执行了可见系统动作后才填写（优先采用首个可观察变化/首次输入派发时间）；dry_run 或未执行则为 nil。
     var firstVisibleActionMs: Int?
     /// 有符号提前量 = speechEndMs - firstToolCallDoneMs（负数表示晚于说完到达）。
     var signedCallLeadTimeMs: Int?
     /// 有符号动作提前量 = speechEndMs - firstVisibleActionMs（负数表示晚于说完动作）。
     var signedVisibleActionLeadTimeMs: Int?
     var arrivedBeforeSpeechEnd: Bool
+    var stageTimings: MiniCPMDuplexStageTimings
+    var fileVerificationAudit: FileTaskVerificationAudit?
     var acknowledgedToolResultIDs: [String]
     var acknowledgedStandaloneEventIDs: [String]
     var unmatchedAcknowledgementCount: Int

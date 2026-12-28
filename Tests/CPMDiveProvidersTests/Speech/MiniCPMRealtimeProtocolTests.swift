@@ -213,6 +213,45 @@ import CPMDiveCore
         #expect(liveCaps.model == "MiniCPM-o-5.5")
         #expect(liveCaps.fcDuplex == true)
         #expect(liveCaps.maxSliceNums == 2)
+
+        // 未知类型与重复事件不会误记为消费回执。
+        let mixedUnknownUnit = """
+        {"type":"response.unit.started","unit_index":8,"tool_events":[{"tool_call_id":"tc_dup","type":"tool_result"},{"tool_call_id":"tc_dup","type":"tool_result"},{"tool_call_id":"tc_unknown","type":"telemetry_heartbeat"}],"standalone_events":[{"event_id":"evt_ok","type":"standalone_event"},{"event_id":"evt_ok","type":"standalone_event"},{"event_id":"evt_bad","type":"debug_trace"}]}
+        """
+        #expect(MiniCPMRealtimeProtocol.decodeUnitConsumedAcks(mixedUnknownUnit) == [
+            .toolResultAck(id: "tc_dup", consumed: true, unitIndex: 8),
+            .standaloneEventAck(id: "evt_ok", consumed: true, unitIndex: 8),
+        ])
+    }
+
+    /// 复审协议核对：decodeToolCall 必须保留任何非 null 的 error 字段存在性（空串、空字典、数字、布尔、数组、嵌套 call.error）。
+    @Test func decodeToolCallPreservesPresenceOfAnyNonNullErrorObject() throws {
+        let cases: [String] = [
+            #"{"type":"response.tool_call.done","tool_call_id":"tc_e1","call":{"name":"read_selected_text","arguments":"{}"},"error":""}"#,
+            #"{"type":"response.tool_call.done","tool_call_id":"tc_e2","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"打开计算器\"}"},"error":{}}"#,
+            #"{"type":"response.tool_call.done","tool_call_id":"tc_e3","call":{"name":"read_selected_text","arguments":"{}"},"error":500}"#,
+            #"{"type":"response.tool_call.done","tool_call_id":"tc_e4","call":{"name":"perform_desktop_request","arguments":"{}"},"error":true}"#,
+            #"{"type":"response.tool_call.done","tool_call_id":"tc_e5","call":{"name":"perform_desktop_request","arguments":"{}"},"error":["invalid"]}"#,
+            #"{"type":"response.tool_call.done","tool_call_id":"tc_e6","call":{"name":"read_selected_text","arguments":"{}","error":{}}}"#,
+        ]
+        for json in cases {
+            let event = try MiniCPMRealtimeProtocol.decodeEvent(json)
+            if case let .toolCallDone(call) = event {
+                let err = try #require(call.errorMessage, "Expected non-nil errorMessage for \(json)")
+                #expect(!err.isEmpty)
+            } else {
+                Issue.record("Expected toolCallDone for \(json), got \(event)")
+            }
+        }
+        // error 为 null 或缺省时正常放行。
+        let okEvent = try MiniCPMRealtimeProtocol.decodeEvent(
+            #"{"type":"response.tool_call.done","tool_call_id":"tc_ok","call":{"name":"perform_desktop_request","arguments":"{}"},"error":null}"#
+        )
+        if case let .toolCallDone(call) = okEvent {
+            #expect(call.errorMessage == nil)
+        } else {
+            Issue.record("Expected toolCallDone for null error")
+        }
     }
 }
 

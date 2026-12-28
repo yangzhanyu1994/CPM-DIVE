@@ -153,6 +153,8 @@ public actor SessionCoordinator {
         public var webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> WebNavigationOutcome) async -> DedicatedTaskResult?)?
         /// 可选的第二级强模型完成验收回调（仅复杂多步任务触发，用于拦截视觉/状态未完成的假 `done`）。
         public var completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)?
+        /// 独立本地文件系统核验器（支持隔离测试目录注入与真实用户授权目录核验）。
+        public var fileTaskVerifier: LocalFileTaskVerifier
 
         public init(
             router: any TurnRouter,
@@ -173,13 +175,15 @@ public actor SessionCoordinator {
             recentRequest: RecentRequest = RecentRequest(),
             measureVoice: (@Sendable (_ words: String, _ times: [UInt64]) async -> MeasuredVoice?)? = nil,
             webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> WebNavigationOutcome) async -> DedicatedTaskResult?)? = nil,
-            completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)? = nil
+            completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)? = nil,
+            fileTaskVerifier: LocalFileTaskVerifier = LocalFileTaskVerifier()
         ) {
             self.router = router
             self.recentRequest = recentRequest
             self.measureVoice = measureVoice
             self.webResearchHandler = webResearchHandler
             self.completionVerifier = completionVerifier
+            self.fileTaskVerifier = fileTaskVerifier
             self.mediaPlayback = mediaPlayback
             self.gate = gate
             self.executor = executor
@@ -314,6 +318,13 @@ public actor SessionCoordinator {
     public private(set) var lastTurnVerificationUnverifiedReason: String?
     /// 最近一轮 `runTurn` 的唯一权威终态，防止出现“成功一步后达上限/失败却被外部评估器报 done”。
     public private(set) var lastTurnOutcome: SessionTurnOutcome = .noAction
+    /// 最近一轮文件任务的脱敏独立核验记录（与界面、语音和工具回复共用同一事实源）。
+    public private(set) var lastFileTaskVerificationAudit: FileTaskVerificationAudit?
+    /// 最近一轮文件任务目标文件首次核验就绪的单调时间戳。
+    public private(set) var lastFileReadyTimestamp: ContinuousClock.Instant?
+    /// 当前回合动作前采集的目标目录与源目录基线（非文件任务为 nil）。
+    private var turnFileBaseline: FileDirectoryBaseline?
+    private var turnFileSpec: FileTaskSpec?
     /// 当前多步任务的可视化子目标状态机（单步普通任务为 nil，零额外开销）。
     private var turnChecklist: GoalChecklist?
     /// 防止端到端网页调研管道在触发导航子目标时递归重入。
@@ -2435,6 +2446,46 @@ public actor SessionCoordinator {
             lastTurnVerificationBlockReason = nil
             lastTurnVerificationUnverifiedReason = nil
             lastTurnOutcome = .noAction
+            lastFileTaskVerificationAudit = nil
+            lastFileReadyTimestamp = nil
+            turnFileBaseline = nil
+            turnFileSpec = nil
+        }
+        // P0 动作前：若为文件任务，先确认目标目录身份/读写权限并采集同名冲突基线；目录不明或无权限直接阻断。
+        if !inWebResearchNavigation,
+           !isCompletionVerificationBypassedForCurrentTurn,
+           continuedQuestion == nil, !pausesPlayer,
+           let parsedFileSpec = TaskExecutionSpec.resolve(
+               for: transcript.text,
+               baseMaxSteps: configuration.maxStepsPerTurn,
+               baseTurnTimeLimit: configuration.turnTimeLimit
+           ).fileTaskSpec {
+            let baseline = dependencies.fileTaskVerifier.captureBaseline(spec: parsedFileSpec)
+            turnFileSpec = parsedFileSpec
+            turnFileBaseline = baseline
+            if baseline.destinationURL == nil || !baseline.destinationExists || !baseline.destinationReadable {
+                let preOutcome = await dependencies.fileTaskVerifier.verifyPostAction(
+                    spec: parsedFileSpec,
+                    baseline: baseline,
+                    taskID: turnID.uuidString,
+                    revision: 1,
+                    settleTimeout: .zero
+                )
+                lastFileTaskVerificationAudit = preOutcome.audit
+                let blockReason: String
+                if case let .blocked(reason, _) = preOutcome {
+                    blockReason = reason
+                } else {
+                    blockReason = "目标目录不明或无访问权限，已停止。"
+                }
+                lastTurnVerificationBlockReason = blockReason
+                diagnose("file pre-action check blocked status=\(preOutcome.audit.finalStatus)")
+                await presentFailure(blockReason, generation: generation)
+                guard canContinueGeneration(generation) else { return }
+                await emitTiming(stage: .turnFinished, turnID: turnID, detail: "blocked")
+                await transition(to: .idle, detail: nil, expectedGeneration: generation)
+                return
+            }
         }
         turnChecklist = (continuedQuestion == nil && !pausesPlayer && !inWebResearchNavigation && !isCompletionVerificationBypassedForCurrentTurn)
             ? GoalChecklist.build(for: transcript.text) : nil
@@ -4476,13 +4527,30 @@ public actor SessionCoordinator {
                 }
                 turnChecklist?.update(history: historyNow, snapshot: currentObservation?.snapshot)
                 await emitTiming(stage: .verificationStarted, detail: "deterministic")
+                var fileVerificationOutcome: FileTaskVerificationOutcome?
+                if let fileSpec = turnFileSpec ?? verificationSpec.fileTaskSpec {
+                    let baseline = turnFileBaseline ?? dependencies.fileTaskVerifier.captureBaseline(spec: fileSpec)
+                    let outcome = await dependencies.fileTaskVerifier.verifyPostAction(
+                        spec: fileSpec,
+                        baseline: baseline,
+                        taskID: activeTurnID?.uuidString ?? "turn",
+                        revision: 1
+                    )
+                    fileVerificationOutcome = outcome
+                    lastFileTaskVerificationAudit = outcome.audit
+                    if case .verified = outcome {
+                        lastFileReadyTimestamp = ContinuousClock.now
+                    }
+                    diagnose("file_verify status=\(outcome.audit.finalStatus) new_copies=\(outcome.audit.newCopyCount) first_fail=\(outcome.audit.firstCheckFailed) missing=\(outcome.audit.missingConditions.joined(separator: ","))")
+                }
                 var verdict = GoalCompletionVerifier.verifyDeterministic(
                     request: transcript.text,
                     checklist: turnChecklist,
                     history: historyNow,
                     snapshot: currentObservation?.snapshot,
                     lastScreenChanged: lastObservedScreenChanged,
-                    spec: verificationSpec
+                    spec: verificationSpec,
+                    fileVerification: fileVerificationOutcome
                 )
                 await emitTiming(stage: .verificationFinished, detail: Self.verificationTimingDetail(verdict))
                 if case .verified = verdict,
@@ -4523,6 +4591,15 @@ public actor SessionCoordinator {
                     } else {
                         diagnose("verifier incomplete after max repairs; reporting honestly")
                         turnChecklist?.markCurrentBlocked()
+                        if turnFileSpec != nil, lastFileTaskVerificationAudit?.finalStatus == "unverified" {
+                            lastTurnVerificationUnverifiedReason = missing
+                            launchDetachedTeardownIfActive(generation: generation)
+                            await presentFailure("未核实：\(missing)", generation: generation)
+                            guard canContinueGeneration(generation) else { return }
+                            await emitTiming(stage: .turnFinished, detail: "unverified")
+                            await transition(to: .idle, detail: nil, expectedGeneration: generation)
+                            return
+                        }
                         lastTurnVerificationBlockReason = missing
                         launchDetachedTeardownIfActive(generation: generation)
                         await presentFailure("任务尚未完全完成：\(missing)", generation: generation)

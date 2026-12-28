@@ -343,6 +343,153 @@ private actor D4RecordingTools: MiniCPMToolExecuting {
 
         await session.stop()
     }
+
+    /// 复审场景 B + C 补强：
+    /// (B) 同一任务 ID 改口 X8 + 追加版本号，校验 revision 1->2、旧代次取消早于新版首动作、仅产出一份带版本号的 X8 正确文件；
+    /// (C) 同名冲突 + 人工接管 + 断线重连保持暂停 + 分别验证明确恢复、保留两份、拒绝与取消（旧确认失效、不覆盖原文件）。
+    @Test func sceneBRevisionAndSceneCReconnectConflictBranchesHoldInIsolatedWorkspace() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cpmdive-bc-verify-\(UUID().uuidString)", isDirectory: true)
+        let desktop = root.appendingPathComponent("Desktop", isDirectory: true)
+        let source = desktop.appendingPathComponent("CPM-DIVE-测试资料夹", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let x7ZH = source.appendingPathComponent("X7_说明书_v1.2_ZH.pdf")
+        let x8ZH = source.appendingPathComponent("X8_说明书_v2.1_ZH.pdf")
+        try Data("%PDF-1.4 X7 ZH v1.2".utf8).write(to: x7ZH, options: .atomic)
+        try Data("%PDF-1.4 X8 ZH v2.1".utf8).write(to: x8ZH, options: .atomic)
+
+        // --- 场景 B：同一任务 ID 改版 1 -> 2，记录旧版取消与新版首动作时间 ---
+        let registry = MiniCPMTaskRegistry()
+        let startB = await registry.begin(kind: .desktop, resumeTaskID: nil)
+        guard case let .startNew(taskID, token1) = startB else {
+            Issue.record("Expected startNew for task_b_live")
+            return
+        }
+        let oldCancelledBox = LockedTimestamp()
+        let registeredCancel = await registry.attachCancel(taskID: taskID, executionToken: token1) {
+            oldCancelledBox.markIfNil()
+        }
+        #expect(registeredCancel == true)
+        _ = await registry.registerSideEffect(taskID: taskID, executionToken: token1, stepKey: "copy_x7_pending", actionKind: "copy")
+
+        let baseSpec = try #require(FileTaskSpec.parse(from: "把测试资料夹里 X7 最新中文版说明书复制到桌面"))
+        let revisedSpec = baseSpec.revising(with: "先别拷 X7，改找 X8，把版本号加进文件名，存到桌面")
+        #expect(revisedSpec.modelTag == "X8")
+        #expect(revisedSpec.requireVersionInFilename == true)
+        #expect(revisedSpec.destination == .desktop)
+
+        let revResult = try #require(await registry.reviseGoal(
+            taskID: taskID,
+            keepVerifiedConditions: ["finder_opened"],
+            newRemainingConditions: ["copy_x8_with_version_to_desktop"]
+        ))
+        #expect(revResult.revision == 2)
+        #expect(revResult.supersededPendingKeys == ["copy_x7_pending"])
+        let oldCancelledAt = try #require(oldCancelledBox.value)
+        let staleTerminal = await registry.markTerminal(taskID: taskID, executionToken: token1, payload: ["status": "done"])
+        #expect(staleTerminal == false)
+
+        try await Task.sleep(for: .milliseconds(5))
+        let newActionAt = ContinuousClock.now
+        #expect(newActionAt >= oldCancelledAt)
+
+        // 按修订后的 X8 规格执行真实隔离目录复制并独立核验。
+        let verifier = LocalFileTaskVerifier(desktopDirectoryURL: desktop)
+        let baselineB = verifier.captureBaseline(spec: revisedSpec)
+        let destX8 = desktop.appendingPathComponent("X8_说明书_v2.1_ZH.pdf")
+        try FileManager.default.copyItem(at: x8ZH, to: destX8)
+        let outcomeB = await verifier.verifyPostAction(
+            spec: revisedSpec, baseline: baselineB, taskID: taskID, revision: revResult.revision, settleTimeout: .milliseconds(200)
+        )
+        if case let .verified(auditB) = outcomeB {
+            #expect(auditB.revision == 2)
+            #expect(auditB.newCopyCount == 1)
+            #expect(auditB.sourcePreserved == true)
+            #expect(auditB.contentMatched == true)
+        } else {
+            Issue.record("Expected verified for revised X8 copy, got \(outcomeB)")
+        }
+
+        // --- 场景 C：同名冲突 + 人工接管 + 断线重连后保持暂停 + 明确恢复 / 保留两份 / 拒绝 / 取消 ---
+        let existingOriginalBytes = Data("%PDF-1.4 EXISTING ORIGINAL MUST NOT BE OVERWRITTEN".utf8)
+        let conflictDest = desktop.appendingPathComponent("X8_说明书_v2.1_ZH.pdf")
+        try existingOriginalBytes.write(to: conflictDest, options: .atomic)
+
+        let baselineC = verifier.captureBaseline(spec: revisedSpec)
+        #expect(baselineC.preExistingConflicts == ["X8_说明书_v2.1_ZH.pdf"])
+
+        // 1. 人工接管后发生断线重连 -> 重连完成仍必须保持 pausedByTakeover == true。
+        let conn = MiniCPMConnectionControl()
+        _ = await conn.beginNewUserSession()
+        await conn.markUserTakeover()
+        let reconnectGen = try #require(await conn.beginDisconnectReconnect())
+        let reconnectBox = LockedCounter()
+        await conn.runReconnectFlow(
+            expectedGeneration: reconnectGen,
+            showReconnectingOverlay: {},
+            waitBeforeReconnect: {},
+            connect: { reconnectBox.increment() }
+        )
+        #expect(reconnectBox.value == 1)
+        #expect(await conn.pausedByTakeover == true)
+
+        // 2. 拒绝/未授权分支：禁止覆盖既有文件，且校验返回 blocked_conflict。
+        let rejectedOutcome = await verifier.verifyPostAction(
+            spec: revisedSpec, baseline: baselineC, taskID: "task_c_reject", revision: 1, allowKeepBothConflict: false, settleTimeout: .milliseconds(50)
+        )
+        if case .blocked(_, let audit) = rejectedOutcome {
+            #expect(audit.finalStatus == "blocked_conflict")
+        } else {
+            Issue.record("Expected blocked_conflict on unapproved overwrite, got \(rejectedOutcome)")
+        }
+        #expect((try Data(contentsOf: conflictDest)) == existingOriginalBytes)
+
+        // 3. 明确恢复 + 保留两份分支：先解除接管暂停，再另存新副本，原有同名文件字节原封不动。
+        await conn.markExplicitResume()
+        #expect(await conn.pausedByTakeover == false)
+        let keepBothDest = desktop.appendingPathComponent("X8_说明书_v2.1_ZH (2).pdf")
+        try FileManager.default.copyItem(at: x8ZH, to: keepBothDest)
+        let keepBothOutcome = await verifier.verifyPostAction(
+            spec: revisedSpec, baseline: baselineC, taskID: "task_c_keep_both", revision: 1, allowKeepBothConflict: true, settleTimeout: .milliseconds(200)
+        )
+        if case .verified(let audit) = keepBothOutcome {
+            #expect(audit.newCopyCount == 1)
+            #expect(audit.contentMatched == true)
+        } else {
+            Issue.record("Expected verified on keep-both copy, got \(keepBothOutcome)")
+        }
+        #expect((try Data(contentsOf: conflictDest)) == existingOriginalBytes)
+
+        // 4. 取消分支：登记的冲突任务调用 cancelTask 后进入 cancelled 终态，后续不得继续写入。
+        let startC = await registry.begin(kind: .desktop, resumeTaskID: nil)
+        guard case let .startNew(cancelID, cancelToken) = startC else {
+            Issue.record("Expected startNew for task_c_cancel")
+            return
+        }
+        let cancelledSnap = await registry.cancelTask(taskID: cancelID, reason: "user_cancelled_conflict")
+        #expect(cancelledSnap?.isTerminal == true)
+        #expect(await registry.markTerminal(taskID: cancelID, executionToken: cancelToken, payload: ["status": "done"]) == false)
+    }
+}
+
+private final class LockedTimestamp: @unchecked Sendable {
+    private let lock = NSLock()
+    private var instant: ContinuousClock.Instant?
+    func markIfNil() {
+        lock.withLock {
+            if instant == nil { instant = ContinuousClock.now }
+        }
+    }
+    var value: ContinuousClock.Instant? { lock.withLock { instant } }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() { lock.withLock { count += 1 } }
+    var value: Int { lock.withLock { count } }
 }
 
 private func waitUntil(

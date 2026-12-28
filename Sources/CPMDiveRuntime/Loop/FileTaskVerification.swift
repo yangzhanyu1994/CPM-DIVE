@@ -1,0 +1,692 @@
+import Foundation
+import CPMDiveCore
+
+/// 文件任务操作类型：复制、移动、重命名与导出各自对应不同的动作后独立核验规则。
+public enum FileTaskOperation: String, Equatable, Hashable, Codable, Sendable {
+    case copy
+    case move
+    case rename
+    case export
+}
+
+/// 文件任务目的地类型（脱敏表示，绝不在日志中泄露个人主目录绝对路径）。
+public enum FileTaskDestination: Equatable, Hashable, Codable, Sendable {
+    case desktop
+    case documents
+    case downloads
+    case explicitRelative(String)
+    case unspecified
+
+    public var redactedLabel: String {
+        switch self {
+        case .desktop: return "desktop"
+        case .documents: return "documents"
+        case .downloads: return "downloads"
+        case .explicitRelative: return "explicit_dir"
+        case .unspecified: return "unspecified"
+        }
+    }
+}
+
+/// 从用户指令提取并跨改口保留的结构化文件任务目标（P0 目标保留）。
+public struct FileTaskSpec: Equatable, Hashable, Codable, Sendable {
+    public var operation: FileTaskOperation
+    public var modelTag: String?
+    public var languageHint: String?
+    public var requireLatestVersion: Bool
+    public var requireVersionInFilename: Bool
+    public var destination: FileTaskDestination
+    public var sourceDirectoryHint: String?
+    public var expectedExtension: String?
+
+    public init(
+        operation: FileTaskOperation,
+        modelTag: String? = nil,
+        languageHint: String? = nil,
+        requireLatestVersion: Bool = false,
+        requireVersionInFilename: Bool = false,
+        destination: FileTaskDestination = .unspecified,
+        sourceDirectoryHint: String? = nil,
+        expectedExtension: String? = nil
+    ) {
+        self.operation = operation
+        self.modelTag = modelTag
+        self.languageHint = languageHint
+        self.requireLatestVersion = requireLatestVersion
+        self.requireVersionInFilename = requireVersionInFilename
+        self.destination = destination
+        self.sourceDirectoryHint = sourceDirectoryHint
+        self.expectedExtension = expectedExtension
+    }
+
+    /// 从自然语言请求提取结构化文件任务要素；不涉及文件复制/移动/重命名/导出时返回 nil。
+    public static func parse(from rawRequest: String) -> FileTaskSpec? {
+        let trimmed = rawRequest.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+
+        // 排除写备忘录/笔记类纯文本编辑任务，避免与文档写入核验冲突。
+        let notesTargets = ["写进备忘录", "写到备忘录", "整理到备忘录", "写入备忘录", "存入备忘录", "into notes"]
+        if notesTargets.contains(where: { lower.contains($0) }) && !lower.contains("文件") && !lower.contains("pdf") {
+            return nil
+        }
+
+        let operation: FileTaskOperation?
+        if containsAny(lower, ["复制", "拷贝", "拷一份", "复制一份", "copy ", "duplicate "]) {
+            operation = .copy
+        } else if containsAny(lower, ["导出", "另存为", "export ", "save as"]) {
+            operation = .export
+        } else if containsAny(lower, ["重命名", "改名为", "改名", "rename "]) {
+            operation = .rename
+        } else if containsAny(lower, ["移动到", "移到", "移至", "搬到", "move to"])
+            && !containsAny(lower, ["废纸篓", "回收站", "trash", "bin"]) {
+            operation = .move
+        } else {
+            operation = nil
+        }
+        guard let operation else { return nil }
+
+        let destination = parseDestination(lower)
+        let modelTag = extractModelTag(from: trimmed)
+        let languageHint = parseLanguageHint(lower)
+        let requireLatest = containsAny(lower, ["最新", "新版", "latest", "newest"])
+        let requireVersionInName = containsAny(lower, ["版本号加进文件名", "加进文件名", "加上版本号", "再加上版本号", "带版本号", "include version"])
+        let sourceHint = parseSourceHint(trimmed)
+        let expectedExt: String? = lower.contains("pdf") ? "pdf" : nil
+
+        return FileTaskSpec(
+            operation: operation,
+            modelTag: modelTag,
+            languageHint: languageHint,
+            requireLatestVersion: requireLatest,
+            requireVersionInFilename: requireVersionInName,
+            destination: destination,
+            sourceDirectoryHint: sourceHint,
+            expectedExtension: expectedExt
+        )
+    }
+
+    /// 用户改口或追加条件（如“改找 X8”“再加上版本号”“存到桌面”）时保留所有未被覆写的既有约束。
+    public func revising(with amendment: String) -> FileTaskSpec {
+        let lower = amendment.lowercased()
+        var copy = self
+        if let newModel = Self.extractModelTag(from: amendment) {
+            copy.modelTag = newModel
+        }
+        if let newLang = Self.parseLanguageHint(lower) {
+            copy.languageHint = newLang
+        }
+        let newDest = Self.parseDestination(lower)
+        if newDest != .unspecified {
+            copy.destination = newDest
+        }
+        if Self.containsAny(lower, ["最新", "新版", "latest", "newest"]) {
+            copy.requireLatestVersion = true
+        }
+        if Self.containsAny(lower, ["版本号加进文件名", "加进文件名", "加上版本号", "再加上版本号", "带版本号", "版本号", "include version"]) {
+            copy.requireVersionInFilename = true
+        }
+        if let newSource = Self.parseSourceHint(amendment) {
+            copy.sourceDirectoryHint = newSource
+        }
+        return copy
+    }
+
+    private static func parseDestination(_ lower: String) -> FileTaskDestination {
+        if containsAny(lower, ["到桌面", "存桌面", "放桌面", "在桌面", "桌面", "to desktop", "on desktop", "desktop"]) {
+            return .desktop
+        }
+        if containsAny(lower, ["文档目录", "到文档", "文稿", "documents"]) {
+            return .documents
+        }
+        if containsAny(lower, ["下载目录", "到下载", "downloads"]) {
+            return .downloads
+        }
+        return .unspecified
+    }
+
+    private static func parseLanguageHint(_ lower: String) -> String? {
+        if containsAny(lower, ["中文", "简体", "汉语", "chinese", "zh"]) {
+            return "zh"
+        }
+        if containsAny(lower, ["英文", "英语", "english"]) {
+            return "en"
+        }
+        return nil
+    }
+
+    private static func parseSourceHint(_ text: String) -> String? {
+        if text.contains("CPM-DIVE-测试资料夹") { return "CPM-DIVE-测试资料夹" }
+        if text.contains("测试资料夹") { return "CPM-DIVE-测试资料夹" }
+        return nil
+    }
+
+    /// 提取型号标签（如 X7、X8、M3、D200i），正确处理“先别拷 X7，改找 X8”等改口句式，排除被否定修饰的旧型号。
+    private static func extractModelTag(from text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #"\b([A-Za-z]{1,2}\d{1,4}[A-Za-z]?)\b"#) else {
+            return nil
+        }
+        // 1. 若句中出现明确改口转向词（改找/改成/改为/换成/换找），优先从转向词之后提取新目标型号。
+        for pivot in ["改找", "改为", "改成", "换成", "换找", "change to", "switch to", "instead of"] {
+            if let pivotRange = text.range(of: pivot, options: [.caseInsensitive, .backwards]) {
+                let tail = String(text[pivotRange.upperBound...])
+                if let tag = firstNonNegatedModelTag(in: tail, regex: regex) {
+                    return tag
+                }
+            }
+        }
+        // 2. 否则跳过前面紧邻否定词（别/不要/不用/不是）的旧型号，取最后一个有效型号。
+        return lastNonNegatedModelTag(in: text, regex: regex)
+    }
+
+    private static func firstNonNegatedModelTag(in text: String, regex: NSRegularExpression) -> String? {
+        nonNegatedModelTags(in: text, regex: regex).first
+    }
+
+    private static func lastNonNegatedModelTag(in text: String, regex: NSRegularExpression) -> String? {
+        nonNegatedModelTags(in: text, regex: regex).last
+    }
+
+    private static func nonNegatedModelTags(in text: String, regex: NSRegularExpression) -> [String] {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        let matches = regex.matches(in: text, range: range)
+        let negationPrefixes = ["别", "不要", "不用", "不是", "勿", "not ", "don't ", "skip "]
+        var tags: [String] = []
+        for match in matches {
+            guard let swiftRange = Range(match.range(at: 1), in: text) else { continue }
+            let token = String(text[swiftRange])
+            let lower = token.lowercased()
+            // 排除版本号本身（如 v1 / v2）作为型号名。
+            if lower.hasPrefix("v") && lower.dropFirst().allSatisfy(\.isNumber) {
+                continue
+            }
+            // 检查紧邻其前 6 个字符内是否包含否定词（且中间没有逗号/句号分句）。
+            let prefixStart = text.index(swiftRange.lowerBound, offsetBy: -6, limitedBy: text.startIndex) ?? text.startIndex
+            let before = String(text[prefixStart..<swiftRange.lowerBound]).lowercased()
+            let clauseTail = before.split(whereSeparator: { "，,。；;！？!?".contains($0) }).last.map(String.init) ?? before
+            if negationPrefixes.contains(where: { clauseTail.contains($0) }) {
+                continue
+            }
+            tags.append(token.uppercased())
+        }
+        return tags
+    }
+
+    private static func containsAny(_ text: String, _ keywords: [String]) -> Bool {
+        keywords.contains { text.contains($0) }
+    }
+}
+
+/// 单个文件的脱敏元数据与内容指纹（64-bit FNV-1a，纯便携零平台依赖）。
+public struct FileEntrySnapshot: Equatable, Hashable, Codable, Sendable {
+    public var fileName: String
+    public var byteSize: Int64
+    public var contentFingerprint: UInt64
+
+    public init(fileName: String, byteSize: Int64, contentFingerprint: UInt64) {
+        self.fileName = fileName
+        self.byteSize = byteSize
+        self.contentFingerprint = contentFingerprint
+    }
+}
+
+/// 动作前采集的目标目录与源目录基线状态。
+public struct FileDirectoryBaseline: Equatable, Sendable {
+    public var destinationLabel: String
+    public var destinationURL: URL?
+    public var destinationExists: Bool
+    public var destinationReadable: Bool
+    public var destinationWritable: Bool
+    public var existingFiles: [String: FileEntrySnapshot]
+    public var sourceDirectoryURL: URL?
+    public var matchingSourceCandidates: [FileEntrySnapshot]
+    public var preExistingConflicts: [String]
+
+    public init(
+        destinationLabel: String,
+        destinationURL: URL?,
+        destinationExists: Bool,
+        destinationReadable: Bool,
+        destinationWritable: Bool,
+        existingFiles: [String: FileEntrySnapshot],
+        sourceDirectoryURL: URL? = nil,
+        matchingSourceCandidates: [FileEntrySnapshot] = [],
+        preExistingConflicts: [String] = []
+    ) {
+        self.destinationLabel = destinationLabel
+        self.destinationURL = destinationURL
+        self.destinationExists = destinationExists
+        self.destinationReadable = destinationReadable
+        self.destinationWritable = destinationWritable
+        self.existingFiles = existingFiles
+        self.sourceDirectoryURL = sourceDirectoryURL
+        self.matchingSourceCandidates = matchingSourceCandidates
+        self.preExistingConflicts = preExistingConflicts
+    }
+}
+
+/// 严格脱敏的文件任务核验判定记录（绝不含用户个人绝对路径或文件内容正文）。
+public struct FileTaskVerificationAudit: Equatable, Hashable, Codable, Sendable {
+    public var taskID: String
+    public var revision: Int
+    public var operation: String
+    public var requiresCopy: Bool
+    public var enteredVerification: Bool
+    public var destinationLabel: String
+    public var destinationMatched: Bool
+    public var destinationPermissionOK: Bool
+    public var existingConflictCount: Int
+    public var newCopyCount: Int
+    public var sourcePreserved: Bool?
+    public var contentMatched: Bool?
+    public var firstCheckFailed: Bool
+    public var missingConditions: [String]
+    public var finalStatus: String
+
+    public init(
+        taskID: String,
+        revision: Int,
+        operation: String,
+        requiresCopy: Bool,
+        enteredVerification: Bool,
+        destinationLabel: String,
+        destinationMatched: Bool,
+        destinationPermissionOK: Bool,
+        existingConflictCount: Int,
+        newCopyCount: Int,
+        sourcePreserved: Bool?,
+        contentMatched: Bool?,
+        firstCheckFailed: Bool,
+        missingConditions: [String],
+        finalStatus: String
+    ) {
+        self.taskID = taskID
+        self.revision = revision
+        self.operation = operation
+        self.requiresCopy = requiresCopy
+        self.enteredVerification = enteredVerification
+        self.destinationLabel = destinationLabel
+        self.destinationMatched = destinationMatched
+        self.destinationPermissionOK = destinationPermissionOK
+        self.existingConflictCount = existingConflictCount
+        self.newCopyCount = newCopyCount
+        self.sourcePreserved = sourcePreserved
+        self.contentMatched = contentMatched
+        self.firstCheckFailed = firstCheckFailed
+        self.missingConditions = missingConditions
+        self.finalStatus = finalStatus
+    }
+}
+
+/// 文件任务独立核验终态。
+public enum FileTaskVerificationOutcome: Equatable, Sendable {
+    case verified(audit: FileTaskVerificationAudit)
+    case unverified(missing: String, audit: FileTaskVerificationAudit)
+    case blocked(reason: String, audit: FileTaskVerificationAudit)
+
+    public var audit: FileTaskVerificationAudit {
+        switch self {
+        case let .verified(audit), let .unverified(_, audit), let .blocked(_, audit):
+            return audit
+        }
+    }
+}
+
+/// 本地文件系统独立核验器（便携纯 Foundation，支持隔离测试目录注入与真实用户授权目录核验）。
+public struct LocalFileTaskVerifier: Sendable {
+    public var desktopDirectoryURL: URL
+    public var documentsDirectoryURL: URL
+    public var downloadsDirectoryURL: URL
+
+    public init(
+        desktopDirectoryURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Desktop", isDirectory: true),
+        documentsDirectoryURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents", isDirectory: true),
+        downloadsDirectoryURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+    ) {
+        self.desktopDirectoryURL = desktopDirectoryURL
+        self.documentsDirectoryURL = documentsDirectoryURL
+        self.downloadsDirectoryURL = downloadsDirectoryURL
+    }
+
+    /// P0 动作前：确认目标目录身份与权限、记录已有文件与同名冲突，以及源目录候选文件。
+    public func captureBaseline(
+        spec: FileTaskSpec,
+        destinationOverrideURL: URL? = nil,
+        sourceOverrideURL: URL? = nil
+    ) -> FileDirectoryBaseline {
+        let fm = FileManager.default
+        let destURL: URL?
+        if let destinationOverrideURL {
+            destURL = destinationOverrideURL
+        } else {
+            switch spec.destination {
+            case .desktop: destURL = desktopDirectoryURL
+            case .documents: destURL = documentsDirectoryURL
+            case .downloads: destURL = downloadsDirectoryURL
+            case let .explicitRelative(rel):
+                destURL = desktopDirectoryURL.appendingPathComponent(rel, isDirectory: true)
+            case .unspecified:
+                destURL = nil
+            }
+        }
+
+        var exists = false
+        var readable = false
+        var writable = false
+        var existing: [String: FileEntrySnapshot] = [:]
+        if let destURL {
+            var isDir: ObjCBool = false
+            exists = fm.fileExists(atPath: destURL.path, isDirectory: &isDir) && isDir.boolValue
+            readable = exists && fm.isReadableFile(atPath: destURL.path)
+            writable = exists && fm.isWritableFile(atPath: destURL.path)
+            if readable {
+                existing = Self.snapshotDirectory(destURL, fileManager: fm)
+            }
+        }
+
+        let resolvedSourceURL: URL?
+        if let sourceOverrideURL {
+            resolvedSourceURL = sourceOverrideURL
+        } else if let hint = spec.sourceDirectoryHint {
+            let candidate = desktopDirectoryURL.appendingPathComponent(hint, isDirectory: true)
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue {
+                resolvedSourceURL = candidate
+            } else {
+                resolvedSourceURL = nil
+            }
+        } else {
+            resolvedSourceURL = nil
+        }
+
+        var sourceCandidates: [FileEntrySnapshot] = []
+        if let resolvedSourceURL, fm.isReadableFile(atPath: resolvedSourceURL.path) {
+            let sourceFiles = Self.snapshotDirectory(resolvedSourceURL, fileManager: fm)
+            sourceCandidates = sourceFiles.values
+                .filter { Self.matchesSpec($0.fileName, spec: spec, ignoreVersionInName: true) }
+                .sorted { Self.compareVersionDescending($0.fileName, $1.fileName) }
+        }
+
+        let conflicts: [String]
+        if let expectedSource = sourceCandidates.first {
+            conflicts = existing.keys.filter { $0.caseInsensitiveCompare(expectedSource.fileName) == .orderedSame }
+        } else {
+            conflicts = existing.keys.filter { Self.matchesSpec($0, spec: spec, ignoreVersionInName: false) }
+        }
+
+        return FileDirectoryBaseline(
+            destinationLabel: spec.destination.redactedLabel,
+            destinationURL: destURL,
+            destinationExists: exists,
+            destinationReadable: readable,
+            destinationWritable: writable,
+            existingFiles: existing,
+            sourceDirectoryURL: resolvedSourceURL,
+            matchingSourceCandidates: sourceCandidates,
+            preExistingConflicts: conflicts.sorted()
+        )
+    }
+
+    /// P0 动作后：限时等待写入稳定，重新读取目标位置并独立核实名称、份数、字节内容与源文件保留情况。
+    public func verifyPostAction(
+        spec: FileTaskSpec,
+        baseline: FileDirectoryBaseline,
+        taskID: String,
+        revision: Int,
+        allowKeepBothConflict: Bool = false,
+        settleTimeout: Duration = .milliseconds(1_200)
+    ) async -> FileTaskVerificationOutcome {
+        guard let destURL = baseline.destinationURL else {
+            let audit = FileTaskVerificationAudit(
+                taskID: taskID, revision: revision, operation: spec.operation.rawValue,
+                requiresCopy: spec.operation == .copy, enteredVerification: true,
+                destinationLabel: baseline.destinationLabel, destinationMatched: false,
+                destinationPermissionOK: false, existingConflictCount: 0, newCopyCount: 0,
+                sourcePreserved: nil, contentMatched: nil, firstCheckFailed: true,
+                missingConditions: ["unknown_destination_directory"], finalStatus: "blocked_unknown_destination"
+            )
+            return .blocked(reason: "目标目录不明确，已停止并返回未完成。", audit: audit)
+        }
+        guard baseline.destinationExists && baseline.destinationReadable else {
+            let audit = FileTaskVerificationAudit(
+                taskID: taskID, revision: revision, operation: spec.operation.rawValue,
+                requiresCopy: spec.operation == .copy, enteredVerification: true,
+                destinationLabel: baseline.destinationLabel, destinationMatched: false,
+                destinationPermissionOK: false, existingConflictCount: baseline.preExistingConflicts.count, newCopyCount: 0,
+                sourcePreserved: nil, contentMatched: nil, firstCheckFailed: true,
+                missingConditions: ["destination_unreadable_or_missing"], finalStatus: "blocked_permission"
+            )
+            return .blocked(reason: "目标目录不存在或无读取权限，无法核验文件结果。", audit: audit)
+        }
+
+        // 未经明确许可的同名冲突保护：动作前已存在同名文件且无当前版本许可时禁止覆写。
+        if !baseline.preExistingConflicts.isEmpty && !allowKeepBothConflict {
+            let currentNow = Self.snapshotDirectory(destURL, fileManager: .default)
+            let newlyAdded = Self.newOrChangedFiles(before: baseline.existingFiles, after: currentNow)
+            let overwroteExisting = baseline.preExistingConflicts.contains { name in
+                guard let old = baseline.existingFiles[name], let cur = currentNow[name] else { return false }
+                return old.contentFingerprint != cur.contentFingerprint || old.byteSize != cur.byteSize
+            }
+            if overwroteExisting || newlyAdded.isEmpty {
+                let audit = FileTaskVerificationAudit(
+                    taskID: taskID, revision: revision, operation: spec.operation.rawValue,
+                    requiresCopy: spec.operation == .copy, enteredVerification: true,
+                    destinationLabel: baseline.destinationLabel, destinationMatched: true,
+                    destinationPermissionOK: true, existingConflictCount: baseline.preExistingConflicts.count,
+                    newCopyCount: newlyAdded.count, sourcePreserved: nil, contentMatched: nil,
+                    firstCheckFailed: true,
+                    missingConditions: ["unconfirmed_duplicate_filename_conflict"],
+                    finalStatus: "blocked_conflict"
+                )
+                return .blocked(reason: "目标目录已有同名文件，未经当前版本确认禁止覆盖。", audit: audit)
+            }
+        }
+
+        // 限时等待写入稳定并保留首检结果（首检失败不回填为首次通过）。
+        let fm = FileManager.default
+        let deadline = ContinuousClock.now + settleTimeout
+        var firstCheckFailed = false
+        var attempt = 0
+        var lastOutcome: FileTaskVerificationOutcome?
+
+        while true {
+            attempt += 1
+            let currentDest = Self.snapshotDirectory(destURL, fileManager: fm)
+            let currentSource = baseline.sourceDirectoryURL.map { Self.snapshotDirectory($0, fileManager: fm) }
+            let outcome = Self.evaluateSinglePass(
+                spec: spec,
+                baseline: baseline,
+                currentDest: currentDest,
+                currentSource: currentSource,
+                taskID: taskID,
+                revision: revision,
+                firstCheckFailed: firstCheckFailed
+            )
+            if case .verified = outcome {
+                return outcome
+            }
+            if attempt == 1 {
+                firstCheckFailed = true
+            }
+            lastOutcome = outcome
+            if ContinuousClock.now >= deadline || Task.isCancelled {
+                return lastOutcome ?? outcome
+            }
+            try? await Task.sleep(for: .milliseconds(120))
+        }
+    }
+
+    private static func evaluateSinglePass(
+        spec: FileTaskSpec,
+        baseline: FileDirectoryBaseline,
+        currentDest: [String: FileEntrySnapshot],
+        currentSource: [String: FileEntrySnapshot]?,
+        taskID: String,
+        revision: Int,
+        firstCheckFailed: Bool
+    ) -> FileTaskVerificationOutcome {
+        let added = newOrChangedFiles(before: baseline.existingFiles, after: currentDest)
+        let matchingNew = added.filter { matchesSpec($0.fileName, spec: spec, ignoreVersionInName: false) }
+        var missing: [String] = []
+
+        if added.isEmpty {
+            missing.append("no_new_file_in_destination")
+        } else if matchingNew.isEmpty {
+            missing.append("target_file_constraints_mismatch")
+        } else if matchingNew.count > 1 {
+            missing.append("multiple_matching_files_created")
+        }
+
+        var sourcePreserved: Bool? = nil
+        var contentMatched: Bool? = nil
+        if let expectedSource = baseline.matchingSourceCandidates.first {
+            if let currentSource {
+                let stillThere = currentSource[expectedSource.fileName] != nil
+                sourcePreserved = stillThere
+                if spec.operation == .copy && !stillThere {
+                    missing.append("source_moved_instead_of_copied")
+                } else if spec.operation == .move && stillThere {
+                    missing.append("source_not_moved")
+                }
+            }
+            if let created = matchingNew.first {
+                let sameContent = (created.byteSize == expectedSource.byteSize
+                    && created.contentFingerprint == expectedSource.contentFingerprint
+                    && created.byteSize > 0)
+                contentMatched = sameContent
+                if !sameContent {
+                    missing.append("file_content_mismatch_with_source")
+                }
+            }
+        } else if let created = matchingNew.first, created.byteSize <= 0 {
+            contentMatched = false
+            missing.append("empty_target_file")
+        }
+
+        let passed = missing.isEmpty && matchingNew.count == 1
+        let audit = FileTaskVerificationAudit(
+            taskID: taskID,
+            revision: revision,
+            operation: spec.operation.rawValue,
+            requiresCopy: spec.operation == .copy,
+            enteredVerification: true,
+            destinationLabel: baseline.destinationLabel,
+            destinationMatched: true,
+            destinationPermissionOK: true,
+            existingConflictCount: baseline.preExistingConflicts.count,
+            newCopyCount: matchingNew.count,
+            sourcePreserved: sourcePreserved,
+            contentMatched: contentMatched,
+            firstCheckFailed: firstCheckFailed,
+            missingConditions: missing,
+            finalStatus: passed ? "verified" : "unverified"
+        )
+        if passed {
+            return .verified(audit: audit)
+        }
+        let readableMissing = missing.joined(separator: ",")
+        return .unverified(
+            missing: "目标目录(\(baseline.destinationLabel))尚未独立核实到符合条件的文件结果（缺失：\(readableMissing)）。仅打开访达或按键不足以证明复制/保存完成。",
+            audit: audit
+        )
+    }
+
+    private static func newOrChangedFiles(
+        before: [String: FileEntrySnapshot],
+        after: [String: FileEntrySnapshot]
+    ) -> [FileEntrySnapshot] {
+        var result: [FileEntrySnapshot] = []
+        for (name, cur) in after {
+            if let prev = before[name] {
+                if prev.byteSize != cur.byteSize || prev.contentFingerprint != cur.contentFingerprint {
+                    result.append(cur)
+                }
+            } else {
+                result.append(cur)
+            }
+        }
+        return result.sorted { $0.fileName < $1.fileName }
+    }
+
+    private static func matchesSpec(_ fileName: String, spec: FileTaskSpec, ignoreVersionInName: Bool) -> Bool {
+        let lower = fileName.lowercased()
+        if lower.hasPrefix(".") { return false }
+        if let ext = spec.expectedExtension, !lower.hasSuffix(".\(ext.lowercased())") {
+            return false
+        }
+        if let model = spec.modelTag?.lowercased(), !lower.contains(model) {
+            return false
+        }
+        if let lang = spec.languageHint {
+            if lang == "zh" {
+                let isClearlyEnglishOnly = lower.contains("_en") || lower.contains("-en") || lower.contains("english")
+                if isClearlyEnglishOnly { return false }
+            } else if lang == "en" {
+                let isClearlyChinese = lower.contains("_zh") || lower.contains("-zh") || lower.contains("中文") || lower.contains("说明书")
+                if isClearlyChinese { return false }
+            }
+        }
+        if !ignoreVersionInName && spec.requireVersionInFilename {
+            guard let regex = try? NSRegularExpression(pattern: #"v\d+(\.\d+)?"#, options: [.caseInsensitive]) else {
+                return false
+            }
+            let range = NSRange(fileName.startIndex..<fileName.endIndex, in: fileName)
+            if regex.firstMatch(in: fileName, range: range) == nil {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func compareVersionDescending(_ lhs: String, _ rhs: String) -> Bool {
+        extractVersionNumber(lhs) > extractVersionNumber(rhs)
+    }
+
+    private static func extractVersionNumber(_ fileName: String) -> Double {
+        guard let regex = try? NSRegularExpression(pattern: #"v(\d+(?:\.\d+)?)"#, options: [.caseInsensitive]) else {
+            return 0
+        }
+        let range = NSRange(fileName.startIndex..<fileName.endIndex, in: fileName)
+        guard let match = regex.firstMatch(in: fileName, range: range),
+              let swiftRange = Range(match.range(at: 1), in: fileName)
+        else { return 0 }
+        return Double(fileName[swiftRange]) ?? 0
+    }
+
+    private static func snapshotDirectory(_ url: URL, fileManager: FileManager) -> [String: FileEntrySnapshot] {
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [:] }
+        var map: [String: FileEntrySnapshot] = [:]
+        for item in urls {
+            guard let values = try? item.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true
+            else { continue }
+            let size = Int64(values.fileSize ?? 0)
+            let fingerprint = fileFingerprint(item, maxBytes: 10 * 1024 * 1024)
+            let name = item.lastPathComponent
+            map[name] = FileEntrySnapshot(fileName: name, byteSize: size, contentFingerprint: fingerprint)
+        }
+        return map
+    }
+
+    /// 64-bit FNV-1a 内容指纹（限制读取上限 10 MB，便携零外部依赖）。
+    private static func fileFingerprint(_ url: URL, maxBytes: Int) -> UInt64 {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return 0 }
+        defer { try? handle.close() }
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        var remaining = maxBytes
+        while remaining > 0 {
+            let chunk = (try? handle.read(upToCount: min(65_536, remaining))) ?? Data()
+            if chunk.isEmpty { break }
+            for byte in chunk {
+                hash ^= UInt64(byte)
+                hash &*= 1_099_511_628_211
+            }
+            remaining -= chunk.count
+        }
+        return hash
+    }
+}

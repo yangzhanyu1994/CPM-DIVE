@@ -542,6 +542,19 @@ public enum MiniCPMRealtimeProtocol: Sendable {
                 if let str = item as? String {
                     appendStandaloneAck(id: str, consumed: true)
                 } else if let dict = item as? [String: Any] {
+                    // 仅接受无 type 或明确为 standalone/event/ack/consumed/result 的记录，未知类型不误记消费。
+                    if let rawType = dict["type"] {
+                        guard let eventType = (rawType as? String)?.lowercased(),
+                              eventType.isEmpty
+                                || eventType.contains("event")
+                                || eventType.contains("standalone")
+                                || eventType.contains("ack")
+                                || eventType.contains("consumed")
+                                || eventType.contains("result")
+                        else {
+                            continue
+                        }
+                    }
                     let id = (dict["event_id"] as? String)
                         ?? (dict["standalone_event_id"] as? String)
                         ?? (dict["id"] as? String)
@@ -656,10 +669,21 @@ public enum MiniCPMRealtimeProtocol: Sendable {
             arguments = "{}"
         }
         var errorMessage: String?
-        if let error = object["error"] as? [String: Any] {
-            errorMessage = (error["message"] as? String) ?? (error["code"] as? String)
-        } else if let error = object["error"] as? String {
-            errorMessage = error
+        let rawErrorCandidate: Any? = (object["error"] != nil && !(object["error"] is NSNull))
+            ? object["error"]
+            : ((call["error"] != nil && !(call["error"] is NSNull)) ? call["error"] : nil)
+        if let rawError = rawErrorCandidate {
+            if let errorDict = rawError as? [String: Any] {
+                let candidate = (errorDict["message"] as? String) ?? (errorDict["code"] as? String)
+                let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                errorMessage = trimmed.isEmpty ? "unspecified_tool_error" : trimmed
+            } else if let errorText = rawError as? String {
+                let trimmed = errorText.trimmingCharacters(in: .whitespacesAndNewlines)
+                errorMessage = trimmed.isEmpty ? "unspecified_tool_error" : trimmed
+            } else {
+                // 未知格式的错误对象（数字、布尔值、数组等）也必须保留错误存在性，确保零执行。
+                errorMessage = "unspecified_tool_error"
+            }
         }
         return MiniCPMToolCall(id: id, name: name, argumentsJSON: arguments, errorMessage: errorMessage)
     }

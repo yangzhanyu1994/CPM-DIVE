@@ -284,6 +284,59 @@ private actor ReviewToolsRecorder: MiniCPMToolExecuting {
         )
         #expect(parsed == .disabled)
     }
+
+    /// 复审 02 + 00：注入空错误/未知格式错误的读取与桌面调用一律零读取零执行；
+    /// 跨会话同号、调用下发、重复与未知类型回执绝不误记为当前会话已消费。
+    @Test func emptyAndUnknownErrorsBlockExecutionAndCrossSessionOrUnknownAcksNeverCountAsConsumed() async throws {
+        let socket = ReviewSocket()
+        socket.enqueue(#"{"type":"session.created","session_id":"sess_err_presence"}"#)
+        let tools = ReviewToolsRecorder()
+        var settings = MiniCPMRealtimeSettings()
+        settings.enabled = true
+        settings.mode = .audio
+
+        let session = MiniCPMRealtimeSession(
+            settings: settings,
+            apiKey: Secret("test-key"),
+            dependencies: .init(
+                audioInput: FakeAudioInput(staysOpen: true),
+                audioOutput: FakeAudioOutput(),
+                tools: tools
+            ),
+            locale: "zh-CN",
+            paceUnits: false,
+            open: { _ in socket }
+        )
+        try await session.start()
+
+        // 1. 注入空字符串错误、空对象错误、数字错误到 read_selected_text 与 perform_desktop_request。
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_err_empty_str","call":{"name":"read_selected_text","arguments":"{}"},"error":""}"#)
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_err_empty_obj","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"打开计算器\"}"},"error":{}}"#)
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_err_num","call":{"name":"read_selected_text","arguments":"{}"},"error":422}"#)
+
+        try await waitUntil {
+            socket.toolResultJSON(for: "tc_err_empty_str")?["status"] as? String == "error"
+                && socket.toolResultJSON(for: "tc_err_empty_obj")?["status"] as? String == "error"
+                && socket.toolResultJSON(for: "tc_err_num")?["status"] as? String == "error"
+        }
+        #expect(await tools.executedCalls.isEmpty)
+        #expect(!socket.sent().joined().contains("SELECTED_SECRET_FIXTURE"))
+
+        // 2. 跨会话遗留同号、调用下发与未知类型均不得计入当前会话消费集合。
+        socket.enqueue(#"{"type":"response.unit.started","unit_index":10,"tool_events":[{"tool_call_id":"tc_from_other_session","type":"tool_result"},{"tool_call_id":"tc_err_empty_str","type":"tool_call"},{"tool_call_id":"tc_err_empty_str","type":"unknown_type"}],"standalone_events":[{"event_id":"evt_from_other_session","type":"standalone_event"},{"event_id":"evt_unknown","type":"heartbeat"}]}"#)
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(await session.acknowledgedToolResultIDs.isEmpty)
+        #expect(await session.acknowledgedStandaloneEventIDs.isEmpty)
+        #expect(await session.unmatchedAcknowledgementCount == 2)
+
+        // 3. 真正匹配当前会话已发送结果且重复两次到达时只幂等计为 1 个消费 ID。
+        socket.enqueue(#"{"type":"response.unit.started","unit_index":11,"tool_events":[{"tool_call_id":"tc_err_empty_str","type":"tool_result"}]}"#)
+        socket.enqueue(#"{"type":"response.unit.started","unit_index":12,"tool_events":[{"tool_call_id":"tc_err_empty_str","type":"tool_result"}]}"#)
+        try await waitUntil { await session.acknowledgedToolResultIDs == ["tc_err_empty_str"] }
+        #expect(await session.acknowledgedToolResultIDs.count == 1)
+
+        await session.stop()
+    }
 }
 
 private func waitUntil(

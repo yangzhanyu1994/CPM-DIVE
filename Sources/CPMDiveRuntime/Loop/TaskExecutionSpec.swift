@@ -164,15 +164,15 @@ public struct TaskIntentClassification: Equatable, Hashable, Codable, Sendable {
         let destination: TaskRequestDestination
         if writesToNotes {
             destination = .notes
-        } else if ["保存到", "另存为", "改存到", "导出", "下载到", "save to", "export"].contains(where: { lower.contains($0) }) {
+        } else if ["保存到", "另存为", "改存到", "导出", "下载到", "复制到", "拷贝到", "拷到", "移动到", "移到", "移至", "save to", "export", "copy to", "move to"].contains(where: { lower.contains($0) }) {
             destination = .file
         } else {
             destination = .none
         }
 
         let hasGeneralEditVerb = [
-            "改为", "改成", "修改", "设为", "设置成", "替换", "填入", "输入", "重命名", "改名", "新建", "创建", "导出", "下载", "另存为",
-            "change to", "set to", "resize", "rename", "export", "download", "create ",
+            "改为", "改成", "修改", "设为", "设置成", "替换", "填入", "输入", "重命名", "改名", "新建", "创建", "导出", "下载", "另存为", "复制", "拷贝", "拷一份", "移动",
+            "change to", "set to", "resize", "rename", "export", "download", "create ", "copy ", "move ",
         ].contains { lower.contains($0) }
 
         let isWriteIntent = writesToNotes || hasGenericWrite || hasGeneralEditVerb
@@ -193,6 +193,8 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
     public var stopCondition: TaskStopCondition
     public var budget: TaskExecutionBudget
     public var intent: TaskIntentClassification
+    /// 结构化文件任务目标（非 nil 时强制进入动作前基线与动作后独立文件系统核验）。
+    public var fileTaskSpec: FileTaskSpec?
 
     public init(
         goal: String,
@@ -200,7 +202,8 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
         allowedOperations: TaskAllowedOperations,
         stopCondition: TaskStopCondition,
         budget: TaskExecutionBudget,
-        intent: TaskIntentClassification
+        intent: TaskIntentClassification,
+        fileTaskSpec: FileTaskSpec? = nil
     ) {
         self.goal = goal
         self.continuationMode = continuationMode
@@ -208,6 +211,7 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
         self.stopCondition = stopCondition
         self.budget = budget
         self.intent = intent
+        self.fileTaskSpec = fileTaskSpec
     }
 
     /// 是否允许在画面持续变化时重复执行同类按键/滚动操作（适用于持续查找与游戏，不适用于普通一次性操作）。
@@ -217,6 +221,7 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
 
     /// 是否必须进入完成验收门。
     public var requiresCompletionVerification: Bool {
+        if fileTaskSpec != nil { return true }
         if stopCondition != .goalCompleted { return true }
         if continuationMode != .standard { return true }
         if intent.isWriteIntent { return true }
@@ -239,7 +244,14 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
     ) -> TaskExecutionSpec {
         let trimmed = requestText.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
-        let intent = TaskIntentClassification.analyze(trimmed)
+        var intent = TaskIntentClassification.analyze(trimmed)
+        let fileTaskSpec = FileTaskSpec.parse(from: trimmed)
+        if fileTaskSpec != nil {
+            intent.isWriteIntent = true
+            if intent.destination == .none {
+                intent.destination = .file
+            }
+        }
 
         // 内部“仅打开/开局但不玩”的导航子回合绝不进入持续游戏或放宽预算。
         if isDedicatedNavigationSubstep(trimmed) {
@@ -329,7 +341,8 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
                 turnTimeLimit: baseTurnTimeLimit,
                 realtimeWatchdogSeconds: 35
             ),
-            intent: intent
+            intent: intent,
+            fileTaskSpec: fileTaskSpec
         )
     }
 

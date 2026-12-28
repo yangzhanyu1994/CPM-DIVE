@@ -16,6 +16,7 @@ public struct GoalChecklistItem: Equatable, Sendable {
         case createItem
         case collectOrSearch
         case writeContent
+        case fileOperation
         case deleteTarget
         case continuousLoop
         case genericClause
@@ -88,12 +89,15 @@ public struct GoalChecklist: Equatable, Sendable {
         if hasWrite {
             items.append(GoalChecklistItem(title: "写入完整内容", kind: .writeContent))
         }
+        if spec.fileTaskSpec != nil {
+            items.append(GoalChecklistItem(title: "独立核验目标文件结果", kind: .fileOperation))
+        }
         if hasDelete {
             items.append(GoalChecklistItem(title: "删除目标项", kind: .deleteTarget))
         }
 
-        // 若语义阶段不足 2 项，再尝试按连接词切分通用复合子句（如“先……然后……”）。
-        if items.count < 2 {
+        // 若语义阶段不足 2 项且非文件任务，再尝试按连接词切分通用复合子句（如“先……然后……”）。
+        if items.count < 2 && spec.fileTaskSpec == nil {
             let clauses = splitCompoundClauses(trimmed)
             if clauses.count >= 2 {
                 items = clauses.prefix(4).map { clause in
@@ -102,7 +106,7 @@ public struct GoalChecklist: Equatable, Sendable {
             }
         }
 
-        guard items.count >= 2 else { return nil }
+        guard items.count >= 2 || spec.fileTaskSpec != nil else { return nil }
         items[0].status = .inProgress
         return GoalChecklist(items: items)
     }
@@ -148,6 +152,9 @@ public struct GoalChecklist: Equatable, Sendable {
                 if didCreate { items[index].status = .done }
             case .writeContent:
                 if didWrite { items[index].status = .done }
+            case .fileOperation:
+                // 文件任务终态严禁靠 UI 操作步骤数或按键直接标记完成，必须由独立文件系统核验放行。
+                break
             case .deleteTarget:
                 if didDelete { items[index].status = .done }
             case .continuousLoop:
@@ -269,7 +276,8 @@ public enum GoalCompletionVerifier: Sendable {
         history: [JournalEntry],
         snapshot: AccessibilitySnapshot?,
         lastScreenChanged: Bool?,
-        spec overrideSpec: TaskExecutionSpec? = nil
+        spec overrideSpec: TaskExecutionSpec? = nil,
+        fileVerification: FileTaskVerificationOutcome? = nil
     ) -> CompletionVerdict {
         let spec = overrideSpec ?? TaskExecutionSpec.resolve(for: request)
         let lower = request.lowercased()
@@ -330,6 +338,22 @@ public enum GoalCompletionVerifier: Sendable {
             break
         }
 
+        // 2.5 P0 独立文件结果核验：涉及复制/移动/重命名/导出时，必须以独立文件系统核验结果为准，
+        // 绝不把仅打开访达、定位文件或按键当成复制完成。
+        if spec.fileTaskSpec != nil {
+            guard let fileVerification else {
+                return .unverified(reason: "尚未执行独立文件系统核验，禁止提前报告完成。")
+            }
+            switch fileVerification {
+            case .verified:
+                break
+            case let .blocked(reason, _):
+                return .blocked(reason: reason)
+            case let .unverified(missing, _):
+                return .incomplete(missing: missing)
+            }
+        }
+
         // 3. 要求写入/整理内容进备忘录/文档（排除“总结备忘录里的内容”这类只读请求），但从未发生过任何文本写入操作。
         let asksWrite = (spec.intent.isWriteIntent && spec.intent.destination == .notes)
             || containsAny(lower, ["写进", "写到", "写入", "放到备忘录", "存入备忘录", "整理到", "总结到", "write into", "put in notes"])
@@ -364,10 +388,18 @@ public enum GoalCompletionVerifier: Sendable {
             return .incomplete(missing: "仅完成了打开目标应用或页面的子步骤，父任务后续目标尚未完成，请继续执行。")
         }
 
-        // 6. Checklist 中仍有明确未完成子目标。
-        if let checklist, !checklist.remainingItems.isEmpty {
-            let missing = checklist.remainingItems.map(\.title).joined(separator: "、")
-            return .incomplete(missing: "尚有未完成步骤：\(missing)，请继续补齐后再结束。")
+        // 6. Checklist 中仍有明确未完成子目标（若独立文件核验已明确 verified，放行仅剩的 `.fileOperation` 项）。
+        if let checklist {
+            let remaining = checklist.remainingItems.filter { item in
+                if item.kind == .fileOperation, case .verified = fileVerification {
+                    return false
+                }
+                return true
+            }
+            if !remaining.isEmpty {
+                let missing = remaining.map(\.title).joined(separator: "、")
+                return .incomplete(missing: "尚有未完成步骤：\(missing)，请继续补齐后再结束。")
+            }
         }
 
         return .verified
@@ -1317,10 +1349,27 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
         screenChanged: Bool?,
         answerShown: Bool,
         isContinuousTask: Bool,
-        taskSpec: TaskExecutionSpec? = nil
+        taskSpec: TaskExecutionSpec? = nil,
+        fileVerificationAudit: FileTaskVerificationAudit? = nil
     ) -> Evaluation {
         let succeeded = added.filter { $0.outcome == .success }
         let completedSummary = succeeded.map(\.redactedSummary).joined(separator: "; ")
+
+        func attachAudit(_ payload: inout [String: String]) {
+            guard let audit = fileVerificationAudit else { return }
+            payload["file_verification_status"] = audit.finalStatus
+            payload["file_requires_copy"] = audit.requiresCopy ? "true" : "false"
+            payload["file_entered_verification"] = audit.enteredVerification ? "true" : "false"
+            payload["file_destination_matched"] = audit.destinationMatched ? "true" : "false"
+            payload["file_new_copy_count"] = "\(audit.newCopyCount)"
+            payload["file_first_check_failed"] = audit.firstCheckFailed ? "true" : "false"
+            if let sourcePreserved = audit.sourcePreserved {
+                payload["file_source_preserved"] = sourcePreserved ? "true" : "false"
+            }
+            if !audit.missingConditions.isEmpty {
+                payload["file_missing_conditions"] = audit.missingConditions.joined(separator: ",")
+            }
+        }
 
         // 1. 用户主动接管鼠标/键盘/Esc：最高优先级立即刹停。
         if !watchdogYielded, (finalState == .interrupted || turnOutcome == .cancelled) {
@@ -1470,6 +1519,32 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
         }
 
         // 7. 只有协调器明确以 `.completed` 结束且有成功步骤时，才允许返回 `done`。
+        // 统一核验约束：若本次为文件任务，必须已通过独立文件核验（`finalStatus == "verified"`），
+        // 否则绝不允许放行 `done`，保证界面、语音与工具回复受同一核验结果约束。
+        if let audit = fileVerificationAudit, audit.finalStatus != "verified" {
+            let status = audit.finalStatus.hasPrefix("blocked") ? "blocked" : "unverified"
+            var payload: [String: String] = [
+                "task_id": taskID,
+                "status": status,
+                "completed_steps": completedSummary,
+                "message": "Independent file verification did not pass (\(audit.finalStatus)); do NOT claim the task is done.",
+            ]
+            attachAudit(&payload)
+            return Evaluation(status: status, payload: payload, countsAsRequestMade: !succeeded.isEmpty)
+        }
+        if taskSpec?.fileTaskSpec != nil, fileVerificationAudit == nil {
+            return Evaluation(
+                status: "unverified",
+                payload: [
+                    "task_id": taskID,
+                    "status": "unverified",
+                    "completed_steps": completedSummary,
+                    "file_verification_status": "missing_audit",
+                    "message": "File task completed without an independent file verification audit; refusing to report done.",
+                ],
+                countsAsRequestMade: !succeeded.isEmpty
+            )
+        }
         if turnOutcome == .completed, !succeeded.isEmpty {
             var payload: [String: String] = [
                 "task_id": taskID,
@@ -1477,6 +1552,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
                 "screen_changed": screenChanged == false ? "false" : "true",
                 "result": completedSummary,
             ]
+            attachAudit(&payload)
             if screenChanged == false {
                 payload["hint"] = "Screen did NOT change after this action — this direction may be blocked or the board lacks focus. Try a DIFFERENT direction instead of repeating the same key."
             }
