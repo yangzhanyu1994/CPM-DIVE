@@ -605,7 +605,13 @@ private actor RecordingTools: MiniCPMToolExecuting {
         }
         #expect(await tools.calls.isEmpty)
 
-        // 恢复抓帧后清除 visualStale，再测试窗口身份读取失败（nil）时 fail-closed 立即失效缓存。
+        // 恢复抓帧后清除 visualStale；即便窗口身份暂时为 nil，只要本次现拍抓帧成功也绝不误报画面不可用；
+        // 但一旦后续抓帧失败且身份为 nil，仍必须 fail-closed 立即失效旧缓存并阻断视觉动作。
+        screen.setState(fail: false, appID: nil)
+        try await waitUntil {
+            input.deliver(pcmChunk(samples: 16_000, amplitude: 0))
+            return await session.isVisualFrameStale == false
+        }
         screen.setState(fail: false, appID: "com.apple.Notes#未命名#win2")
         try await waitUntil {
             input.deliver(pcmChunk(samples: 16_000, amplitude: 0))

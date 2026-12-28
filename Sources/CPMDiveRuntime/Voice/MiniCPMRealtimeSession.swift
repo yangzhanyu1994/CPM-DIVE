@@ -222,8 +222,9 @@ public actor MiniCPMRealtimeSession {
     private var playbackGeneration: UInt64 = 0
     private var unitIndex = 0
     private var pendingSamples: [Float] = []
-    /// 缓存的最近一张截屏及其采集时间与前台应用身份，避免截图失败时无限复用过期或旧窗口画面。
-    private var lastJPEG: (data: Data, capturedAt: ContinuousClock.Instant, appID: String?)?
+    /// 缓存的最近一张截屏及其采集时间、前台应用身份与单调帧序号，避免截图失败时无限复用过期或旧窗口画面。
+    private var lastJPEG: (data: Data, capturedAt: ContinuousClock.Instant, appID: String?, seq: UInt64)?
+    private var lastJPEGSequence: UInt64 = 0
     /// D3.2 音视解耦：独立单槽位异步取帧任务（限制积压=1，慢截图不拖住音频采集与 1s 发送节奏）。
     private var frameRefreshTask: Task<Void, Never>?
     private var frameRefreshWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
@@ -992,6 +993,7 @@ public actor MiniCPMRealtimeSession {
         }
         let hasFrontIdentityProvider = (dependencies.frontAppID != nil)
         let currentAppID = await dependencies.frontAppID?()
+        let sequenceBeforeCapture = lastJPEGSequence
         let configuration = CaptureConfiguration(
             display: nil,
             maxDimension: 1_024,
@@ -1025,6 +1027,13 @@ public actor MiniCPMRealtimeSession {
         guard running, !Task.isCancelled else { return nil }
         let checkNow = ContinuousClock.now
         if let cached = lastJPEG {
+            // 本次刚刚新拍到的实时屏幕画面直接放行（避免显示桌面或无焦点窗口时误把新帧当成旧缓存丢弃）；
+            // 仅当本次抓帧超时/失败需要复用旧缓存帧时，才严格校验新鲜度与前台窗口身份（fail-closed）。
+            if cached.seq > sequenceBeforeCapture {
+                visualStale = false
+                lastVisualDegradedNotified = false
+                return cached.data
+            }
             let fresh = (checkNow - cached.capturedAt) <= dependencies.frameMaxAge
             let sameApp: Bool
             if hasFrontIdentityProvider {
@@ -1052,7 +1061,8 @@ public actor MiniCPMRealtimeSession {
         frameRefreshTask = nil
         if running, case let .success(captured) = result,
            captured.image.mimeType == "image/jpeg", !captured.image.data.isEmpty {
-            lastJPEG = (data: captured.image.data, capturedAt: .now, appID: appID)
+            lastJPEGSequence &+= 1
+            lastJPEG = (data: captured.image.data, capturedAt: .now, appID: appID, seq: lastJPEGSequence)
             visualStale = false
             lastVisualDegradedNotified = false
         }

@@ -2345,8 +2345,14 @@ final class AppComposition {
                                 let axApp = AXUIElementCreateApplication(front.processIdentifier)
                                 AXUIElementSetMessagingTimeout(axApp, 0.08)
                                 var winRef: CFTypeRef?
-                                guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+                                let winErr = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef)
+                                guard winErr == .success,
                                       let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else {
+                                    // 显示桌面或应用当前无打开窗口时，kAXFocusedWindowAttribute 会返回 noValue/attributeUnsupported，
+                                    // 这属于正常无窗状态而非读取失败；仅权限禁用或通信中断时返回 nil（fail-closed）。
+                                    if winErr == .noValue || winErr == .attributeUnsupported || winErr == .failure {
+                                        return "\(appKey)#no-window"
+                                    }
                                     return nil
                                 }
                                 let win = unsafeDowncast(winRef, to: AXUIElement.self)
