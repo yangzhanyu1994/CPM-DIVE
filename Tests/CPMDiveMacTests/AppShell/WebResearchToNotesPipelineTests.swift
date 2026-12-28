@@ -986,4 +986,44 @@ struct WebResearchToNotesPipelineTests {
         #expect(OpenWindowAfter.follows(madeRequest: false, isTest: false, endedByThePerson: false) == false)
         #expect(OpenWindowAfter.follows(madeRequest: true, isTest: false, endedByThePerson: true) == false)
     }
+
+    @Test func pr08ChunkedPasteReadbackAndScrollWaitStopImmediatelyOnReadyOrCancel() async {
+        // 1. 粘贴回读：第 1 段（20ms）已读到预期内容 -> 立即返回 .inserted，不再空等剩余 60ms。
+        var sleptSlices = 0
+        let fast = AXTextInserter.pollPasteReadback(
+            totalBudgetMilliseconds: 80,
+            sliceMilliseconds: 20,
+            isCancelled: { false },
+            sleepSlice: { _ in sleptSlices += 1 },
+            readValue: { "hello" },
+            evaluate: { $0 == "hello" ? .inserted : .unverified }
+        )
+        #expect(fast.result == .inserted)
+        #expect(fast.slicesWaited == 1)
+        #expect(sleptSlices == 1)
+
+        // 2. 粘贴回读：中途失焦/取消 -> 立即停止，不跑满 4 段。
+        var cancelSlices = 0
+        let cancelled = AXTextInserter.pollPasteReadback(
+            totalBudgetMilliseconds: 80,
+            sliceMilliseconds: 20,
+            isCancelled: { cancelSlices >= 1 },
+            sleepSlice: { _ in cancelSlices += 1 },
+            readValue: { "old" },
+            evaluate: { _ in .unverified }
+        )
+        #expect(cancelled.result == .failed)
+        #expect(cancelSlices == 1)
+
+        // 3. 滚屏后可取消小段等待：撤销授权在第 2 段即退出，不白等整段 380ms。
+        let lock = OSAllocatedUnfairLock(initialState: 0)
+        let ok = await AXPageContentReader.waitCancellable(
+            totalMilliseconds: 380,
+            sliceMilliseconds: 40,
+            isAuthorized: { lock.withLock { $0 < 2 } },
+            sleepSlice: { _ in lock.withLock { $0 += 1 } }
+        )
+        #expect(ok == false)
+        #expect(lock.withLock { $0 } == 2)
+    }
 }

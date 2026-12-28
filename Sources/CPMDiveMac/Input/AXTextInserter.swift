@@ -214,6 +214,42 @@ public final class AXTextInserter: TextInserter, Sendable {
         return Point(x: Double(origin.x + min(size.width * 0.5, 160)), y: Double(origin.y + min(size.height * 0.5, 60)))
     }
 
+    /// 是否启用分片可取消粘贴回读等待（08.1）；关闭可一键回退原始固定 80ms 等待策略。
+    public static let chunkedPasteReadbackEnabled = true
+
+    /// 将粘贴后的 80ms 阻塞等待拆成可取消的小段：每段校验取消与焦点，提前读到预期内容即立刻返回，消除空等。
+    public static func pollPasteReadback(
+        totalBudgetMilliseconds: Int = 80,
+        sliceMilliseconds: Int = 20,
+        isCancelled: () -> Bool,
+        sleepSlice: (Int) -> Void = { ms in usleep(useconds_t(max(1, ms) * 1_000)) },
+        readValue: () -> String?,
+        evaluate: (String) -> DirectInsertResult
+    ) -> (result: DirectInsertResult, slicesWaited: Int) {
+        let slice = max(5, sliceMilliseconds)
+        let maxSlices = max(1, (totalBudgetMilliseconds + slice - 1) / slice)
+        var lastResult: DirectInsertResult = .unverified
+        for step in 1...maxSlices {
+            if isCancelled() {
+                return (.failed, step - 1)
+            }
+            sleepSlice(slice)
+            if isCancelled() {
+                return (.failed, step)
+            }
+            guard let afterValue = readValue() else {
+                lastResult = .unverified
+                continue
+            }
+            let verdict = evaluate(afterValue)
+            lastResult = verdict
+            if verdict == .inserted {
+                return (.inserted, step)
+            }
+        }
+        return (lastResult, maxSlices)
+    }
+
     /// Reads the currently selected text in the frontmost external application, if any.
     /// Never reads password fields, password managers, or Versailles itself, and caps length for prompt safety.
     public static func readSelectedTextInFrontApp(maxCharacters: Int = 4_000) -> String? {
@@ -441,20 +477,40 @@ public final class AXTextInserter: TextInserter, Sendable {
         vUp.setIntegerValueField(.eventSourceUserData, value: CGInputMapping.defaultAgentEventTag)
         vDown.post(tap: .cghidEventTap)
         vUp.post(tap: .cghidEventTap)
-        // 若焦点控件可读 AXValue，短等 80ms 回读比对内容变化；不可读时诚实返回 .unverified 而非默认成功。
+        // 若焦点控件可读 AXValue，将 80ms 回读拆成可取消的小段（每段 20ms，提前生效立即返回），
+        // 保留焦点及剪贴板一致性检查；不可读时诚实返回 .unverified 而非默认成功。
         let outcome: DirectInsertResult
         if beforeValue != nil {
-            usleep(80_000)
-            if let afterValue = string(focused, kAXValueAttribute) {
-                outcome = Self.verifyDirectValueChange(
-                    before: beforeValue,
-                    selectedRange: beforeSelectedRange,
-                    selectedText: beforeSelectedText,
-                    after: afterValue,
-                    insertedText: text
+            if Self.chunkedPasteReadbackEnabled {
+                let polled = Self.pollPasteReadback(
+                    totalBudgetMilliseconds: 80,
+                    sliceMilliseconds: 20,
+                    isCancelled: { Task.isCancelled || !matchesFrontTarget() },
+                    readValue: { string(focused, kAXValueAttribute) },
+                    evaluate: { afterValue in
+                        Self.verifyDirectValueChange(
+                            before: beforeValue,
+                            selectedRange: beforeSelectedRange,
+                            selectedText: beforeSelectedText,
+                            after: afterValue,
+                            insertedText: text
+                        )
+                    }
                 )
+                outcome = polled.result
             } else {
-                outcome = .unverified
+                usleep(80_000)
+                if let afterValue = string(focused, kAXValueAttribute) {
+                    outcome = Self.verifyDirectValueChange(
+                        before: beforeValue,
+                        selectedRange: beforeSelectedRange,
+                        selectedText: beforeSelectedText,
+                        after: afterValue,
+                        insertedText: text
+                    )
+                } else {
+                    outcome = .unverified
+                }
             }
         } else {
             outcome = .unverified

@@ -306,7 +306,12 @@ public enum AXPageContentReader: Sendable {
                 }
             )
             guard posted else { return nil }
-            do { try await Task.sleep(for: .milliseconds(stepWaitMilliseconds)) } catch { return nil }
+            let waited = await waitCancellable(
+                totalMilliseconds: stepWaitMilliseconds,
+                sliceMilliseconds: 40,
+                isAuthorized: isAuthorized
+            )
+            guard waited else { return nil }
             guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
                   let next = readPage(from: front, maxCharacters: maxCharacters, timeoutSeconds: 0.9),
                   samePageIdentity(anchor, next) else { return nil }
@@ -315,6 +320,36 @@ public enum AXPageContentReader: Sendable {
             }
             return Task.isCancelled ? nil : next
         }
+    }
+
+    /// 将滚屏后的整段阻塞等待拆分为可取消的小段（默认 40ms/段），在取消或接管时立刻退出而不白等整段耗时。
+    static func waitCancellable(
+        totalMilliseconds: Int,
+        sliceMilliseconds: Int = 40,
+        isAuthorized: (@Sendable () async -> Bool)? = nil,
+        sleepSlice: (@Sendable (Int) async throws -> Void)? = nil
+    ) async -> Bool {
+        guard totalMilliseconds > 0 else { return !Task.isCancelled }
+        let slice = max(5, sliceMilliseconds)
+        var remaining = totalMilliseconds
+        while remaining > 0 {
+            if Task.isCancelled { return false }
+            if let isAuthorized, !(await isAuthorized()) { return false }
+            let chunk = min(slice, remaining)
+            do {
+                if let sleepSlice {
+                    try await sleepSlice(chunk)
+                } else {
+                    try await Task.sleep(for: .milliseconds(chunk))
+                }
+            } catch {
+                return false
+            }
+            remaining -= chunk
+        }
+        if Task.isCancelled { return false }
+        if let isAuthorized, !(await isAuthorized()) { return false }
+        return true
     }
 
     // All suspending work precedes the final identity and geometry check.

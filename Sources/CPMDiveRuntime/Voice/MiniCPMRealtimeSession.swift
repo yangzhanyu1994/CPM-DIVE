@@ -96,6 +96,8 @@ public actor MiniCPMRealtimeSession {
     private var awaitingUserClarification = false
     /// 记录最近一次可信用户输入被解析出的指令类型，用于区分用户改口/换任务与模型重试。
     private var pendingTrustedDirective: RealtimeDirectiveKind?
+    /// 状态查询与执行分离限流器（08.1）：无新进展时限制高频重复状态轮询，停止时清空。
+    private var statusPollLimiter = RealtimeStatusPollLimiter()
     /// 当前语音轮次内刚刚返回 `status=done` 的变更类工具去重记录，防止模型收到 done 后串行复读同一任务；
     /// 一旦用户重新开口说话（`observeMicrophoneActivity`）或超过冷却窗口即自动清空。
     private var completedToolRequestsInVoiceTurn: [String: ContinuousClock.Instant] = [:]
@@ -312,6 +314,7 @@ public actor MiniCPMRealtimeSession {
         activeToolUserTurnID = nil
         pendingTrustedDirective = nil
         awaitingUserClarification = false
+        statusPollLimiter.reset()
         completedToolRequestsInVoiceTurn.removeAll(keepingCapacity: false)
         actionGeneration &+= 1
         pausedByUserTakeover = false
@@ -826,10 +829,24 @@ public actor MiniCPMRealtimeSession {
         defer { toolTasks.removeValue(forKey: id) }
         guard running, !Task.isCancelled else { return }
         let revision = activeGoalRevision
-        try? await client?.sendToolResult(
-            id: id,
-            content: #"{"status":"in_progress","revision":\#(revision),"message":"previous request is still running; wait for progress before retrying"}"#
+        let taskKey = activeToolID ?? "active"
+        let verdict = statusPollLimiter.recordStatusQuery(
+            taskID: taskKey,
+            revision: revision,
+            stepCount: completedToolRequestsInVoiceTurn.count
         )
+        switch verdict {
+        case .allowQuery:
+            try? await client?.sendToolResult(
+                id: id,
+                content: #"{"status":"in_progress","revision":\#(revision),"message":"previous request is still running; wait for progress before retrying"}"#
+            )
+        case let .throttleWaitForChange(backoffMs):
+            try? await client?.sendToolResult(
+                id: id,
+                content: #"{"status":"in_progress","revision":\#(revision),"throttled":true,"retry_after_ms":\#(backoffMs),"message":"no new progress yet; do not poll repeatedly, wait for the running task to report an update"}"#
+            )
+        }
     }
 
     private func replyClarificationNeeded(id: String) async {
