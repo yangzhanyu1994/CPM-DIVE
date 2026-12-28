@@ -172,16 +172,19 @@ import CPMDiveTestSupport
         #expect(safePress.contains(#""status":"done""#))
         #expect(counter.pressed)
 
-        let recovered = await executor.execute(MiniCPMToolCall(
+        // 复审安全硬约束：任何带 errorMessage 的工具调用（即便参数合法）均零执行、仅返回脱敏错误。
+        let blockedWithError = await executor.execute(MiniCPMToolCall(
             id: "t6", name: "perform_desktop_request",
             argumentsJSON: #"{"request":"打开WPS"}"#, errorMessage: "minor_warning"
         ))
-        #expect(recovered.contains(#""status":"done""#))
+        #expect(blockedWithError.contains(#""status":"error""#))
+        #expect(blockedWithError.contains("tool_call_parse_error"))
 
         let unrecoverable = await executor.execute(MiniCPMToolCall(
             id: "t7", name: "", argumentsJSON: "{}", errorMessage: "parse_error"
         ))
-        #expect(unrecoverable.contains("perform_desktop_request"))
+        #expect(unrecoverable.contains(#""status":"error""#))
+        #expect(unrecoverable.contains("tool_call_parse_error"))
     }
 
     @Test func pageReadRoutingComplexThinkingAndWorkingMemory() async throws {

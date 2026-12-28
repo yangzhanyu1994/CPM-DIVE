@@ -2,14 +2,14 @@ import Foundation
 import CPMDiveCore
 import CPMDiveProviders
 
-/// 全双工三项增量能力的独立回退开关（D4 回退要求：提前操作、主动反馈、任务控制分别可关）。
+/// 全双工三项增量能力的独立回退开关（D4 回退与复审要求：提前操作默认关闭，仅保留为显式联调开关）。
 public struct MiniCPMDuplexFeatureFlags: Hashable, Codable, Sendable {
     public var earlyPrepareEnabled: Bool
     public var proactiveFeedbackEnabled: Bool
     public var taskControlEnabled: Bool
 
     public init(
-        earlyPrepareEnabled: Bool = true,
+        earlyPrepareEnabled: Bool = false,
         proactiveFeedbackEnabled: Bool = true,
         taskControlEnabled: Bool = true
     ) {
@@ -17,6 +17,13 @@ public struct MiniCPMDuplexFeatureFlags: Hashable, Codable, Sendable {
         self.proactiveFeedbackEnabled = proactiveFeedbackEnabled
         self.taskControlEnabled = taskControlEnabled
     }
+
+    /// 生产与默认安装推荐配置：默认关闭提前准备，保留任务控制与主动反馈。
+    public static let defaultProduction = MiniCPMDuplexFeatureFlags(
+        earlyPrepareEnabled: false,
+        proactiveFeedbackEnabled: true,
+        taskControlEnabled: true
+    )
 
     public static let allEnabled = MiniCPMDuplexFeatureFlags(
         earlyPrepareEnabled: true,
@@ -73,7 +80,7 @@ public struct MiniCPMRealtimeSettings: Hashable, Sendable {
         generateAudio: Bool = true,
         shortcut: String = MiniCPMRealtimeSettings.defaultShortcut,
         idleHangupSeconds: Int = MiniCPMRealtimeSettings.defaultIdleHangupSeconds,
-        duplexFlags: MiniCPMDuplexFeatureFlags = .allEnabled
+        duplexFlags: MiniCPMDuplexFeatureFlags = .defaultProduction
     ) {
         self.enabled = enabled
         self.mode = mode
@@ -95,7 +102,7 @@ public struct MiniCPMRealtimeSettings: Hashable, Sendable {
         let shortcut = defaults.string(forKey: shortcutKey) ?? defaultShortcut
         let idleHangupSeconds = defaults.object(forKey: idleHangupSecondsKey) as? Int ?? defaultIdleHangupSeconds
         let duplexFlags = MiniCPMDuplexFeatureFlags(
-            earlyPrepareEnabled: defaults.object(forKey: earlyPrepareEnabledKey) as? Bool ?? true,
+            earlyPrepareEnabled: defaults.object(forKey: earlyPrepareEnabledKey) as? Bool ?? false,
             proactiveFeedbackEnabled: defaults.object(forKey: proactiveFeedbackEnabledKey) as? Bool ?? true,
             taskControlEnabled: defaults.object(forKey: taskControlEnabledKey) as? Bool ?? true
         )
@@ -348,16 +355,70 @@ public enum MiniCPMDesktopTools: Sendable {
         return MiniCPMPrepareDesktopRequest(action: action, target: rawTarget)
     }
 
+    /// 工具入口统一意图授权分类：区分明确动作/否定转向新动作、否定纯问答、犹豫未决与纯进度查询。
+    public enum RequestAuthorizationVerdict: String, Equatable, Sendable {
+        /// 明确授权的桌面动作（含“别打开访达，改开计算器”这类含明确替代动作的指令）。
+        case allowAction
+        /// 否定动作且仅为纯问答/解释（如“先别打开访达，我只想问问 PDF 和网页的区别”）：拒绝读取与桌面操作。
+        case refuseNegatedQuestionOnly
+        /// 犹豫未定且无明确动作授权（如“可能要整理资料，还没想好”）：拒绝准备工具与桌面操作。
+        case refuseHesitantUncommitted
+        /// 进行中任务纯进度查询（如“现在到哪了”“你找到哪了”）：仅走 `get_task_status`，不读取前台选区。
+        case progressQueryOnly
+    }
+
+    public static func evaluateRequestAuthorization(_ text: String, hasActiveTask: Bool = false) -> RequestAuthorizationVerdict {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return .allowAction }
+
+        if hasActiveTask {
+            let progressQueries = [
+                "现在到哪了", "你找到哪了", "做到哪了", "进度怎么样", "进展如何", "到哪一步了", "好了吗",
+                "where are you", "what is the progress", "status update",
+            ]
+            if progressQueries.contains(where: { lower.contains($0) }) {
+                return .progressQueryOnly
+            }
+        }
+
+        // 若包含明确的替代转向动作（“别打开访达，改开计算器”），绝不一刀切拒绝，放行新授权目标！
+        let pivotToNewActionCues = [
+            "改开", "改为打开", "改成打开", "改用", "换成", "换开", "而是打开", "改为", "改找",
+            "instead open", "open calculator instead", "switch to",
+        ]
+        if pivotToNewActionCues.contains(where: { lower.contains($0) }) {
+            return .allowAction
+        }
+
+        let negationCues = [
+            "先别", "别打开", "不要打开", "别开", "不用打开", "不要操作", "别动桌面", "不要读",
+            "don't open", "do not open", "don't touch",
+        ]
+        let questionOnlyCues = [
+            "只想问问", "我只问", "只解释", "问一下", "有什么区别", "什么意思", "怎么判断", "介绍一下",
+            "just asking", "only explain", "what is the difference",
+        ]
+        let hasNegation = negationCues.contains(where: { lower.contains($0) })
+        let hasQuestionOnly = questionOnlyCues.contains(where: { lower.contains($0) })
+        if hasNegation || (hasQuestionOnly && !lower.contains("打开") && !lower.contains("复制") && !lower.contains("保存")) {
+            return .refuseNegatedQuestionOnly
+        }
+
+        let hesitationCues = [
+            "可能要用", "可能要", "也许要", "还没想好", "不确定", "先看看再说", "暂不",
+            "maybe", "might use", "not sure yet", "not yet",
+        ]
+        if hesitationCues.contains(where: { lower.contains($0) }) {
+            return .refuseHesitantUncommitted
+        }
+
+        return .allowAction
+    }
+
     /// 检测是否包含否定或犹豫表达（D1.1/D1.2）：无法确认意图或明确否定时绝不提前执行。
     public static func containsNegationOrHesitation(_ text: String) -> Bool {
-        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty else { return false }
-        let cues = [
-            "先别", "别打开", "不要打开", "别开", "不用打开", "不要", "别动", "只想问问", "我只问",
-            "可能要用", "可能要", "也许要", "还没想好", "不确定", "先看看再说", "暂不",
-            "don't open", "do not open", "not yet", "maybe", "might use", "just asking",
-        ]
-        return cues.contains(where: { lower.contains($0) })
+        let verdict = evaluateRequestAuthorization(text)
+        return verdict == .refuseNegatedQuestionOnly || verdict == .refuseHesitantUncommitted
     }
 
     /// 按实际操作效果分类：判断本次调用是否会移动鼠标、滚动页面、点击菜单或写入文本。
@@ -622,27 +683,10 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
     public func execute(_ call: MiniCPMToolCall) async -> String {
         if let error = call.errorMessage, !error.isEmpty {
             let safeError = String(error.replacingOccurrences(of: "\n", with: " ").prefix(80))
-            log?("minicpm tool server error name=\(call.name) argChars=\(call.argumentsJSON.count) err=\(safeError)")
-            // D1.2 约束：提前准备工具遇解析错误绝不容错恢复，直接拒绝等待完整明确请求。
-            if call.name == MiniCPMDesktopTools.prepareDesktop {
-                return #"{"status":"rejected","reason":"parse_error","message":"prepare_desktop had a parse error; wait for the full user request"}"#
-            }
-            // 若服务端虽标记 error 但工具名与参数仍可恢复，则直接容错执行，避免模型反复重试失败。
-            let recoverable: Bool = switch call.name {
-            case MiniCPMDesktopTools.readSelectedText, MiniCPMDesktopTools.listFrontAppMenus:
-                true
-            case MiniCPMDesktopTools.insertTextAtCursor:
-                MiniCPMDesktopTools.insertText(from: call.argumentsJSON) != nil
-            case MiniCPMDesktopTools.pressFrontAppMenu:
-                !MiniCPMDesktopTools.menuTitles(from: call.argumentsJSON).isEmpty
-            default:
-                MiniCPMDesktopTools.isDesktopTool(call.name)
-                    && MiniCPMDesktopTools.requestText(from: call.argumentsJSON) != nil
-            }
-            if !recoverable {
-                return #"{"status":"error","message":"invalid tool call JSON; call perform_desktop_request with {\"request\":\"...\"}"}"#
-            }
-            log?("minicpm tool recovered from server error name=\(call.name)")
+            log?("minicpm tool server error blocked name=\(call.name) argChars=\(call.argumentsJSON.count) err=\(safeError)")
+            // 复审安全硬约束：任何带解析/服务端错误的工具调用（读取、输入、菜单、准备、桌面请求）
+            // 一律零执行、零内容回传，仅返回脱敏错误，绝不尝试容错执行。
+            return #"{"status":"error","reason":"tool_call_parse_error","message":"tool call carried an error; nothing was executed"}"#
         }
         switch call.name {
         case MiniCPMDesktopTools.prepareDesktop:

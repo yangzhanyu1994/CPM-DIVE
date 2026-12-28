@@ -2602,8 +2602,11 @@ final class AppComposition {
             settings.mode = .audio
         }
         let dryRun = env["VERSAILLES_MINICPM_TEST_DRY_RUN"] == "1"
-        let tailSeconds = max(3, min(20, Int(env["VERSAILLES_MINICPM_TEST_TAIL_SECONDS"] ?? "") ?? 8))
+        let waitActiveTool = env["VERSAILLES_MINICPM_TEST_WAIT_ACTIVE_TOOL"] != "0"
+        let sendProbeStandalone = env["VERSAILLES_MINICPM_TEST_SEND_PROBE_EVENTS"] == "1"
+        let tailSeconds = max(3, min(45, Int(env["VERSAILLES_MINICPM_TEST_TAIL_SECONDS"] ?? "") ?? 10))
         let speechEndMs = wav.speechSpans().last?.endMs ?? wav.durationMs
+        let testOrigin = ContinuousClock.now
 
         let locale: String = switch model.state.locale {
         case .zhHans: "zh-CN"
@@ -2613,7 +2616,7 @@ final class AppComposition {
 
         let audioInput = RecordedMiniCPMAudioInput(samples: wav.samples, tailSilenceSeconds: tailSeconds)
         let audioOutput = SilentMiniCPMAudioOutput()
-        let recorder = MiniCPMDuplexLiveToolRecorder()
+        let recorder = MiniCPMDuplexLiveToolRecorder(origin: testOrigin)
         let router = await makeRouter()
         let currentSession = try? assembly.makeSession(
             router: router,
@@ -2630,7 +2633,7 @@ final class AppComposition {
             atomic: .init(
                 prepareDesktop: { [assembly, weak self] req in
                     if dryRun {
-                        await recorder.record(callID: "prepare", toolName: MiniCPMDesktopTools.prepareDesktop, status: "dry_run_allowed")
+                        await recorder.record(callID: "prepare", toolName: MiniCPMDesktopTools.prepareDesktop, status: "dry_run_allowed", visibleActionExecuted: false)
                         return MiniCPMDesktopTools.encodeJSON(["status": "done", "dry_run": true, "app": req.target])
                     }
                     let resolvedApp = self?.installedApplications.resolveExactApplication(named: req.target)
@@ -2662,15 +2665,15 @@ final class AppComposition {
                         requestText: req.target
                     )
                     guard eval.verdict == .allow else {
-                        await recorder.record(callID: "prepare", toolName: MiniCPMDesktopTools.prepareDesktop, status: "blocked")
+                        await recorder.record(callID: "prepare", toolName: MiniCPMDesktopTools.prepareDesktop, status: "blocked", visibleActionExecuted: false)
                         return MiniCPMDesktopTools.encodeJSON(["status": "blocked"])
                     }
                     do {
                         let app = try await assembly.applications.open(application: resolvedBundleID ?? resolvedDisplayName)
-                        await recorder.record(callID: "prepare", toolName: MiniCPMDesktopTools.prepareDesktop, status: "done")
+                        await recorder.record(callID: "prepare", toolName: MiniCPMDesktopTools.prepareDesktop, status: "done", visibleActionExecuted: true)
                         return MiniCPMDesktopTools.encodeJSON(["status": "done", "app": app.name])
                     } catch {
-                        await recorder.record(callID: "prepare", toolName: MiniCPMDesktopTools.prepareDesktop, status: "failed")
+                        await recorder.record(callID: "prepare", toolName: MiniCPMDesktopTools.prepareDesktop, status: "failed", visibleActionExecuted: false)
                         return MiniCPMDesktopTools.encodeJSON(["status": "failed"])
                     }
                 },
@@ -2682,21 +2685,29 @@ final class AppComposition {
                         snap = await self?.minicpmTaskRegistry.latestProgress()
                     }
                     let status = snap == nil ? "idle" : (snap!.isTerminal ? "terminal" : (snap!.isPaused ? "paused" : "in_progress"))
-                    await recorder.record(callID: tid ?? "latest", toolName: MiniCPMDesktopTools.getTaskStatus, status: status)
+                    await recorder.record(callID: tid ?? "latest", toolName: MiniCPMDesktopTools.getTaskStatus, status: status, visibleActionExecuted: false)
                     return MiniCPMDesktopTools.encodeJSON(["status": status, "revision": snap?.revision ?? 1])
                 },
                 controlTask: { req in
-                    await recorder.record(callID: req.taskID ?? "active", toolName: MiniCPMDesktopTools.controlTask, status: req.action.rawValue)
+                    await recorder.record(callID: req.taskID ?? "active", toolName: MiniCPMDesktopTools.controlTask, status: req.action.rawValue, visibleActionExecuted: false)
                     return MiniCPMDesktopTools.encodeJSON(["status": "done", "action": req.action.rawValue])
+                },
+                readSelectedText: {
+                    await recorder.record(callID: "read_sel", toolName: MiniCPMDesktopTools.readSelectedText, status: dryRun ? "dry_run_read_attempted" : "read_attempted", visibleActionExecuted: false)
+                    return MiniCPMDesktopTools.encodeJSON(["status": "empty", "message": "test mode selection read recorded"])
+                },
+                readPageContent: { _ in
+                    await recorder.record(callID: "read_page", toolName: MiniCPMDesktopTools.readSelectedText, status: dryRun ? "dry_run_page_attempted" : "page_attempted", visibleActionExecuted: false)
+                    return MiniCPMDesktopTools.encodeJSON(["status": "empty", "message": "test mode page read recorded"])
                 }
             ),
             runRequestWithTaskID: { request, _ in
                 if dryRun {
-                    await recorder.record(callID: "desktop", toolName: MiniCPMDesktopTools.performDesktopRequest, status: "dry_run_recorded")
+                    await recorder.record(callID: "desktop", toolName: MiniCPMDesktopTools.performDesktopRequest, status: "dry_run_recorded", visibleActionExecuted: false)
                     return MiniCPMDesktopTools.encodeJSON(["status": "done", "dry_run": true])
                 }
                 guard let currentSession else {
-                    await recorder.record(callID: "desktop", toolName: MiniCPMDesktopTools.performDesktopRequest, status: "unavailable")
+                    await recorder.record(callID: "desktop", toolName: MiniCPMDesktopTools.performDesktopRequest, status: "unavailable", visibleActionExecuted: false)
                     return MiniCPMDesktopTools.encodeJSON(["status": "failed"])
                 }
                 let transcript = MiniCPMDesktopTools.addressedTranscript(request: request, locale: locale)
@@ -2709,7 +2720,7 @@ final class AppComposition {
                 case .unverified: "unverified"
                 default: "failed"
                 }
-                await recorder.record(callID: "desktop", toolName: MiniCPMDesktopTools.performDesktopRequest, status: status)
+                await recorder.record(callID: "desktop", toolName: MiniCPMDesktopTools.performDesktopRequest, status: status, visibleActionExecuted: status == "done")
                 return MiniCPMDesktopTools.encodeJSON(["status": status])
             }
         )
@@ -2761,29 +2772,53 @@ final class AppComposition {
             return (false, "minicpm connect failed: \(error.localizedDescription)")
         }
 
-        // 等待真实音频播完 + 尾段观察窗口（若会话提前被服务端关闭则立刻结束）。
+        // 最小回执联调探针：可选发送 1 条无敏感内容的 standalone_event 并在随后多个单元核验 tool_events / standalone_events。
+        if sendProbeStandalone {
+            try? await Task.sleep(for: .milliseconds(1_200))
+            _ = await realtime.emitProactiveFeedback(ProactiveFeedbackEvent(
+                taskID: "probe_task",
+                revision: 1,
+                seq: 1,
+                kind: .stageCompleted,
+                factSummary: "probe_stage_progress"
+            ))
+        }
+
+        // 等待真实音频播完 + 尾段观察窗口；若有真实桌面工具仍在执行且启用等待，则最多顺延 30s 让其自然完成。
         let totalWaitMs = wav.durationMs + tailSeconds * 1000
         let deadline = ContinuousClock.now + .milliseconds(totalWaitMs)
+        let activeGraceDeadline = deadline + .seconds(30)
         while ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(200))
             if eventCollector.isCancelled { break }
         }
+        if waitActiveTool {
+            while ContinuousClock.now < activeGraceDeadline, await realtime.hasActiveDesktopTool {
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            // 工具完成后留 2.5s 观察服务端在后续 response.unit.started 中返回的 tool_events 回执。
+            try? await Task.sleep(for: .milliseconds(2_500))
+        }
 
         let timeline = await realtime.duplexTimelineSnapshot
         let capabilities = await realtime.sessionCapabilities
+        let createdKeys = await realtime.sessionCreatedEventKeys
+        let protocolObservations = await realtime.protocolUnitObservations()
         let ackTools = Array(await realtime.acknowledgedToolResultIDs).sorted()
         let ackEvents = Array(await realtime.acknowledgedStandaloneEventIDs).sorted()
+        let unmatchedAcks = await realtime.unmatchedAcknowledgementCount
         await realtime.stop()
         await currentSession?.stop()
         let sessionEvents = await eventCollector.value
         let toolRecords = await recorder.records
+        let firstRealVisibleActionMs = await recorder.firstRealVisibleActionMs
         let outputStats = audioOutput.stats()
 
+        let firstToolBeginMs = timeline.first { $0.kind == .toolCallBegin }?.relativeMs
         let firstToolDoneMs = timeline.first { $0.kind == .toolCallDone }?.relativeMs
-        let firstActionMs = timeline.first { $0.kind == .firstVisibleAction }?.relativeMs
-        let referenceMs = firstActionMs ?? firstToolDoneMs
-        let leadTimeMs = referenceMs.map { MiniCPMDuplexTimelineRecorder.positiveLeadTimeMs(speechEndMs: speechEndMs, firstActionMs: $0) } ?? 0
-        let arrivedBeforeSpeechEnd = referenceMs.map { $0 < speechEndMs } ?? false
+        let signedCallLeadTimeMs = firstToolDoneMs.map { speechEndMs - $0 }
+        let signedVisibleActionLeadTimeMs = firstRealVisibleActionMs.map { speechEndMs - $0 }
+        let arrivedBeforeSpeechEnd = firstToolDoneMs.map { $0 < speechEndMs } ?? false
         let connected = sessionEvents.contains("connected")
         let failedEvent = sessionEvents.first { $0.hasPrefix("failed:") }
 
@@ -2793,14 +2828,19 @@ final class AppComposition {
             earlyPrepareEnabled: settings.duplexFlags.earlyPrepareEnabled,
             connected: connected,
             capabilities: capabilities,
+            createdEventKeys: createdKeys,
+            protocolObservations: protocolObservations,
             wavDurationMs: wav.durationMs,
             speechEndMs: speechEndMs,
+            firstToolCallBeginMs: firstToolBeginMs,
             firstToolCallDoneMs: firstToolDoneMs,
-            firstVisibleActionMs: firstActionMs,
-            leadTimeMs: leadTimeMs,
+            firstVisibleActionMs: firstRealVisibleActionMs,
+            signedCallLeadTimeMs: signedCallLeadTimeMs,
+            signedVisibleActionLeadTimeMs: signedVisibleActionLeadTimeMs,
             arrivedBeforeSpeechEnd: arrivedBeforeSpeechEnd,
             acknowledgedToolResultIDs: ackTools,
             acknowledgedStandaloneEventIDs: ackEvents,
+            unmatchedAcknowledgementCount: unmatchedAcks,
             toolRecords: toolRecords,
             spokenAudioChunks: outputStats.chunks,
             spokenAudioBytes: outputStats.bytes,
@@ -2820,12 +2860,32 @@ private struct MiniCPMDuplexLiveToolRecord: Hashable, Codable, Sendable {
     var callID: String
     var toolName: String
     var status: String
+    var visibleActionExecuted: Bool
+    var finishedRelativeMs: Int
 }
 
 private actor MiniCPMDuplexLiveToolRecorder {
+    private let origin: ContinuousClock.Instant
     private(set) var records: [MiniCPMDuplexLiveToolRecord] = []
-    func record(callID: String, toolName: String, status: String) {
-        records.append(MiniCPMDuplexLiveToolRecord(callID: callID, toolName: toolName, status: status))
+    private(set) var firstRealVisibleActionMs: Int?
+
+    init(origin: ContinuousClock.Instant) {
+        self.origin = origin
+    }
+
+    func record(callID: String, toolName: String, status: String, visibleActionExecuted: Bool) {
+        let elapsed = ContinuousClock.now - origin
+        let ms = max(0, Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+        if visibleActionExecuted, firstRealVisibleActionMs == nil {
+            firstRealVisibleActionMs = ms
+        }
+        records.append(MiniCPMDuplexLiveToolRecord(
+            callID: callID,
+            toolName: toolName,
+            status: status,
+            visibleActionExecuted: visibleActionExecuted,
+            finishedRelativeMs: ms
+        ))
     }
 }
 
@@ -2835,14 +2895,22 @@ private struct MiniCPMDuplexLiveReport: Codable, Sendable {
     var earlyPrepareEnabled: Bool
     var connected: Bool
     var capabilities: MiniCPMSessionCapabilities?
+    var createdEventKeys: [String]
+    var protocolObservations: [MiniCPMProtocolFieldObservation]
     var wavDurationMs: Int
     var speechEndMs: Int
+    var firstToolCallBeginMs: Int?
     var firstToolCallDoneMs: Int?
+    /// 仅当真机实际执行了可见系统动作后才填写；dry_run 或未执行则为 nil（未测）。
     var firstVisibleActionMs: Int?
-    var leadTimeMs: Int
+    /// 有符号提前量 = speechEndMs - firstToolCallDoneMs（负数表示晚于说完到达）。
+    var signedCallLeadTimeMs: Int?
+    /// 有符号动作提前量 = speechEndMs - firstVisibleActionMs（负数表示晚于说完动作）。
+    var signedVisibleActionLeadTimeMs: Int?
     var arrivedBeforeSpeechEnd: Bool
     var acknowledgedToolResultIDs: [String]
     var acknowledgedStandaloneEventIDs: [String]
+    var unmatchedAcknowledgementCount: Int
     var toolRecords: [MiniCPMDuplexLiveToolRecord]
     var spokenAudioChunks: Int
     var spokenAudioBytes: Int

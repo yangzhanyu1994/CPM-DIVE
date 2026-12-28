@@ -95,8 +95,9 @@ private actor D0TimingOnlyTools: MiniCPMToolExecuting {
         #expect(caps.mode == "audio")
         #expect(caps.model == "MiniCPM-o-5.5")
 
-        // 先送入 tool_call.begin 与 tool_call.delta，绝不能触发工具执行。
-        socket.enqueue(#"{"type":"response.unit.started","unit_index":1,"input_id":"unit_000001","consumed_event_ids":["evt_init_1"]}"#)
+        // 先送入 tool_call.begin 与 tool_call.delta，绝不能触发工具执行；
+        // 且未发出的孤立回执 evt_init_1 不得计入已关联消费，应记入 unmatchedAcknowledgementCount。
+        socket.enqueue(#"{"type":"response.unit.started","unit_index":1,"input_id":"unit_000001","standalone_events":[{"event_id":"evt_init_1","status":"consumed"}]}"#)
         socket.enqueue(#"{"type":"response.tool_call.begin","tool_call_id":"tc_d0_1"}"#)
         socket.enqueue(#"{"type":"response.tool_call.delta","tool_call_id":"tc_d0_1","call":{"arguments":"{\"request\":\"秘密口述内容\"}"}}"#)
         try await waitUntil {
@@ -105,14 +106,15 @@ private actor D0TimingOnlyTools: MiniCPMToolExecuting {
             return started == 1 && snap.contains { $0.kind == .toolCallDelta && $0.anonymousID == "tc_d0_1" }
         }
         #expect(await tools.calls.isEmpty)
-        #expect(await session.acknowledgedStandaloneEventIDs.contains("evt_init_1"))
+        #expect(!(await session.acknowledgedStandaloneEventIDs.contains("evt_init_1")))
+        #expect(await session.unmatchedAcknowledgementCount == 1)
 
-        // 只有收到 tool_call.done 才执行，并记录工具结果回执消费。
+        // 只有收到 tool_call.done 才执行，并在发送 tool_result 后记录唯一关联的 tool_events 回执消费。
         socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_d0_1","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"打开访达\"}"}}"#)
         try await waitUntil {
             socket.sent().contains { $0.contains("input.tool_result") && $0.contains("tc_d0_1") }
         }
-        socket.enqueue(#"{"type":"input.tool_result.ack","tool_call_id":"tc_d0_1","consumed":true,"unit_index":2}"#)
+        socket.enqueue(#"{"type":"response.unit.started","unit_index":2,"input_id":"unit_000002","tool_events":[{"tool_call_id":"tc_d0_1","status":"consumed"}]}"#)
         socket.enqueue(#"{"type":"response.unit.committed","unit_index":2}"#)
         try await waitUntil {
             let acked = await session.acknowledgedToolResultIDs.contains("tc_d0_1")

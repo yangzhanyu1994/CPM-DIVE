@@ -141,8 +141,15 @@ public actor MiniCPMRealtimeSession {
     private var visualStale = false
     /// 脱敏双工时间线记录器（D0）：仅记录事件类别、相对毫秒、匿名标识与状态。
     private var timeline = MiniCPMDuplexTimelineRecorder()
+    /// 最近一次可信用户输入授权判定（如否定纯问答/犹豫/纯进度查询），用于在 `startTool` 入口统一拦截越权读取与桌面操作。
+    private var latestTrustedAuthorizationVerdict: MiniCPMDesktopTools.RequestAuthorizationVerdict = .allowAction
+    /// 当前会话中已实际发送的 `input.tool_result` 与 `input.standalone_event` 匿名 ID，用于校验回执唯一关联。
+    private var sentToolResultIDs: Set<String> = []
+    private var sentStandaloneEventIDs: Set<String> = []
+    private var unmatchedAckCount = 0
     /// 服务端在 `session.created` 返回的非敏感能力项。
     private var negotiatedCapabilities: MiniCPMSessionCapabilities?
+    private var negotiatedCreatedKeys: [String] = []
     /// 服务端已确认消费的 `input.tool_result` 与 `input.standalone_event` ID 集合。
     private var consumedToolResultIDs: Set<String> = []
     private var consumedStandaloneEventIDs: Set<String> = []
@@ -233,9 +240,14 @@ public actor MiniCPMRealtimeSession {
         running = true
         let sid = await client.sessionID ?? ""
         negotiatedCapabilities = await client.sessionCapabilities
+        negotiatedCreatedKeys = await client.createdEventKeys
         timeline.reset()
         feedbackCoordinator.reset()
         lastVisualDegradedNotified = false
+        latestTrustedAuthorizationVerdict = .allowAction
+        sentToolResultIDs.removeAll(keepingCapacity: false)
+        sentStandaloneEventIDs.removeAll(keepingCapacity: false)
+        unmatchedAckCount = 0
         consumedToolResultIDs.removeAll(keepingCapacity: false)
         consumedStandaloneEventIDs.removeAll(keepingCapacity: false)
         lastStartedUnitIndex = nil
@@ -381,6 +393,7 @@ public actor MiniCPMRealtimeSession {
         suppressRoutineProgressSpeech = false
         suspectedBargeInDefersWrites = false
         requiresScreenReverificationAfterResume = false
+        latestTrustedAuthorizationVerdict = .allowAction
         activeTaskConstraints.removeAll(keepingCapacity: false)
         cancelledTaskIDs.removeAll(keepingCapacity: false)
         actionGeneration &+= 1
@@ -399,12 +412,16 @@ public actor MiniCPMRealtimeSession {
 
     /// Stops local playback immediately so the assistant never talks over the person.
     public func interruptPlayback() async {
+        let wasPlaying = playing
         playbackGeneration &+= 1
         playing = false
         playbackContinuation?.finish()
         playbackContinuation = nil
         playbackTask?.cancel()
         playbackTask = nil
+        if wasPlaying {
+            feedbackCoordinator.markLatestSpokenInterrupted()
+        }
         await dependencies.audioOutput.stop()
     }
 
@@ -540,10 +557,21 @@ public actor MiniCPMRealtimeSession {
             payload["action"] = action
         }
         let encoded = MiniCPMDesktopTools.encodeJSON(payload)
-        try? await client.sendStandaloneEvent(id: event.eventID, content: encoded)
-        timeline.record(.standaloneEventSent, anonymousID: event.eventID, status: event.kind.rawValue)
+        do {
+            try await client.sendStandaloneEvent(id: event.eventID, content: encoded)
+            sentStandaloneEventIDs.insert(event.eventID)
+            timeline.record(.standaloneEventSent, anonymousID: event.eventID, status: event.kind.rawValue)
+        } catch {
+            onLog?("minicpm standalone_event send failed id=\(event.eventID)")
+        }
     }
     public var sessionCapabilities: MiniCPMSessionCapabilities? { negotiatedCapabilities }
+    public var sessionCreatedEventKeys: [String] { negotiatedCreatedKeys }
+    public func protocolUnitObservations() async -> [MiniCPMProtocolFieldObservation] {
+        await client?.observedUnitStructures ?? []
+    }
+    public var hasActiveDesktopTool: Bool { activeToolTask != nil }
+    public var unmatchedAcknowledgementCount: Int { unmatchedAckCount }
     public var duplexTimelineSnapshot: [MiniCPMDuplexTimelineEntry] { timeline.snapshot }
     public var acknowledgedToolResultIDs: Set<String> { consumedToolResultIDs }
     public var acknowledgedStandaloneEventIDs: Set<String> { consumedStandaloneEventIDs }
@@ -568,8 +596,11 @@ public actor MiniCPMRealtimeSession {
             currentUserTurnID &+= 1
             awaitingUserClarification = false
             suspectedBargeInDefersWrites = false
-            if let rawText = text, MiniCPMDesktopTools.containsNegationOrHesitation(rawText) {
-                // D1.3：目标被否定或犹豫时取消尚未发出的准备动作，不强行关闭已打开窗口或抢焦点。
+            let hasActive = activeToolTask != nil
+            let authVerdict = text.map { MiniCPMDesktopTools.evaluateRequestAuthorization($0, hasActiveTask: hasActive) } ?? .allowAction
+            latestTrustedAuthorizationVerdict = authVerdict
+            if authVerdict == .refuseNegatedQuestionOnly || authVerdict == .refuseHesitantUncommitted {
+                // D1.3 + 复审：用户明确否定操作（纯问答）或犹豫未决时，取消未发出的准备动作，禁止读取选区或动桌面。
                 actionGeneration &+= 1
                 var cancelledPrepare = 0
                 for (id, task) in toolTasks where activeToolRequest?.hasPrefix("\(MiniCPMDesktopTools.prepareDesktop)\u{0}") == true {
@@ -583,10 +614,13 @@ public actor MiniCPMRealtimeSession {
                     activeToolRequest = nil
                     activeToolUserTurnID = nil
                 }
-                onLog?("minicpm negated early prepare cancelled=\(cancelledPrepare)")
+                onLog?("minicpm trusted utterance refused desktop/read reason=\(authVerdict.rawValue) cancelledPrepare=\(cancelledPrepare)")
                 return .ambiguous
             }
-            let hasActive = activeToolTask != nil
+            if authVerdict == .progressQueryOnly {
+                // 任务进行中问“现在到哪了”：仅允许 get_task_status，不取消原任务、不读取前台选区。
+                return .continueExisting
+            }
             let directive = text.map { RealtimeDirectiveClassifier.classify($0, hasActiveTask: hasActive) }
             // D2.1：“别说了，继续做”只打断本地播报、抑制普通进度语音，绝不取消当前任务也不解除去重。
             if directive == .muteSpeechOnly {
@@ -881,16 +915,27 @@ public actor MiniCPMRealtimeSession {
             // D0/D1 约束：delta 仅用于计时记录，绝不记录原始参数正文，绝不提前执行工具。
             timeline.record(.toolCallDelta, anonymousID: id)
         case .toolResultAck(let id, let consumed, _):
-            if consumed, !id.isEmpty {
+            let matched = !id.isEmpty && sentToolResultIDs.contains(id)
+            if consumed, matched {
                 consumedToolResultIDs.insert(id)
+            } else if !id.isEmpty, !matched {
+                unmatchedAckCount += 1
             }
-            timeline.record(.toolResultAck, anonymousID: id, status: consumed ? "consumed" : "rejected")
+            let statusTag = !matched ? "unmatched" : (consumed ? "consumed" : "rejected")
+            timeline.record(.toolResultAck, anonymousID: id, status: statusTag)
         case .standaloneEventAck(let id, let consumed, _):
-            if consumed, !id.isEmpty {
-                consumedStandaloneEventIDs.insert(id)
-                feedbackCoordinator.markServerConsumed(eventID: id, consumed: true)
+            let matched = !id.isEmpty && (sentStandaloneEventIDs.contains(id) || feedbackCoordinator.deliveryState(for: id) != nil)
+            if matched {
+                if consumed {
+                    consumedStandaloneEventIDs.insert(id)
+                }
+                _ = feedbackCoordinator.markServerConsumed(eventID: id, consumed: consumed)
+            } else if !id.isEmpty {
+                // 仅当收到与当前会话无关联的孤立回执时记为 unmatched，绝不误标为当前事件已消费。
+                unmatchedAckCount += 1
             }
-            timeline.record(.standaloneEventAck, anonymousID: id, status: consumed ? "consumed" : "rejected")
+            let statusTag = !matched ? "unmatched" : (consumed ? "consumed" : "rejected")
+            timeline.record(.standaloneEventAck, anonymousID: id, status: statusTag)
         case .thinkBegin:
             // 单纯服务端思考事件不代表用户发言，不刷新空闲自动挂断计时器。
             dropInterruptedSpeech = false
@@ -963,6 +1008,16 @@ public actor MiniCPMRealtimeSession {
         guard !call.id.isEmpty, !handledTools.contains(call.id) else { return }
         handledTools.insert(call.id)
 
+        // 0. 复审硬约束：任何带解析/服务端错误的工具调用（无论读取、输入、菜单、准备、控制还是桌面请求）
+        // 一律零执行、零内容回传，仅返回脱敏错误。
+        if let error = call.errorMessage, !error.isEmpty {
+            let callID = call.id
+            toolTasks[callID] = Task { [weak self] in
+                await self?.replyToolCallParseError(id: callID)
+            }
+            return
+        }
+
         // D2 优先通道：`get_task_status` 与 `control_task` 置于普通桌面工具队列之前立即处理，绝不因 `activeToolTask != nil` 挡回忙碌。
         if MiniCPMDesktopTools.isPriorityControlOrStatusTool(call.name) {
             guard settings.duplexFlags.taskControlEnabled else {
@@ -985,7 +1040,36 @@ public actor MiniCPMRealtimeSession {
 
         let isMutating = MiniCPMDesktopTools.isMutatingOrInputCall(call)
         let callRequestText = MiniCPMDesktopTools.requestText(from: call.argumentsJSON) ?? ""
+        let callAuthVerdict = MiniCPMDesktopTools.evaluateRequestAuthorization(callRequestText, hasActiveTask: activeToolTask != nil)
         let directive = RealtimeDirectiveClassifier.classify(callRequestText, hasActiveTask: activeToolTask != nil)
+
+        // 0.5 复审统一工具准入策略（排队前拦截，覆盖通用桌面请求/别名、选区与页面读取、插入、菜单、准备与恢复）：
+        // (a) 当用户处于否定纯问答或犹豫未决态，或工具请求自身为否定纯问答/犹豫时，禁止任何读取选区与桌面动作；
+        // (b) 当正在执行任务且用户仅询问进度（“现在到哪了”），拦截 read_selected_text 避免误读前台选区。
+        if latestTrustedAuthorizationVerdict == .refuseNegatedQuestionOnly
+            || latestTrustedAuthorizationVerdict == .refuseHesitantUncommitted
+            || callAuthVerdict == .refuseNegatedQuestionOnly
+            || callAuthVerdict == .refuseHesitantUncommitted {
+            let callID = call.id
+            let reason = (latestTrustedAuthorizationVerdict != .allowAction ? latestTrustedAuthorizationVerdict : callAuthVerdict).rawValue
+            toolTasks[callID] = Task { [weak self] in
+                await self?.replyNoActionNeeded(id: callID, reason: reason)
+            }
+            return
+        }
+        if call.name == MiniCPMDesktopTools.readSelectedText,
+           activeToolTask != nil,
+           latestTrustedAuthorizationVerdict == .progressQueryOnly {
+            let callID = call.id
+            toolTasks[callID] = Task { [weak self] in
+                await self?.replyNoActionNeeded(
+                    id: callID,
+                    reason: "use_get_task_status_for_progress",
+                    message: "Active task is running; call get_task_status instead of reading foreground selection."
+                )
+            }
+            return
+        }
 
         // 1. “先停一下”或人工接管优先级高于一切（含疑似插话暂缓与控制通道检测）：立即撤销派发资格并返回 user_interrupted。
         if isMutating && directive == .pauseOrStop {
@@ -1457,6 +1541,38 @@ public actor MiniCPMRealtimeSession {
         timeline.record(.toolResultSent, anonymousID: id, status: "deferred")
     }
 
+    private func sendRecordedToolResult(id: String, content: String, timelineStatus: String) async throws {
+        try await client?.sendToolResult(id: id, content: content)
+        sentToolResultIDs.insert(id)
+        timeline.record(.toolResultSent, anonymousID: id, status: timelineStatus)
+    }
+
+    private func replyToolCallParseError(id: String) async {
+        defer { toolTasks.removeValue(forKey: id) }
+        guard running, !Task.isCancelled else { return }
+        let payload = MiniCPMDesktopTools.encodeJSON([
+            "status": "error",
+            "reason": "tool_call_parse_error",
+            "message": "Tool call carried an error; nothing was read or executed.",
+        ])
+        try? await sendRecordedToolResult(id: id, content: payload, timelineStatus: "parse_error")
+    }
+
+    private func replyNoActionNeeded(
+        id: String,
+        reason: String,
+        message: String = "User negated desktop actions or only asked a question; answer directly without reading foreground selection or touching the desktop."
+    ) async {
+        defer { toolTasks.removeValue(forKey: id) }
+        guard running, !Task.isCancelled else { return }
+        let payload = MiniCPMDesktopTools.encodeJSON([
+            "status": "no_action_needed",
+            "reason": reason,
+            "message": message,
+        ])
+        try? await sendRecordedToolResult(id: id, content: payload, timelineStatus: "no_action_needed")
+    }
+
     private func replyCancelledTaskRejected(id: String, taskID: String) async {
         defer { toolTasks.removeValue(forKey: id) }
         guard running, !Task.isCancelled else { return }
@@ -1494,8 +1610,14 @@ public actor MiniCPMRealtimeSession {
         }
         guard running, !Task.isCancelled else { return }
         let isMutating = MiniCPMDesktopTools.isMutatingOrInputCall(call)
-        // 执行前再次核对任务代次、目标版本与接管状态，确保排队期间发生改口或接管时绝不执行旧动作。
-        if isMutating, (pausedByUserTakeover || expectedGeneration != actionGeneration || expectedRevision != activeGoalRevision) {
+        // 执行前再次核对任务代次、目标版本与接管状态：
+        // 1) 无论读写工具，只要发生改口/接管导致代次或版本过期，一律不得执行旧队列动作；
+        // 2) 变更类动作额外复核当前是否处于人工接管暂停态。
+        if expectedGeneration != actionGeneration || expectedRevision != activeGoalRevision {
+            await replyUserInterrupted(id: call.id)
+            return
+        }
+        if isMutating, pausedByUserTakeover {
             await replyUserInterrupted(id: call.id)
             return
         }
@@ -1509,9 +1631,13 @@ public actor MiniCPMRealtimeSession {
             return
         }
         await dependencies.overlay?.show(state: .acting, detail: toolBadge(for: call))
-        // 关键修补（第三轮 P1·02 + PR04）：await 浮层返回后、真正派发执行器前再次复检运行状态、取消标志、任务代次、目标版本、接管与画面状态！
+        // 关键修补（第三轮 P1·02 + PR04 + 复审）：await 浮层返回后、真正派发执行器前再次复检运行状态、取消标志、任务代次、目标版本、接管与画面状态！
         guard running, !Task.isCancelled else { return }
-        if isMutating, (pausedByUserTakeover || expectedGeneration != actionGeneration || expectedRevision != activeGoalRevision) {
+        if expectedGeneration != actionGeneration || expectedRevision != activeGoalRevision {
+            await replyUserInterrupted(id: call.id)
+            return
+        }
+        if isMutating, pausedByUserTakeover {
             await replyUserInterrupted(id: call.id)
             return
         }
@@ -1528,8 +1654,8 @@ public actor MiniCPMRealtimeSession {
         }
         let result = await dependencies.tools.execute(call)
         guard running, !Task.isCancelled else { return }
-        // 竞态防迟到回调（04.2）：若执行期间已因用户改口或停止递增了代次/版本，丢弃旧迟到结果，绝不覆盖当前状态。
-        if isMutating, (expectedGeneration != actionGeneration || expectedRevision != activeGoalRevision) {
+        // 复审防迟到回传：改口或接管暂停后，无论读写工具，旧代次/旧版本的迟到结果一律丢弃，绝不回传给模型。
+        if expectedGeneration != actionGeneration || expectedRevision != activeGoalRevision {
             onLog?("minicpm dropped stale tool result call=\(call.id) expectedRev=\(expectedRevision) activeRev=\(activeGoalRevision)")
             return
         }
@@ -1544,8 +1670,7 @@ public actor MiniCPMRealtimeSession {
             completedToolRequestsInVoiceTurn[requestKey] = .now
         }
         do {
-            try await client?.sendToolResult(id: call.id, content: result)
-            timeline.record(.toolResultSent, anonymousID: call.id, status: status ?? "sent")
+            try await sendRecordedToolResult(id: call.id, content: result, timelineStatus: status ?? "sent")
             eventsContinuation.yield(.toolFinished)
         } catch {
             await fail("tool result failed")
@@ -1644,8 +1769,8 @@ public actor MiniCPMRealtimeSession {
             let perception = mode == .omni ? "你可以听、看屏幕。" : "你可以听用户的指令。"
             let earlyClause = duplexFlags.earlyPrepareEnabled
                 ? "听到可以独立成立的准备请求时，只调用一次 prepare_desktop；后面补充的条件归到原任务，用户提问时先回答；犹豫或否定语句绝不提前调用。"
-                : ""
-            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)\(earlyClause)规则：(1) 完整桌面任务（包括整理官网/网页内容写进备忘录、玩游戏到结束、点击、滚屏、保存/提交/覆盖、删除/付款）直接把用户完整原话传给 perform_desktop_request，不要拆成多个零碎工具。(2) 要保存、提交或覆盖时，按客户端给出的权限和当前目标处理；若返回 status=blocked，如实告诉用户卡点。(3) 仅需读取选中文字或当前网页时调 read_selected_text；直接写回光标用 insert_text_at_cursor；安全菜单用 press_front_app_menu。(4) 未收到 status=done 前绝不声称完成；收到 status=done 或 already_completed 后直接简短口头汇报并停止，绝不重复调用同一工具；删除/付款由本地确认框处理，无需口头反问。"
+                : "提前准备已关闭，不要提前操作应用；等用户完整表达明确的操作意愿后再调用 perform_desktop_request。"
+            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)\(earlyClause)规则：(0) 当用户只想问问题、解释概念（如区别/原理），或说了“先别打开/不要操作/可能要用/还没想好”时，严禁调用任何工具（包括 read_selected_text、prepare_desktop 与 perform_desktop_request），直接口头回答或追问需求；若用户明确说“别开A，改开B”，则只执行B。(1) 明确完整的桌面任务直接把用户完整原话传给 perform_desktop_request，不要拆成多个零碎工具。(2) 正在执行任务时用户问进度，只调用 get_task_status，绝不调用 read_selected_text 读取前台选区。(3) 要保存、提交或覆盖时，按客户端给出的权限和当前目标处理；若返回 status=blocked 或 no_action_needed，如实回答用户，不强行重试。(4) 未收到 status=done 前绝不声称完成；收到 status=done 或 already_completed 后简短汇报并停止；删除/付款由本地确认框处理。"
         }
         if locale.lowercased().hasPrefix("pt") {
             return "Você é o assistente do CPM DIVE. Para tarefas complexas (pesquisar num site, organizar e escrever em Notas), abra a página com perform_desktop_request, leia o texto completo com read_selected_text(scope=\"page\"), organize bem o conteúdo, abra o app de destino e escreva tudo de uma vez com insert_text_at_cursor. Nunca diga que concluiu antes de receber status=done."

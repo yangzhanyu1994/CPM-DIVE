@@ -53,6 +53,43 @@ public struct MiniCPMToolCall: Hashable, Sendable {
     }
 }
 
+/// `response.unit.started` 中白名单数组字段（`tool_events` / `standalone_events`）的脱敏形态观测，绝不含任何值或原文。
+public enum MiniCPMArrayFieldState: Hashable, Codable, Sendable {
+    case missing
+    case empty
+    case nonEmpty(count: Int, elementKeys: [String])
+    case malformed(actualType: String)
+}
+
+/// 单帧 `response.unit.started` 的脱敏结构与回执关联统计（不含原始报文或值内容）。
+public struct MiniCPMProtocolFieldObservation: Hashable, Codable, Sendable {
+    public var eventType: String
+    public var unitIndex: Int?
+    public var topLevelKeys: [String]
+    public var toolEventsState: MiniCPMArrayFieldState
+    public var standaloneEventsState: MiniCPMArrayFieldState
+    public var decodedToolAcks: Int
+    public var decodedStandaloneAcks: Int
+
+    public init(
+        eventType: String,
+        unitIndex: Int?,
+        topLevelKeys: [String],
+        toolEventsState: MiniCPMArrayFieldState,
+        standaloneEventsState: MiniCPMArrayFieldState,
+        decodedToolAcks: Int,
+        decodedStandaloneAcks: Int
+    ) {
+        self.eventType = eventType
+        self.unitIndex = unitIndex
+        self.topLevelKeys = topLevelKeys
+        self.toolEventsState = toolEventsState
+        self.standaloneEventsState = standaloneEventsState
+        self.decodedToolAcks = decodedToolAcks
+        self.decodedStandaloneAcks = decodedStandaloneAcks
+    }
+}
+
 /// 服务端 `session.created` 返回的非敏感能力项快照（严禁记录 API Key、token 或原始提示词）。
 public struct MiniCPMSessionCapabilities: Hashable, Codable, Sendable {
     public var fcDuplex: Bool?
@@ -435,7 +472,26 @@ public enum MiniCPMRealtimeProtocol: Sendable {
         )
     }
 
-    /// 从 `response.unit.started` 帧中解析服务端随同上报的已消费 `tool_result` 与 `standalone_event` 回执列表。
+    /// 提取 `session.created` 顶层及嵌套 `config`/`session`/`capabilities` 对象的白名单安全键名（不含任何值）。
+    public static func inspectCreatedEventKeys(_ text: String) -> [String] {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (object["type"] as? String) == "session.created"
+        else { return [] }
+        var keys = Set(object.keys.filter(isSafeMetadataKey))
+        for containerKey in ["config", "session", "capabilities"] {
+            if let nested = object[containerKey] as? [String: Any] {
+                for key in nested.keys where isSafeMetadataKey(key) {
+                    keys.insert("\(containerKey).\(key)")
+                }
+            }
+        }
+        return keys.sorted()
+    }
+
+    /// 从 `response.unit.started` 帧中解析服务端消费回执：
+    /// 优先解析 MiniCPM-o 5.5 官方协议的 `tool_events` 与 `standalone_events` 数组，
+    /// 并兼容 `consumed_tool_call_ids` / `consumed_event_ids` / `consumed` 变体。
     public static func decodeUnitConsumedAcks(_ text: String) -> [MiniCPMRealtimeEvent] {
         guard let data = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -443,40 +499,134 @@ public enum MiniCPMRealtimeProtocol: Sendable {
         else { return [] }
         let unitIndex = intValue(object["unit_index"])
         var acks: [MiniCPMRealtimeEvent] = []
-        let toolKeys = ["consumed_tool_call_ids", "tool_call_ids", "acked_tool_call_ids"]
-        for key in toolKeys {
-            if let ids = object[key] as? [String] {
-                for id in ids where !id.isEmpty {
-                    acks.append(.toolResultAck(id: id, consumed: true, unitIndex: unitIndex))
+        var seenToolIDs: Set<String> = []
+        var seenEventIDs: Set<String> = []
+
+        func appendToolAck(id: String, consumed: Bool) {
+            let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seenToolIDs.insert(trimmed).inserted else { return }
+            acks.append(.toolResultAck(id: trimmed, consumed: consumed, unitIndex: unitIndex))
+        }
+
+        func appendStandaloneAck(id: String, consumed: Bool) {
+            let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seenEventIDs.insert(trimmed).inserted else { return }
+            acks.append(.standaloneEventAck(id: trimmed, consumed: consumed, unitIndex: unitIndex))
+        }
+
+        // 1. 官方 MiniCPM-o 5.5 协议字段：`tool_events` 与 `standalone_events`。
+        if let rawToolEvents = object["tool_events"] as? [Any] {
+            for item in rawToolEvents {
+                if let str = item as? String {
+                    appendToolAck(id: str, consumed: true)
+                } else if let dict = item as? [String: Any] {
+                    let id = (dict["tool_call_id"] as? String)
+                        ?? (dict["call_id"] as? String)
+                        ?? (dict["id"] as? String)
+                        ?? ""
+                    let status = (dict["status"] as? String)?.lowercased()
+                    let ok = boolValue(dict["consumed"]) ?? (status != "rejected" && status != "failed" && status != "dropped")
+                    appendToolAck(id: id, consumed: ok)
                 }
             }
         }
-        let eventKeys = ["consumed_event_ids", "event_ids", "acked_event_ids", "consumed_standalone_event_ids"]
-        for key in eventKeys {
-            if let ids = object[key] as? [String] {
-                for id in ids where !id.isEmpty {
-                    acks.append(.standaloneEventAck(id: id, consumed: true, unitIndex: unitIndex))
+        if let rawStandaloneEvents = object["standalone_events"] as? [Any] {
+            for item in rawStandaloneEvents {
+                if let str = item as? String {
+                    appendStandaloneAck(id: str, consumed: true)
+                } else if let dict = item as? [String: Any] {
+                    let id = (dict["event_id"] as? String)
+                        ?? (dict["standalone_event_id"] as? String)
+                        ?? (dict["id"] as? String)
+                        ?? ""
+                    let status = (dict["status"] as? String)?.lowercased()
+                    let ok = boolValue(dict["consumed"]) ?? (status != "rejected" && status != "failed" && status != "dropped")
+                    appendStandaloneAck(id: id, consumed: ok)
                 }
+            }
+        }
+
+        // 2. 兼容其他常见回执字段名。
+        for key in ["consumed_tool_call_ids", "tool_call_ids", "acked_tool_call_ids"] {
+            if let ids = object[key] as? [String] {
+                for id in ids { appendToolAck(id: id, consumed: true) }
+            }
+        }
+        for key in ["consumed_event_ids", "event_ids", "acked_event_ids", "consumed_standalone_event_ids"] {
+            if let ids = object[key] as? [String] {
+                for id in ids { appendStandaloneAck(id: id, consumed: true) }
             }
         }
         if let consumed = object["consumed"] as? [[String: Any]] {
             for item in consumed {
                 let kind = (item["type"] as? String ?? item["kind"] as? String ?? "").lowercased()
                 let ok = boolValue(item["consumed"]) ?? true
-                if let tid = item["tool_call_id"] as? String, !tid.isEmpty {
-                    acks.append(.toolResultAck(id: tid, consumed: ok, unitIndex: unitIndex))
-                } else if let eid = item["event_id"] as? String, !eid.isEmpty {
-                    acks.append(.standaloneEventAck(id: eid, consumed: ok, unitIndex: unitIndex))
-                } else if let id = item["id"] as? String, !id.isEmpty {
+                if let tid = item["tool_call_id"] as? String {
+                    appendToolAck(id: tid, consumed: ok)
+                } else if let eid = item["event_id"] as? String {
+                    appendStandaloneAck(id: eid, consumed: ok)
+                } else if let id = item["id"] as? String {
                     if kind.contains("tool") {
-                        acks.append(.toolResultAck(id: id, consumed: ok, unitIndex: unitIndex))
+                        appendToolAck(id: id, consumed: ok)
                     } else if kind.contains("event") || kind.contains("standalone") {
-                        acks.append(.standaloneEventAck(id: id, consumed: ok, unitIndex: unitIndex))
+                        appendStandaloneAck(id: id, consumed: ok)
                     }
                 }
             }
         }
         return acks
+    }
+
+    /// 对 `response.unit.started` 帧进行脱敏结构观测：仅统计顶层安全键名、`tool_events`/`standalone_events` 形态与解码条数。
+    public static func inspectUnitEventStructure(_ text: String) -> MiniCPMProtocolFieldObservation? {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let eventType = object["type"] as? String,
+              eventType == "response.unit.started"
+        else { return nil }
+        let acks = decodeUnitConsumedAcks(text)
+        let toolAckCount = acks.reduce(into: 0) { count, event in
+            if case .toolResultAck = event { count += 1 }
+        }
+        let standaloneAckCount = acks.reduce(into: 0) { count, event in
+            if case .standaloneEventAck = event { count += 1 }
+        }
+        return MiniCPMProtocolFieldObservation(
+            eventType: eventType,
+            unitIndex: intValue(object["unit_index"]),
+            topLevelKeys: object.keys.filter(isSafeMetadataKey).sorted(),
+            toolEventsState: inspectArrayField(object["tool_events"]),
+            standaloneEventsState: inspectArrayField(object["standalone_events"]),
+            decodedToolAcks: toolAckCount,
+            decodedStandaloneAcks: standaloneAckCount
+        )
+    }
+
+    private static func inspectArrayField(_ raw: Any?) -> MiniCPMArrayFieldState {
+        guard let raw else { return .missing }
+        if raw is NSNull { return .missing }
+        guard let list = raw as? [Any] else {
+            return .malformed(actualType: String(describing: type(of: raw)))
+        }
+        if list.isEmpty { return .empty }
+        var elementKeys = Set<String>()
+        for item in list {
+            if let dict = item as? [String: Any] {
+                for key in dict.keys where isSafeMetadataKey(key) {
+                    elementKeys.insert(key)
+                }
+            } else if item is String {
+                elementKeys.insert("<string>")
+            }
+        }
+        return .nonEmpty(count: list.count, elementKeys: elementKeys.sorted())
+    }
+
+    private static func isSafeMetadataKey(_ key: String) -> Bool {
+        let lower = key.lowercased()
+        guard !lower.isEmpty, lower.count <= 48 else { return false }
+        let forbidden = ["key", "secret", "token", "auth", "password", "prompt", "audio", "video", "image"]
+        return !forbidden.contains(where: { lower.contains($0) })
     }
 
     public static func unitID(_ index: Int) -> String {

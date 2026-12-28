@@ -74,6 +74,8 @@ public actor MiniCPMRealtimeClient {
     private var continuation: AsyncThrowingStream<MiniCPMRealtimeEvent, Error>.Continuation?
     public private(set) var sessionID: String?
     public private(set) var sessionCapabilities: MiniCPMSessionCapabilities?
+    public private(set) var createdEventKeys: [String] = []
+    public private(set) var observedUnitStructures: [MiniCPMProtocolFieldObservation] = []
     public private(set) var requestID: String?
     private var created = false
     private var closed = false
@@ -127,6 +129,7 @@ public actor MiniCPMRealtimeClient {
             case .created(let sessionID):
                 self.sessionID = sessionID
                 self.sessionCapabilities = MiniCPMRealtimeProtocol.decodeSessionCapabilities(text)
+                self.createdEventKeys = MiniCPMRealtimeProtocol.inspectCreatedEventKeys(text)
                 created = true
             case .error(let code, let message):
                 await close()
@@ -200,6 +203,14 @@ public actor MiniCPMRealtimeClient {
                 if case .queueDone = event { continue }
                 continuation?.yield(event)
                 if case .unitStarted = event {
+                    if let obs = MiniCPMRealtimeProtocol.inspectUnitEventStructure(text) {
+                        if observedUnitStructures.count < 32 {
+                            observedUnitStructures.append(obs)
+                        } else if obs.decodedToolAcks > 0 || obs.decodedStandaloneAcks > 0 {
+                            observedUnitStructures.removeFirst()
+                            observedUnitStructures.append(obs)
+                        }
+                    }
                     for ack in MiniCPMRealtimeProtocol.decodeUnitConsumedAcks(text) {
                         continuation?.yield(ack)
                     }

@@ -252,13 +252,13 @@ private actor IntegrationDesktopState {
             case "input.tool_result":
                 if let callID = obj["tool_call_id"] as? String {
                     srv.sendText("""
-                    {"type":"input.tool_result.ack","tool_call_id":"\(callID)","consumed":true,"unit_index":1}
+                    {"type":"response.unit.started","unit_index":1,"input_id":"unit_000001","tool_events":[{"tool_call_id":"\(callID)","status":"consumed"}],"standalone_events":[]}
                     """)
                 }
             case "input.standalone_event":
                 if let eventID = obj["event_id"] as? String {
                     srv.sendText("""
-                    {"type":"input.standalone_event.ack","event_id":"\(eventID)","consumed":true,"unit_index":2}
+                    {"type":"response.unit.started","unit_index":2,"input_id":"unit_000002","tool_events":[],"standalone_events":[{"event_id":"\(eventID)","status":"consumed"}]}
                     """)
                     let pcm = MiniCPMPCM.encodeBase64([0.05, -0.05, 0.05, -0.05])
                     srv.sendText(#"{"type":"response.think.begin"}"#)
@@ -377,6 +377,7 @@ private actor IntegrationDesktopState {
         settings.mode = .omni
         settings.endpoint = server.endpointURL
         settings.generateAudio = true
+        settings.duplexFlags.earlyPrepareEnabled = true
 
         // 注意：未传 open 参数，完全使用生产级 URLSessionWebSocketTask！
         let session = MiniCPMRealtimeSession(
@@ -407,7 +408,7 @@ private actor IntegrationDesktopState {
         let audioData = try #require(Data(base64Encoded: audioB64))
         #expect(audioData.count == 16_000 * 4)
         #expect((appendInput["video_frames"] as? [String])?.count == 1)
-        try await waitUntil { await session.acknowledgedStandaloneEventIDs.contains("evt_boot_ack") }
+        try await waitUntil { await session.unmatchedAcknowledgementCount >= 1 }
 
         // 2. D1 边听边做 + 否定反例（真实 WebSocket 收发）。
         server.sendText(#"{"type":"response.tool_call.begin","tool_call_id":"tc_ws_prep"}"#)

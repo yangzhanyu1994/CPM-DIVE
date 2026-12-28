@@ -138,6 +138,7 @@ private actor D4RecordingTools: MiniCPMToolExecuting {
         var settings = MiniCPMRealtimeSettings()
         settings.enabled = true
         settings.mode = .audio
+        settings.duplexFlags.earlyPrepareEnabled = true
 
         let session = MiniCPMRealtimeSession(
             settings: settings,

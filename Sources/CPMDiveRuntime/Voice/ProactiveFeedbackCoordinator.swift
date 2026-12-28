@@ -50,7 +50,14 @@ public struct ProactiveFeedbackEvent: Hashable, Codable, Sendable {
     }
 }
 
-/// D3.1 四个独立交付状态：回执只表明服务端处理，绝不能证明用户听见或同意。
+/// 服务端消费状态：无唯一可关联回执时必须明确保留 `.unknown`，绝不靠后续单元或播报伪造 `.consumed`。
+public enum ProactiveConsumptionStatus: String, Hashable, Codable, Sendable {
+    case unknown
+    case consumed
+    case rejected
+}
+
+/// D3.1 四个独立交付状态：回执只表明服务端处理，绝不能证明用户听见或同意；中途打断单列。
 public struct ProactiveFeedbackDeliveryState: Hashable, Codable, Sendable {
     public var eventID: String
     public var taskID: String
@@ -59,12 +66,16 @@ public struct ProactiveFeedbackDeliveryState: Hashable, Codable, Sendable {
     public var kind: ProactiveFeedbackKind
     public var boundTarget: String?
     public var boundAction: String?
-    /// 1. 客户端已通过 `input.standalone_event` 发出。
+    /// 1. 客户端已通过 `input.standalone_event` 成功发出。
     public var sent: Bool
-    /// 2. 服务端已返回消费回执（绝不代表用户听见或同意）。
-    public var serverConsumed: Bool
-    /// 3. 助手实际开始播报该反馈。
+    /// 2. 服务端消费回执状态（`.unknown` / `.consumed` / `.rejected`；绝不代表用户听见或同意）。
+    public var consumptionStatus: ProactiveConsumptionStatus
+    /// 兼容快捷布尔读取：仅当存在唯一关联的已消费回执时为 `true`。
+    public var serverConsumed: Bool { consumptionStatus == .consumed }
+    /// 3. 本地已开始播放该事件的内容。
     public var spoken: Bool
+    /// 3b. 该事件播报中途是否被打断（单列区分）。
+    public var spokenInterrupted: Bool
     /// 4. 用户针对该当前目标与动作做出了明确确认。
     public var userConfirmed: Bool
 
@@ -77,8 +88,9 @@ public struct ProactiveFeedbackDeliveryState: Hashable, Codable, Sendable {
         self.boundTarget = event.boundTarget
         self.boundAction = event.boundAction
         self.sent = false
-        self.serverConsumed = false
+        self.consumptionStatus = .unknown
         self.spoken = false
+        self.spokenInterrupted = false
         self.userConfirmed = false
     }
 }
@@ -303,14 +315,33 @@ public struct ProactiveFeedbackCoordinator: Sendable {
         return ready
     }
 
-    /// 标记服务端 `standalone_event` 消费回执（状态 2；绝不改变 `spoken` 或 `userConfirmed`）。
-    public mutating func markServerConsumed(eventID: String, consumed: Bool) {
-        guard consumed, var state = statesByEventID[eventID] else { return }
-        if !state.serverConsumed {
-            state.serverConsumed = true
+    /// 标记服务端 `standalone_event` 消费回执（状态 2；仅可唯一关联当前会话事件 ID 时生效，绝不改变 `spoken` 或 `userConfirmed`）。
+    @discardableResult
+    public mutating func markServerConsumed(eventID: String, consumed: Bool) -> Bool {
+        guard var state = statesByEventID[eventID] else { return false }
+        if consumed {
+            if state.consumptionStatus != .consumed {
+                state.consumptionStatus = .consumed
+                statesByEventID[eventID] = state
+                metrics.serverConsumedCount += 1
+            }
+        } else {
+            state.consumptionStatus = .rejected
             statesByEventID[eventID] = state
-            metrics.serverConsumedCount += 1
         }
+        return true
+    }
+
+    /// 标记最近正在播报的主动事件在中途被打断（单列状态，不混淆为完整播报或用户同意）。
+    public mutating func markLatestSpokenInterrupted() {
+        guard let latestID = statesByEventID.values
+            .filter({ $0.spoken && !$0.spokenInterrupted })
+            .sorted(by: { $0.seq < $1.seq })
+            .last?.eventID,
+            var state = statesByEventID[latestID]
+        else { return }
+        state.spokenInterrupted = true
+        statesByEventID[latestID] = state
     }
 
     /// 标记模型已开始实际播报最近一条已发主动事件（状态 3；绝不改变 `userConfirmed`）。

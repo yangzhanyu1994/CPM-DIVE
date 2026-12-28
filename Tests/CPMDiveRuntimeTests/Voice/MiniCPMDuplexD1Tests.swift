@@ -119,7 +119,7 @@ private actor D1Recorder: MiniCPMToolExecuting {
             argumentsJSON: #"{"action":"open_app","target":"访达"}"#,
             errorMessage: "truncated json"
         ))
-        #expect(errored.contains("\"status\":\"rejected\""))
+        #expect(errored.contains("\"status\":\"error\"") && errored.contains("tool_call_parse_error"))
         #expect(await executorCalls.executed.isEmpty)
 
         // 2. 关闭提前操作开关时拒绝 prepare_desktop，同时保留正常 perform_desktop_request。
