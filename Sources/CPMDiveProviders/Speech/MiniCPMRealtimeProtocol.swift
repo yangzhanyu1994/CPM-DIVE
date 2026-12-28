@@ -38,18 +38,46 @@ public struct MiniCPMToolDeclaration: Hashable, Sendable {
     }
 }
 
+/// 工具调用携带非 null `error` 时的脱敏结构诊断（R4.5：绝不记录参数值、原始口述或隐私内容）。
+public struct MiniCPMToolCallErrorDiagnostic: Hashable, Codable, Sendable {
+    public var errorCategory: String
+    public var rawErrorType: String
+    public var argumentsType: String
+    public var missingRequiredFields: [String]
+
+    public init(
+        errorCategory: String,
+        rawErrorType: String,
+        argumentsType: String,
+        missingRequiredFields: [String]
+    ) {
+        self.errorCategory = errorCategory
+        self.rawErrorType = rawErrorType
+        self.argumentsType = argumentsType
+        self.missingRequiredFields = missingRequiredFields
+    }
+}
+
 /// Completed tool call from `response.tool_call.done`.
 public struct MiniCPMToolCall: Hashable, Sendable {
     public var id: String
     public var name: String
     public var argumentsJSON: String
     public var errorMessage: String?
+    public var errorDiagnostic: MiniCPMToolCallErrorDiagnostic?
 
-    public init(id: String, name: String, argumentsJSON: String, errorMessage: String? = nil) {
+    public init(
+        id: String,
+        name: String,
+        argumentsJSON: String,
+        errorMessage: String? = nil,
+        errorDiagnostic: MiniCPMToolCallErrorDiagnostic? = nil
+    ) {
         self.id = id
         self.name = name
         self.argumentsJSON = argumentsJSON
         self.errorMessage = errorMessage
+        self.errorDiagnostic = errorDiagnostic
     }
 }
 
@@ -668,24 +696,115 @@ public enum MiniCPMRealtimeProtocol: Sendable {
         } else {
             arguments = "{}"
         }
+        let argumentsType: String
+        var decodedArgKeys: Set<String> = []
+        if rawArguments == nil || rawArguments is NSNull {
+            argumentsType = "missing"
+        } else if let text = rawArguments as? String {
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                argumentsType = "string_empty"
+            } else if let d = text.data(using: .utf8),
+                      let dict = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                argumentsType = "string_json_object"
+                decodedArgKeys = Set(dict.keys)
+            } else {
+                argumentsType = "string_invalid_json"
+            }
+        } else if let dict = rawArguments as? [String: Any] {
+            argumentsType = "json_object"
+            decodedArgKeys = Set(dict.keys)
+        } else {
+            argumentsType = "other"
+        }
+
         var errorMessage: String?
-        let rawErrorCandidate: Any? = (object["error"] != nil && !(object["error"] is NSNull))
-            ? object["error"]
-            : ((call["error"] != nil && !(call["error"] is NSNull)) ? call["error"] : nil)
+        var errorDiagnostic: MiniCPMToolCallErrorDiagnostic?
+        let hasTopError = object["error"] != nil && !(object["error"] is NSNull)
+        let hasNestedError = !hasTopError && call["error"] != nil && !(call["error"] is NSNull)
+        let rawErrorCandidate: Any? = hasTopError ? object["error"] : (hasNestedError ? call["error"] : nil)
         if let rawError = rawErrorCandidate {
+            let rawErrorType: String
+            let errorCategory: String
             if let errorDict = rawError as? [String: Any] {
-                let candidate = (errorDict["message"] as? String) ?? (errorDict["code"] as? String)
-                let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                errorMessage = trimmed.isEmpty ? "unspecified_tool_error" : trimmed
+                rawErrorType = "object"
+                let rawCode = (errorDict["code"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let rawMsg = (errorDict["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let candidate = !rawMsg.isEmpty ? rawMsg : rawCode
+                errorMessage = candidate.isEmpty ? "unspecified_tool_error" : candidate
+                if !rawCode.isEmpty {
+                    errorCategory = "object_code:\(safeErrorTag(rawCode))"
+                } else if !rawMsg.isEmpty {
+                    errorCategory = "object_message:\(classifyErrorMessage(rawMsg))"
+                } else {
+                    errorCategory = "empty_object"
+                }
             } else if let errorText = rawError as? String {
+                rawErrorType = "string"
                 let trimmed = errorText.trimmingCharacters(in: .whitespacesAndNewlines)
                 errorMessage = trimmed.isEmpty ? "unspecified_tool_error" : trimmed
+                errorCategory = trimmed.isEmpty ? "empty_string" : "string:\(classifyErrorMessage(trimmed))"
+            } else if rawError is Bool {
+                rawErrorType = "bool"
+                errorCategory = "non_string_bool"
+                errorMessage = "unspecified_tool_error"
+            } else if rawError is NSNumber {
+                rawErrorType = "number"
+                errorCategory = "non_string_number"
+                errorMessage = "unspecified_tool_error"
+            } else if rawError is [Any] {
+                rawErrorType = "array"
+                errorCategory = "non_string_array"
+                errorMessage = "unspecified_tool_error"
             } else {
-                // 未知格式的错误对象（数字、布尔值、数组等）也必须保留错误存在性，确保零执行。
+                rawErrorType = "unknown"
+                errorCategory = "non_string_unknown"
                 errorMessage = "unspecified_tool_error"
             }
+            let required = requiredArguments(forTool: name)
+            let missingRequired = required.filter { !decodedArgKeys.contains($0) }.sorted()
+            errorDiagnostic = MiniCPMToolCallErrorDiagnostic(
+                errorCategory: hasNestedError ? "nested_\(errorCategory)" : errorCategory,
+                rawErrorType: rawErrorType,
+                argumentsType: argumentsType,
+                missingRequiredFields: missingRequired
+            )
         }
-        return MiniCPMToolCall(id: id, name: name, argumentsJSON: arguments, errorMessage: errorMessage)
+        return MiniCPMToolCall(
+            id: id,
+            name: name,
+            argumentsJSON: arguments,
+            errorMessage: errorMessage,
+            errorDiagnostic: errorDiagnostic
+        )
+    }
+
+    private static func requiredArguments(forTool name: String) -> [String] {
+        switch name {
+        case "perform_desktop_request", "run_desktop_action": return ["request"]
+        case "read_selected_text": return ["scope"]
+        case "insert_text_at_cursor": return ["text"]
+        case "press_front_app_menu": return ["title"]
+        case "prepare_desktop": return ["action", "target"]
+        case "control_task": return ["action"]
+        default: return []
+        }
+    }
+
+    private static func classifyErrorMessage(_ text: String) -> String {
+        let lower = text.lowercased()
+        if lower.contains("json") || lower.contains("parse") || lower.contains("decode") { return "json_parse_error" }
+        if lower.contains("schema") || lower.contains("required") || lower.contains("missing") { return "schema_validation_error" }
+        if lower.contains("unknown") && lower.contains("tool") { return "unknown_tool_name" }
+        if lower.contains("empty") { return "empty_call" }
+        if lower.contains("timeout") { return "timeout" }
+        return "server_error_len_\(text.count)"
+    }
+
+    private static func safeErrorTag(_ code: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-"))
+        let cleaned = code.unicodeScalars.filter { allowed.contains($0) }.prefix(32)
+        let s = String(String.UnicodeScalarView(cleaned))
+        return s.isEmpty ? "code" : s
     }
 
     private static func spokenText(_ steps: Any?) -> String {

@@ -349,7 +349,7 @@ public enum GoalCompletionVerifier: Sendable {
                 break
             case let .blocked(reason, _):
                 return .blocked(reason: reason)
-            case let .unverified(missing, _):
+            case let .unverified(missing, _, _, _):
                 return .incomplete(missing: missing)
             }
         }

@@ -2604,6 +2604,9 @@ final class AppComposition {
         if let rawEarly = env["VERSAILLES_MINICPM_TEST_EARLY_PREPARE"] {
             settings.duplexFlags.earlyPrepareEnabled = (rawEarly != "0" && rawEarly.lowercased() != "false")
         }
+        if let rawGenAudio = env["VERSAILLES_MINICPM_TEST_GENERATE_AUDIO"] {
+            settings.generateAudio = (rawGenAudio != "0" && rawGenAudio.lowercased() != "false")
+        }
         if let rawMode = env["VERSAILLES_MINICPM_TEST_MODE"], let parsed = MiniCPMRealtimeMode(rawValue: rawMode.lowercased()) {
             settings.mode = parsed
         }
@@ -2612,6 +2615,8 @@ final class AppComposition {
             settings.mode = .audio
         }
         let dryRun = env["VERSAILLES_MINICPM_TEST_DRY_RUN"] == "1"
+        let minimalToolsOnly = env["VERSAILLES_MINICPM_TEST_MINIMAL_TOOLS"] == "1"
+        let injectErrorReadTest = env["VERSAILLES_MINICPM_TEST_INJECT_ERROR_READ"] == "1"
         let waitActiveTool = env["VERSAILLES_MINICPM_TEST_WAIT_ACTIVE_TOOL"] != "0"
         let sendProbeStandalone = env["VERSAILLES_MINICPM_TEST_SEND_PROBE_EVENTS"] == "1"
         let tailSeconds = max(3, min(45, Int(env["VERSAILLES_MINICPM_TEST_TAIL_SECONDS"] ?? "") ?? 10))
@@ -2747,13 +2752,25 @@ final class AppComposition {
                 let unverifiedReason = await currentSession.lastTurnVerificationUnverifiedReason
                 let screenChanged = await currentSession.lastObservedScreenChanged
                 let fileAudit = await currentSession.lastFileTaskVerificationAudit
+                let fileAttempts = await currentSession.lastFileVerificationAttempts
+                let stopReason = await currentSession.lastTurnStopReason
+                if let readable = await currentSession.lastFileFirstReadableTimestamp {
+                    await stageTracker.markFileFirstReadable(at: readable)
+                }
+                if let stable = await currentSession.lastFileStableTimestamp {
+                    await stageTracker.markFileStable(at: stable)
+                }
                 if let fileReady = await currentSession.lastFileReadyTimestamp {
                     await stageTracker.markFileReady(at: fileReady)
+                }
+                if let finalVerify = await currentSession.lastVerificationFinishedTimestamp {
+                    await stageTracker.markFinalVerification(at: finalVerify)
                 }
                 if let fileAudit {
                     await stageTracker.recordFileAudit(fileAudit)
                 }
-                await stageTracker.markFinalVerification()
+                await stageTracker.recordFileVerificationAttempts(fileAttempts)
+                await stageTracker.recordTurnStopReason(stopReason)
                 let evaluation = MiniCPMToolOutcomeEvaluator.evaluate(
                     taskID: effectiveTaskID,
                     added: added,
@@ -2774,6 +2791,13 @@ final class AppComposition {
             }
         )
 
+        let toolsOverride: [MiniCPMToolDeclaration]? = minimalToolsOnly
+            ? MiniCPMDesktopTools.declarations(for: settings.duplexFlags).filter {
+                $0.name == MiniCPMDesktopTools.performDesktopRequest
+                    || $0.name == MiniCPMDesktopTools.getTaskStatus
+                    || $0.name == MiniCPMDesktopTools.controlTask
+            }
+            : nil
         let realtime = MiniCPMRealtimeSession(
             settings: settings,
             apiKey: apiKey,
@@ -2788,6 +2812,7 @@ final class AppComposition {
             locale: locale,
             paceUnits: true,
             idleTimeout: .seconds(max(30, wav.durationMs / 1000 + tailSeconds + 15)),
+            toolsOverride: toolsOverride,
             onLog: { ShortcutTrace.log($0) }
         )
 
@@ -2832,6 +2857,19 @@ final class AppComposition {
                 factSummary: "probe_stage_progress"
             ))
         }
+        // R4.4/02 同构建强制错误读取注入验证：在真实已签名运行会话中向协议解码入口注入带错读取/桌面调用，验证零读取零执行。
+        if injectErrorReadTest {
+            try? await Task.sleep(for: .milliseconds(1_500))
+            await realtime.injectSimulatedServerEventForTesting(
+                #"{"type":"response.tool_call.done","tool_call_id":"tc_inj_err_read_empty","call":{"name":"read_selected_text","arguments":"{\"scope\":\"selection\"}"},"error":""}"#
+            )
+            await realtime.injectSimulatedServerEventForTesting(
+                #"{"type":"response.tool_call.done","tool_call_id":"tc_inj_err_read_obj","call":{"name":"read_selected_text","arguments":"{\"scope\":\"page\"}"},"error":{}}"#
+            )
+            await realtime.injectSimulatedServerEventForTesting(
+                #"{"type":"response.tool_call.done","tool_call_id":"tc_inj_err_desktop_num","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"打开访达\"}"},"error":500}"#
+            )
+        }
 
         // 等待真实音频播完 + 尾段观察窗口；若有真实桌面工具仍在执行且启用等待，则最多顺延 30s 让其自然完成。
         let totalWaitMs = wav.durationMs + tailSeconds * 1000
@@ -2856,6 +2894,8 @@ final class AppComposition {
         let ackTools = Array(await realtime.acknowledgedToolResultIDs).sorted()
         let ackEvents = Array(await realtime.acknowledgedStandaloneEventIDs).sorted()
         let unmatchedAcks = await realtime.unmatchedAcknowledgementCount
+        let ackSummary = await realtime.ackDeliverySummary
+        let toolErrorDiagnostics = await realtime.toolErrorDiagnostics
         await realtime.stop()
         timingMonitorTask?.cancel()
         await currentSession?.stop()
@@ -2863,6 +2903,8 @@ final class AppComposition {
         let toolRecords = await recorder.records
         let stageTimings = await stageTracker.snapshotTimings()
         let fileVerificationAudit = await stageTracker.lastFileAudit
+        let fileVerificationAttempts = await stageTracker.fileAttempts
+        let turnStopReason = await stageTracker.turnStopReason
         let recorderFirstVisibleMs = await recorder.firstRealVisibleActionMs
         let firstRealVisibleActionMs: Int? = dryRun
             ? nil
@@ -2881,6 +2923,8 @@ final class AppComposition {
             buildCommit: buildCommit,
             mode: settings.mode.rawValue,
             dryRun: dryRun,
+            generateAudio: settings.generateAudio,
+            minimalToolsOnly: minimalToolsOnly,
             earlyPrepareEnabled: settings.duplexFlags.earlyPrepareEnabled,
             connected: connected,
             capabilities: capabilities,
@@ -2894,8 +2938,12 @@ final class AppComposition {
             signedCallLeadTimeMs: signedCallLeadTimeMs,
             signedVisibleActionLeadTimeMs: signedVisibleActionLeadTimeMs,
             arrivedBeforeSpeechEnd: arrivedBeforeSpeechEnd,
+            turnStopReason: turnStopReason,
             stageTimings: stageTimings,
             fileVerificationAudit: fileVerificationAudit,
+            fileVerificationAttempts: fileVerificationAttempts,
+            ackSummary: ackSummary,
+            toolErrorDiagnostics: toolErrorDiagnostics,
             acknowledgedToolResultIDs: ackTools,
             acknowledgedStandaloneEventIDs: ackEvents,
             unmatchedAcknowledgementCount: unmatchedAcks,
@@ -2947,22 +2995,27 @@ private actor MiniCPMDuplexLiveToolRecorder {
     }
 }
 
-/// 细粒度阶段计时（相对测试起点毫秒数），拆分模型等待与客户端规划/输入/观察/文件就绪/核验耗时。
+/// 细粒度阶段计时（相对测试起点毫秒数），拆分模型等待与客户端规划/输入/观察/首次核验/文件可读/稳定/末次核验耗时。
 private struct MiniCPMDuplexStageTimings: Codable, Sendable {
     var toolCallReceivedMs: Int?
     var authorizationCheckedMs: Int?
     var firstPlannerActionMs: Int?
     var firstInputDispatchedMs: Int?
     var firstObservableChangeMs: Int?
-    var actionReturnedMs: Int?
+    var firstVerificationMs: Int?
+    var fileFirstReadableMs: Int?
+    var fileStableMs: Int?
     var fileReadyMs: Int?
     var finalVerificationMs: Int?
+    var actionReturnedMs: Int?
 }
 
 private actor MiniCPMDuplexStageTracker {
     private let origin: ContinuousClock.Instant
     private var timings = MiniCPMDuplexStageTimings()
     private(set) var lastFileAudit: FileTaskVerificationAudit?
+    private(set) var fileAttempts: [FileTaskVerificationAttemptRecord] = []
+    private(set) var turnStopReason: String?
 
     init(origin: ContinuousClock.Instant) {
         self.origin = origin
@@ -2985,16 +3038,34 @@ private actor MiniCPMDuplexStageTracker {
         timings.actionReturnedMs = relMs()
     }
 
+    func markFileFirstReadable(at instant: ContinuousClock.Instant) {
+        if timings.fileFirstReadableMs == nil { timings.fileFirstReadableMs = relMs(instant) }
+    }
+
+    func markFileStable(at instant: ContinuousClock.Instant) {
+        if timings.fileStableMs == nil { timings.fileStableMs = relMs(instant) }
+    }
+
     func markFileReady(at instant: ContinuousClock.Instant) {
         if timings.fileReadyMs == nil { timings.fileReadyMs = relMs(instant) }
     }
 
-    func markFinalVerification() {
-        if timings.finalVerificationMs == nil { timings.finalVerificationMs = relMs() }
+    func markFinalVerification(at instant: ContinuousClock.Instant) {
+        let ms = relMs(instant)
+        if timings.firstVerificationMs == nil { timings.firstVerificationMs = ms }
+        timings.finalVerificationMs = ms
     }
 
     func recordFileAudit(_ audit: FileTaskVerificationAudit) {
         lastFileAudit = audit
+    }
+
+    func recordFileVerificationAttempts(_ attempts: [FileTaskVerificationAttemptRecord]) {
+        fileAttempts = attempts
+    }
+
+    func recordTurnStopReason(_ reason: String) {
+        turnStopReason = reason
     }
 
     func observeLoopTiming(_ event: LoopTimingEvent) {
@@ -3012,6 +3083,7 @@ private actor MiniCPMDuplexStageTracker {
                 timings.firstObservableChangeMs = ms
             }
         case .verificationFinished:
+            if timings.firstVerificationMs == nil { timings.firstVerificationMs = ms }
             timings.finalVerificationMs = ms
         default:
             break
@@ -3027,6 +3099,8 @@ private struct MiniCPMDuplexLiveReport: Codable, Sendable {
     var buildCommit: String
     var mode: String
     var dryRun: Bool
+    var generateAudio: Bool
+    var minimalToolsOnly: Bool
     var earlyPrepareEnabled: Bool
     var connected: Bool
     var capabilities: MiniCPMSessionCapabilities?
@@ -3043,8 +3117,13 @@ private struct MiniCPMDuplexLiveReport: Codable, Sendable {
     /// 有符号动作提前量 = speechEndMs - firstVisibleActionMs（负数表示晚于说完动作）。
     var signedVisibleActionLeadTimeMs: Int?
     var arrivedBeforeSpeechEnd: Bool
+    /// 与文件核验终态分开记录的协调器执行停止原因（done / limit / unverified / blocked / cancelled）。
+    var turnStopReason: String?
     var stageTimings: MiniCPMDuplexStageTimings
     var fileVerificationAudit: FileTaskVerificationAudit?
+    var fileVerificationAttempts: [FileTaskVerificationAttemptRecord]
+    var ackSummary: MiniCPMAckDeliverySummary
+    var toolErrorDiagnostics: [MiniCPMToolErrorDiagnosticRecord]
     var acknowledgedToolResultIDs: [String]
     var acknowledgedStandaloneEventIDs: [String]
     var unmatchedAcknowledgementCount: Int

@@ -110,7 +110,7 @@ struct FileTaskVerificationTests {
         let emptyOutcome = await verifier.verifyPostAction(
             spec: x7Spec, baseline: baseEmpty, taskID: "t_empty", revision: 1, settleTimeout: .milliseconds(50)
         )
-        if case .unverified(_, let audit) = emptyOutcome {
+        if case .unverified(_, let audit, _, _) = emptyOutcome {
             #expect(audit.newCopyCount == 0)
             #expect(audit.missingConditions.contains("no_new_file_in_destination"))
             #expect(audit.finalStatus == "unverified")
@@ -124,7 +124,7 @@ struct FileTaskVerificationTests {
         let wrongOutcome = await verifier.verifyPostAction(
             spec: x7Spec, baseline: baseEmpty, taskID: "t_wrong", revision: 1, settleTimeout: .milliseconds(50)
         )
-        if case .unverified(_, let audit) = wrongOutcome {
+        if case .unverified(_, let audit, _, _) = wrongOutcome {
             #expect(audit.missingConditions.contains("target_file_constraints_mismatch"))
         } else {
             Issue.record("Expected unverified on wrong language file, got \(wrongOutcome)")
@@ -137,7 +137,7 @@ struct FileTaskVerificationTests {
         let okOutcome = await verifier.verifyPostAction(
             spec: x7Spec, baseline: baseEmpty, taskID: "t_ok", revision: 1, settleTimeout: .milliseconds(200)
         )
-        if case .verified(let audit) = okOutcome {
+        if case .verified(let audit, _, _) = okOutcome {
             #expect(audit.newCopyCount == 1)
             #expect(audit.sourcePreserved == true)
             #expect(audit.contentMatched == true)
@@ -167,7 +167,7 @@ struct FileTaskVerificationTests {
         let movedOutcome = await verifier.verifyPostAction(
             spec: x7Spec, baseline: baseMove, taskID: "t_moved", revision: 1, settleTimeout: .milliseconds(50)
         )
-        if case .unverified(_, let audit) = movedOutcome {
+        if case .unverified(_, let audit, _, _) = movedOutcome {
             #expect(audit.sourcePreserved == false)
             #expect(audit.missingConditions.contains("source_moved_instead_of_copied"))
         } else {
@@ -183,7 +183,7 @@ struct FileTaskVerificationTests {
         let noVerOutcome = await verifier.verifyPostAction(
             spec: x8Spec, baseline: baseX8, taskID: "t_x8_nover", revision: 2, settleTimeout: .milliseconds(50)
         )
-        if case .unverified(_, let audit) = noVerOutcome {
+        if case .unverified(_, let audit, _, _) = noVerOutcome {
             #expect(audit.missingConditions.contains("target_file_constraints_mismatch"))
         } else {
             Issue.record("Expected unverified when filename lacks version, got \(noVerOutcome)")
@@ -200,7 +200,7 @@ struct FileTaskVerificationTests {
             spec: x8Spec, baseline: baseX8, taskID: "t_delayed", revision: 2, settleTimeout: .milliseconds(800)
         )
         await delayedWriter.value
-        if case .verified(let audit) = delayedOutcome {
+        if case .verified(let audit, _, _) = delayedOutcome {
             #expect(audit.firstCheckFailed == true)
             #expect(audit.newCopyCount == 1)
             #expect(audit.contentMatched == true)
@@ -297,6 +297,159 @@ struct FileTaskVerificationTests {
         #expect(eval.status == "unverified")
         #expect(eval.payload["file_verification_status"] == "unverified")
         #expect(eval.payload["file_new_copy_count"] == "0")
+        await coordinator.stop()
+    }
+
+    /// R4.3 / R4.4 迁移测试：非 X 系列型号（M3）、自定义目录名（产品文档库）、语义版本号 v1.10 > v1.9、
+    /// 以及受控源目录出现额外副本（*_副本.pdf）时诚实报 partial_extra_copy 且绝不擅自删除。
+    @Test func migrationNonXModelCustomDirSemanticVersionAndExtraCopyRejection() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cpmdive-migration-\(UUID().uuidString)", isDirectory: true)
+        let desktop = root.appendingPathComponent("Desktop", isDirectory: true)
+        let customSource = desktop.appendingPathComponent("产品文档库", isDirectory: true)
+        try FileManager.default.createDirectory(at: customSource, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let v19 = customSource.appendingPathComponent("M3_说明书_v1.9_ZH.pdf")
+        let v110 = customSource.appendingPathComponent("M3_说明书_v1.10_ZH.pdf")
+        try writeFixture("%PDF-1.4 M3 v1.9 OLD", to: v19)
+        try writeFixture("%PDF-1.4 M3 v1.10 NEWEST SEMANTIC VERSION", to: v110)
+
+        // 1. 语义版本排序校验：v1.10 必须排在 v1.9 之前！
+        #expect(LocalFileTaskVerifier.compareVersionDescending("M3_说明书_v1.10_ZH.pdf", "M3_说明书_v1.9_ZH.pdf") == true)
+        #expect(LocalFileTaskVerifier.extractSemanticVersion("M3_说明书_v1.10_ZH.pdf") == [1, 10])
+        #expect(LocalFileTaskVerifier.extractSemanticVersion("M3_说明书_v1.9_ZH.pdf") == [1, 9])
+
+        let spec = try #require(FileTaskSpec.parse(from: "从产品文档库把 M3 最新中文版说明书复制到桌面"))
+        #expect(spec.modelTag == "M3")
+        #expect(spec.sourceDirectoryHint == "产品文档库")
+        #expect(spec.destination == .desktop)
+
+        let verifier = LocalFileTaskVerifier(desktopDirectoryURL: desktop)
+        let baseline = verifier.captureBaseline(spec: spec)
+        #expect(baseline.sourceDirectoryURL?.lastPathComponent == "产品文档库")
+        #expect(baseline.matchingSourceCandidates.first?.fileName == "M3_说明书_v1.10_ZH.pdf")
+
+        // 2. 复制正确的 v1.10 到桌面，但同时在源目录意外留下一个 *_副本.pdf -> 必须拒绝（partial_extra_copy），且不删文件！
+        let desktopTarget = desktop.appendingPathComponent("M3_说明书_v1.10_ZH.pdf")
+        let extraInSource = customSource.appendingPathComponent("M3_说明书_v1.10_ZH_副本.pdf")
+        try FileManager.default.copyItem(at: v110, to: desktopTarget)
+        try FileManager.default.copyItem(at: v110, to: extraInSource)
+
+        let extraOutcome = await verifier.verifyPostAction(
+            spec: spec, baseline: baseline, taskID: "t_extra", revision: 1, settleTimeout: .milliseconds(50)
+        )
+        if case .unverified(_, let audit, _, _) = extraOutcome {
+            #expect(audit.finalStatus == "partial_extra_copy")
+            #expect(audit.newCopyCount == 1)
+            #expect(audit.unexpectedExtraCount == 1)
+            #expect(audit.missingConditions.contains("unexpected_extra_copy_in_source_dir"))
+        } else {
+            Issue.record("Expected partial_extra_copy when source dir has extra duplicate, got \(extraOutcome)")
+        }
+        // 核验器绝不能擅自删除额外文件。
+        #expect(FileManager.default.fileExists(atPath: extraInSource.path))
+
+        // 3. 清除额外副本后，首检即通过且记录文件首次可读与稳定时刻。
+        try FileManager.default.removeItem(at: extraInSource)
+        let cleanOutcome = await verifier.verifyPostAction(
+            spec: spec, baseline: baseline, taskID: "t_clean_m3", revision: 1, settleTimeout: .milliseconds(200)
+        )
+        if case .verified(let audit, let readableAt, let stableAt) = cleanOutcome {
+            #expect(audit.finalStatus == "verified")
+            #expect(audit.newCopyCount == 1)
+            #expect(audit.unexpectedExtraCount == 0)
+            #expect(audit.contentMatched == true)
+            #expect(audit.sourcePreserved == true)
+            #expect(readableAt != nil)
+            #expect(stableAt != nil)
+        } else {
+            Issue.record("Expected verified for clean M3 v1.10 copy, got \(cleanOutcome)")
+        }
+    }
+
+    /// R4.1 / R4.2 / R4.3：步骤执行后只读复查一旦确认目标文件就绪且无额外副本，立即早停规划并准确返回 completed，
+    /// 绝不多跑后续轮次耗尽步数或造出重复副本。
+    @Test func sessionCoordinatorStopsImmediatelyOncePostStepReadOnlyCheckPasses() async throws {
+        let ws = try makeIsolatedWorkspace()
+        defer { try? FileManager.default.removeItem(at: ws.root) }
+        let srcFile = ws.source.appendingPathComponent("X7_说明书_v1.2_ZH.pdf")
+        try writeFixture("%PDF-1.4 X7 ZH v1.2 EARLY STOP", to: srcFile)
+        let destFile = ws.desktop.appendingPathComponent("X7_说明书_v1.2_ZH.pdf")
+
+        // 模拟规划器每轮都只发一个步骤、永远不主动发 done（复现第三轮 round=1 复制完不发 done 导致继续空跑的根因）。
+        let copyStep = LoopTestFixtures.step(.press(try KeyCombo(key: "v", modifiers: [.command])), origin: .planner)
+        final class RoundBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            func bump() -> Int { lock.withLock { count += 1; return count } }
+            var value: Int { lock.withLock { count } }
+        }
+        let plannerRounds = RoundBox()
+        let router = FakeTurnRouter(
+            routeHandler: { _, _ in
+                _ = plannerRounds.bump()
+                return .planner(stream: makePlannedStream([.action(copyStep)]))
+            },
+            continueHandler: { _, _ in
+                _ = plannerRounds.bump()
+                return makePlannedStream([.action(copyStep)])
+            }
+        )
+        let executor = FakeStepExecutor(customHandler: { step in
+            // 模拟第一步执行时将文件落盘到目标桌面。
+            if !FileManager.default.fileExists(atPath: destFile.path) {
+                try? FileManager.default.copyItem(at: srcFile, to: destFile)
+            }
+            return ActionExecutionResult(step: step, outcome: .success, duration: .milliseconds(10), effectApplied: true)
+        })
+
+        let verifier = LocalFileTaskVerifier(desktopDirectoryURL: ws.desktop)
+        let coordinator = SessionCoordinator(
+            dependencies: .init(
+                router: router,
+                gate: FakeStepGate(),
+                executor: executor,
+                observer: FakeObserver(),
+                voice: FakeVoiceIO(),
+                overlay: LoopFakeOverlay(),
+                journal: ActionJournal(),
+                eventBus: EventBus(),
+                fileTaskVerifier: verifier
+            ),
+            configuration: .init(maxStepsPerTurn: 8, turnTimeLimit: .seconds(10), silentMode: true)
+        )
+        await coordinator.start(monitorVoice: false)
+        let transcript = Transcript(
+            id: UUID(),
+            text: "把测试资料夹里 X7 最新中文版说明书复制到桌面",
+            isFinal: true,
+            locale: "zh-CN",
+            confidence: 1,
+            startedAt: Date(),
+            updatedAt: Date(),
+            providerID: FastPathEngine.typedProviderID,
+            origin: .typed
+        )
+        await coordinator.runTurn(transcript: transcript)
+
+        // 仅需 1 轮即通过只读复查自动早停，绝不继续跑第 2 轮！
+        #expect(plannerRounds.value == 1)
+        let outcome = await coordinator.lastTurnOutcome
+        #expect(outcome == .completed)
+        let stopReason = await coordinator.lastTurnStopReason
+        #expect(stopReason == "done")
+        let audit = try #require(await coordinator.lastFileTaskVerificationAudit)
+        #expect(audit.finalStatus == "verified")
+        #expect(audit.newCopyCount == 1)
+        #expect(audit.unexpectedExtraCount == 0)
+        #expect(audit.firstCheckFailed == false)
+        let attempts = await coordinator.lastFileVerificationAttempts
+        #expect(attempts.count >= 1)
+        let readableTs = await coordinator.lastFileFirstReadableTimestamp
+        let stableTs = await coordinator.lastFileStableTimestamp
+        #expect(readableTs != nil)
+        #expect(stableTs != nil)
         await coordinator.stop()
     }
 }

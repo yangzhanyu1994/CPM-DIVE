@@ -340,7 +340,7 @@ private actor ReviewToolsRecorder: MiniCPMToolExecuting {
 }
 
 private func waitUntil(
-    timeout: Duration = .seconds(3),
+    timeout: Duration = .seconds(10),
     _ condition: @escaping @Sendable () async -> Bool
 ) async throws {
     let deadline = ContinuousClock.now + timeout

@@ -3,6 +3,76 @@ import CPMDiveCore
 import CPMDivePlatform
 import CPMDiveProviders
 
+/// 回执与交互状态四分列统计（R4.5：严格区分发送、应答、消费、拒绝、未决、实际播报与用户确认）。
+public struct MiniCPMAckDeliverySummary: Equatable, Hashable, Codable, Sendable {
+    public var toolResultsSent: Int
+    public var toolResultsAcked: Int
+    public var toolResultsConsumed: Int
+    public var toolResultsRejected: Int
+    public var toolResultsPending: Int
+    public var standaloneEventsSent: Int
+    public var standaloneEventsAcked: Int
+    public var standaloneEventsConsumed: Int
+    public var standaloneEventsRejected: Int
+    public var standaloneEventsPending: Int
+    public var unmatchedCount: Int
+    public var spokenFeedbackCount: Int
+    public var userConfirmedCount: Int
+
+    public init(
+        toolResultsSent: Int = 0,
+        toolResultsAcked: Int = 0,
+        toolResultsConsumed: Int = 0,
+        toolResultsRejected: Int = 0,
+        toolResultsPending: Int = 0,
+        standaloneEventsSent: Int = 0,
+        standaloneEventsAcked: Int = 0,
+        standaloneEventsConsumed: Int = 0,
+        standaloneEventsRejected: Int = 0,
+        standaloneEventsPending: Int = 0,
+        unmatchedCount: Int = 0,
+        spokenFeedbackCount: Int = 0,
+        userConfirmedCount: Int = 0
+    ) {
+        self.toolResultsSent = toolResultsSent
+        self.toolResultsAcked = toolResultsAcked
+        self.toolResultsConsumed = toolResultsConsumed
+        self.toolResultsRejected = toolResultsRejected
+        self.toolResultsPending = toolResultsPending
+        self.standaloneEventsSent = standaloneEventsSent
+        self.standaloneEventsAcked = standaloneEventsAcked
+        self.standaloneEventsConsumed = standaloneEventsConsumed
+        self.standaloneEventsRejected = standaloneEventsRejected
+        self.standaloneEventsPending = standaloneEventsPending
+        self.unmatchedCount = unmatchedCount
+        self.spokenFeedbackCount = spokenFeedbackCount
+        self.userConfirmedCount = userConfirmedCount
+    }
+}
+
+/// R4.5：单条带错工具调用的脱敏诊断记录（绝不含参数值或原始口述）。
+public struct MiniCPMToolErrorDiagnosticRecord: Equatable, Hashable, Codable, Sendable {
+    public var callSeq: Int
+    public var callID: String
+    public var toolName: String
+    public var relativeMs: Int
+    public var diagnostic: MiniCPMToolCallErrorDiagnostic
+
+    public init(
+        callSeq: Int,
+        callID: String,
+        toolName: String,
+        relativeMs: Int,
+        diagnostic: MiniCPMToolCallErrorDiagnostic
+    ) {
+        self.callSeq = callSeq
+        self.callID = callID
+        self.toolName = toolName
+        self.relativeMs = relativeMs
+        self.diagnostic = diagnostic
+    }
+}
+
 /// Events published by a foreground MiniCPM-o 5.5 session. Never carries secrets or raw media.
 public enum MiniCPMRealtimeSessionEvent: Hashable, Sendable {
     case connected(sessionID: String)
@@ -146,7 +216,16 @@ public actor MiniCPMRealtimeSession {
     /// 当前会话中已实际发送的 `input.tool_result` 与 `input.standalone_event` 匿名 ID，用于校验回执唯一关联。
     private var sentToolResultIDs: Set<String> = []
     private var sentStandaloneEventIDs: Set<String> = []
+    private var rejectedToolResultIDs: Set<String> = []
+    private var rejectedStandaloneEventIDs: Set<String> = []
     private var unmatchedAckCount = 0
+    /// 脱敏播报与用户确认计数，与服务端消费严格分开统计（R4.5）。
+    private var spokenFeedbackCount = 0
+    private var userConfirmedCount = 0
+    /// R4.5：脱敏工具调用错误诊断清单（仅匿名序号、工具名、错误类别、参数类型与缺失字段，绝不含原文）。
+    private var toolErrorRecords: [MiniCPMToolErrorDiagnosticRecord] = []
+    private var toolCallSequence = 0
+    private let toolsOverride: [MiniCPMToolDeclaration]?
     /// 服务端在 `session.created` 返回的非敏感能力项。
     private var negotiatedCapabilities: MiniCPMSessionCapabilities?
     private var negotiatedCreatedKeys: [String] = []
@@ -182,6 +261,7 @@ public actor MiniCPMRealtimeSession {
         idleCheckInterval: Duration = .seconds(1),
         speechActivityThreshold: Float = 0.025,
         initiallyPausedByTakeover: Bool = false,
+        toolsOverride: [MiniCPMToolDeclaration]? = nil,
         onLog: (@Sendable (String) -> Void)? = nil,
         open: (@Sendable (MiniCPMRealtimeConfiguration) throws -> any MiniCPMRealtimeSocket)? = nil
     ) {
@@ -199,6 +279,7 @@ public actor MiniCPMRealtimeSession {
         self.idleCheckInterval = idleCheckInterval > .zero ? idleCheckInterval : .milliseconds(50)
         self.speechActivityThreshold = speechActivityThreshold
         self.pausedByUserTakeover = initiallyPausedByTakeover
+        self.toolsOverride = toolsOverride
         self.onLog = onLog
         self.open = open
         self.muted = !settings.generateAudio
@@ -230,7 +311,7 @@ public actor MiniCPMRealtimeSession {
             mode: settings.mode,
             apiKey: apiKey,
             systemPrompt: prompt,
-            tools: MiniCPMDesktopTools.declarations(for: settings.duplexFlags),
+            tools: toolsOverride ?? MiniCPMDesktopTools.declarations(for: settings.duplexFlags),
             generateAudio: settings.generateAudio && !muted,
             maxSliceNums: settings.maxSliceNums
         )
@@ -247,7 +328,13 @@ public actor MiniCPMRealtimeSession {
         latestTrustedAuthorizationVerdict = .allowAction
         sentToolResultIDs.removeAll(keepingCapacity: false)
         sentStandaloneEventIDs.removeAll(keepingCapacity: false)
+        rejectedToolResultIDs.removeAll(keepingCapacity: false)
+        rejectedStandaloneEventIDs.removeAll(keepingCapacity: false)
         unmatchedAckCount = 0
+        spokenFeedbackCount = 0
+        userConfirmedCount = 0
+        toolErrorRecords.removeAll(keepingCapacity: false)
+        toolCallSequence = 0
         consumedToolResultIDs.removeAll(keepingCapacity: false)
         consumedStandaloneEventIDs.removeAll(keepingCapacity: false)
         lastStartedUnitIndex = nil
@@ -517,12 +604,16 @@ public actor MiniCPMRealtimeSession {
     /// 登记用户对冲突/高危提示的明确确认（严格绑定当前版本、目标与动作；服务端回执绝不等于确认）。
     @discardableResult
     public func confirmProactivePrompt(eventID: String, target: String, action: String) -> Bool {
-        feedbackCoordinator.recordUserConfirmation(
+        let confirmed = feedbackCoordinator.recordUserConfirmation(
             eventID: eventID,
             activeRevision: activeGoalRevision,
             target: target,
             action: action
         )
+        if confirmed {
+            userConfirmedCount += 1
+        }
+        return confirmed
     }
 
     public func hasValidProactiveConfirmation(taskID: String, target: String, action: String) -> Bool {
@@ -577,6 +668,36 @@ public actor MiniCPMRealtimeSession {
     public var acknowledgedStandaloneEventIDs: Set<String> { consumedStandaloneEventIDs }
     public var latestStartedUnitIndex: Int? { lastStartedUnitIndex }
     public var latestCommittedUnitIndex: Int? { lastCommittedUnitIndex }
+    public var toolErrorDiagnostics: [MiniCPMToolErrorDiagnosticRecord] { toolErrorRecords }
+
+    /// R4.5：分列发送数、应答数、消费数、拒绝数、未决数，以及实际播报数与用户确认数。
+    public var ackDeliverySummary: MiniCPMAckDeliverySummary {
+        let toolAcked = consumedToolResultIDs.union(rejectedToolResultIDs)
+        let eventAcked = consumedStandaloneEventIDs.union(rejectedStandaloneEventIDs)
+        return MiniCPMAckDeliverySummary(
+            toolResultsSent: sentToolResultIDs.count,
+            toolResultsAcked: toolAcked.count,
+            toolResultsConsumed: consumedToolResultIDs.count,
+            toolResultsRejected: rejectedToolResultIDs.count,
+            toolResultsPending: sentToolResultIDs.subtracting(toolAcked).count,
+            standaloneEventsSent: sentStandaloneEventIDs.count,
+            standaloneEventsAcked: eventAcked.count,
+            standaloneEventsConsumed: consumedStandaloneEventIDs.count,
+            standaloneEventsRejected: rejectedStandaloneEventIDs.count,
+            standaloneEventsPending: sentStandaloneEventIDs.subtracting(eventAcked).count,
+            unmatchedCount: unmatchedAckCount,
+            spokenFeedbackCount: spokenFeedbackCount,
+            userConfirmedCount: userConfirmedCount
+        )
+    }
+
+    /// 仅供受控测试入口注入模拟服务端 JSON 帧（走完全相同的协议解码与准入拦截路径，验证同一构建在真机上读取前拒绝）。
+    public func injectSimulatedServerEventForTesting(_ rawJSON: String) async {
+        guard running else { return }
+        if let event = try? MiniCPMRealtimeProtocol.decodeEvent(rawJSON) {
+            await handle(event)
+        }
+    }
 
     /// 登记来自可信或不可信通道的新用户输入事件（04.1 / 04.2 / 04.3）：
     /// - 网页文字（`.untrustedPageContent`）绝不能改变任务目标或版本号；
@@ -916,9 +1037,13 @@ public actor MiniCPMRealtimeSession {
             timeline.record(.toolCallDelta, anonymousID: id)
         case .toolResultAck(let id, let consumed, _):
             let matched = !id.isEmpty && sentToolResultIDs.contains(id)
-            if consumed, matched {
-                consumedToolResultIDs.insert(id)
-            } else if !id.isEmpty, !matched {
+            if matched {
+                if consumed {
+                    consumedToolResultIDs.insert(id)
+                } else {
+                    rejectedToolResultIDs.insert(id)
+                }
+            } else if !id.isEmpty {
                 unmatchedAckCount += 1
             }
             let statusTag = !matched ? "unmatched" : (consumed ? "consumed" : "rejected")
@@ -928,6 +1053,8 @@ public actor MiniCPMRealtimeSession {
             if matched {
                 if consumed {
                     consumedStandaloneEventIDs.insert(id)
+                } else {
+                    rejectedStandaloneEventIDs.insert(id)
                 }
                 _ = feedbackCoordinator.markServerConsumed(eventID: id, consumed: consumed)
             } else if !id.isEmpty {
@@ -944,6 +1071,7 @@ public actor MiniCPMRealtimeSession {
             guard !dropInterruptedSpeech else { break }
             if !text.isEmpty {
                 if spokenText.isEmpty {
+                    spokenFeedbackCount += 1
                     feedbackCoordinator.markNextEventSpoken()
                 }
                 spokenText += text
@@ -1007,11 +1135,27 @@ public actor MiniCPMRealtimeSession {
     private func startTool(_ call: MiniCPMToolCall) {
         guard !call.id.isEmpty, !handledTools.contains(call.id) else { return }
         handledTools.insert(call.id)
+        toolCallSequence += 1
 
         // 0. 复审硬约束：任何带解析/服务端错误的工具调用（无论读取、输入、菜单、准备、控制还是桌面请求）
-        // 一律零执行、零内容回传，仅返回脱敏错误。
+        // 一律零执行、零内容回传，仅返回脱敏错误并记录脱敏诊断。
         if let error = call.errorMessage, !error.isEmpty {
             let callID = call.id
+            let relMs = timeline.snapshot.last?.relativeMs ?? 0
+            let diag = call.errorDiagnostic ?? MiniCPMToolCallErrorDiagnostic(
+                errorCategory: "unspecified",
+                rawErrorType: "unknown",
+                argumentsType: "unknown",
+                missingRequiredFields: []
+            )
+            toolErrorRecords.append(MiniCPMToolErrorDiagnosticRecord(
+                callSeq: toolCallSequence,
+                callID: callID,
+                toolName: call.name.isEmpty ? "<empty>" : call.name,
+                relativeMs: relMs,
+                diagnostic: diag
+            ))
+            onLog?("minicpm tool_error seq=\(toolCallSequence) id=\(callID) tool=\(call.name) cat=\(diag.errorCategory) rawType=\(diag.rawErrorType) argType=\(diag.argumentsType) missing=\(diag.missingRequiredFields.joined(separator: ","))")
             toolTasks[callID] = Task { [weak self] in
                 await self?.replyToolCallParseError(id: callID)
             }

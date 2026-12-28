@@ -318,13 +318,26 @@ public actor SessionCoordinator {
     public private(set) var lastTurnVerificationUnverifiedReason: String?
     /// 最近一轮 `runTurn` 的唯一权威终态，防止出现“成功一步后达上限/失败却被外部评估器报 done”。
     public private(set) var lastTurnOutcome: SessionTurnOutcome = .noAction
+    /// 最近一轮 `runTurn` 的执行停止原因（与文件核验结果严格分列，如 done / limit / unverified / blocked / cancelled）。
+    public private(set) var lastTurnStopReason: String = "none"
     /// 最近一轮文件任务的脱敏独立核验记录（与界面、语音和工具回复共用同一事实源）。
     public private(set) var lastFileTaskVerificationAudit: FileTaskVerificationAudit?
+    /// 最近一轮文件任务的逐次核验尝试记录（R4.1 保留首检与每次补救/末次核验历史）。
+    public private(set) var lastFileVerificationAttempts: [FileTaskVerificationAttemptRecord] = []
     /// 最近一轮文件任务目标文件首次核验就绪的单调时间戳。
     public private(set) var lastFileReadyTimestamp: ContinuousClock.Instant?
+    /// 目标文件首次可读的单调时间戳（未观察到则为 nil）。
+    public private(set) var lastFileFirstReadableTimestamp: ContinuousClock.Instant?
+    /// 目标文件内容稳定的单调时间戳（未观察到则为 nil）。
+    public private(set) var lastFileStableTimestamp: ContinuousClock.Instant?
+    /// 最近一次真正末次核验完成的单调时间戳。
+    public private(set) var lastVerificationFinishedTimestamp: ContinuousClock.Instant?
     /// 当前回合动作前采集的目标目录与源目录基线（非文件任务为 nil）。
     private var turnFileBaseline: FileDirectoryBaseline?
     private var turnFileSpec: FileTaskSpec?
+    /// 记录本回合是否曾首检失败（永久保留，后续补救成功绝不回填为首次通过）。
+    private var fileFirstCheckEverFailed = false
+    private var turnStartedInstant: ContinuousClock.Instant?
     /// 当前多步任务的可视化子目标状态机（单步普通任务为 nil，零额外开销）。
     private var turnChecklist: GoalChecklist?
     /// 防止端到端网页调研管道在触发导航子目标时递归重入。
@@ -2446,10 +2459,17 @@ public actor SessionCoordinator {
             lastTurnVerificationBlockReason = nil
             lastTurnVerificationUnverifiedReason = nil
             lastTurnOutcome = .noAction
+            lastTurnStopReason = "none"
             lastFileTaskVerificationAudit = nil
+            lastFileVerificationAttempts = []
             lastFileReadyTimestamp = nil
+            lastFileFirstReadableTimestamp = nil
+            lastFileStableTimestamp = nil
+            lastVerificationFinishedTimestamp = nil
             turnFileBaseline = nil
             turnFileSpec = nil
+            fileFirstCheckEverFailed = false
+            turnStartedInstant = ContinuousClock.now
         }
         // P0 动作前：若为文件任务，先确认目标目录身份/读写权限并采集同名冲突基线；目录不明或无权限直接阻断。
         if !inWebResearchNavigation,
@@ -4511,6 +4531,46 @@ public actor SessionCoordinator {
                 }
             }
 
+            // R4.2 写入后先只读复查 + R4.3 全部条件一旦满足立即停止规划：
+            // 防止规划器在文件已成功落盘后继续盲目重跑（耗尽步数上限或按出额外 *_副本 文件）。
+            if !sawTerminal,
+               executedSteps > stepsBefore,
+               !inWebResearchNavigation,
+               !isCompletionVerificationBypassedForCurrentTurn,
+               let fileSpec = turnFileSpec,
+               let baseline = turnFileBaseline {
+                let checkStart = ContinuousClock.now
+                let stepOutcome = await dependencies.fileTaskVerifier.verifyPostAction(
+                    spec: fileSpec,
+                    baseline: baseline,
+                    taskID: activeTurnID?.uuidString ?? "turn",
+                    revision: 1,
+                    settleTimeout: .zero,
+                    priorFirstCheckFailed: fileFirstCheckEverFailed
+                )
+                recordFileVerificationAttempt(trigger: "post_step_readonly", startedAt: checkStart, outcome: stepOutcome)
+                switch stepOutcome {
+                case .verified:
+                    diagnose("file_verify early_stop=true status=verified new_copies=\(stepOutcome.audit.newCopyCount) first_fail=\(stepOutcome.audit.firstCheckFailed)")
+                    turnChecklist?.markAllDone()
+                    sawTerminal = true
+                case let .unverified(_, audit, _, _):
+                    if audit.unexpectedExtraCount > 0 {
+                        let warn = "Read-only file check found unexpected extra copy (new_copies=\(audit.newCopyCount), extras=\(audit.unexpectedExtraCount)). Do NOT press Cmd+D or duplicate again and do NOT delete files; check target directory state first."
+                        pendingPlannerNote = PlannerRoundPolicy.joinedNotes(pendingPlannerNote, warn)
+                    } else if audit.newCopyCount == 0 {
+                        let recentLines = await currentTurnHistory().suffix(4).compactMap(\.redactedLine)
+                        let triedCopyOrPaste = recentLines.contains { $0.contains("cmd+v") || $0.contains("cmd+c") || $0.contains("cmd+d") }
+                        if triedCopyOrPaste {
+                            let hint = "Read-only check after copy/paste found 0 matching files in destination (\(audit.destinationLabel)). Do NOT press Cmd+D to duplicate in place; verify the source file is selected with Cmd+C, switch focus cleanly to the destination directory, and paste once with Cmd+V."
+                            pendingPlannerNote = PlannerRoundPolicy.joinedNotes(pendingPlannerNote, hint)
+                        }
+                    }
+                case .blocked:
+                    break
+                }
+            }
+
             // 独立完成验收门（Completion Verifier）：在规划器声称 `done` 前先拦截核验，
             // 防止“刚打开应用/卡在登录窗/没写入内容/目标不可见/数值未回读/游戏未结束”就提前谎报完成。
             let verificationSpec = TaskExecutionSpec.resolve(
@@ -4530,18 +4590,17 @@ public actor SessionCoordinator {
                 var fileVerificationOutcome: FileTaskVerificationOutcome?
                 if let fileSpec = turnFileSpec ?? verificationSpec.fileTaskSpec {
                     let baseline = turnFileBaseline ?? dependencies.fileTaskVerifier.captureBaseline(spec: fileSpec)
+                    let checkStart = ContinuousClock.now
                     let outcome = await dependencies.fileTaskVerifier.verifyPostAction(
                         spec: fileSpec,
                         baseline: baseline,
                         taskID: activeTurnID?.uuidString ?? "turn",
-                        revision: 1
+                        revision: 1,
+                        priorFirstCheckFailed: fileFirstCheckEverFailed
                     )
                     fileVerificationOutcome = outcome
-                    lastFileTaskVerificationAudit = outcome.audit
-                    if case .verified = outcome {
-                        lastFileReadyTimestamp = ContinuousClock.now
-                    }
-                    diagnose("file_verify status=\(outcome.audit.finalStatus) new_copies=\(outcome.audit.newCopyCount) first_fail=\(outcome.audit.firstCheckFailed) missing=\(outcome.audit.missingConditions.joined(separator: ","))")
+                    recordFileVerificationAttempt(trigger: "done_gate", startedAt: checkStart, outcome: outcome)
+                    diagnose("file_verify status=\(outcome.audit.finalStatus) new_copies=\(outcome.audit.newCopyCount) extras=\(outcome.audit.unexpectedExtraCount) first_fail=\(outcome.audit.firstCheckFailed) missing=\(outcome.audit.missingConditions.joined(separator: ","))")
                 }
                 var verdict = GoalCompletionVerifier.verifyDeterministic(
                     request: transcript.text,
@@ -5087,16 +5146,18 @@ public actor SessionCoordinator {
     }
 
     private func handleTurnLimitReached(message: String, generation: UInt64) async {
-        // 文件任务即便达到步数/超时上限，也补采一次零等待只读独立核验审计，保证报告可追溯终态。
-        if let fileSpec = turnFileSpec, let baseline = turnFileBaseline, lastFileTaskVerificationAudit == nil {
+        // R4.3：到达步数/超时上限时无条件执行一次最终只读核验（保留首检失败历史），分开记录执行停止原因与文件结果。
+        if let fileSpec = turnFileSpec, let baseline = turnFileBaseline {
+            let checkStart = ContinuousClock.now
             let auditOutcome = await dependencies.fileTaskVerifier.verifyPostAction(
                 spec: fileSpec,
                 baseline: baseline,
                 taskID: activeTurnID?.uuidString ?? "turn",
                 revision: 1,
-                settleTimeout: .zero
+                settleTimeout: .zero,
+                priorFirstCheckFailed: fileFirstCheckEverFailed
             )
-            lastFileTaskVerificationAudit = auditOutcome.audit
+            recordFileVerificationAttempt(trigger: "final_on_limit", startedAt: checkStart, outcome: auditOutcome)
         }
         await presentFailure(message, generation: generation)
         // L-R7-2: `speakReply` is a suspension point; never teardown/transition for a
@@ -5105,6 +5166,52 @@ public actor SessionCoordinator {
         launchDetachedTeardownIfActive(generation: generation)
         await emitTiming(stage: .turnFinished, detail: "limit")
         await transition(to: .idle, detail: nil, expectedGeneration: generation)
+    }
+
+    /// 统一登记每一次独立文件核验尝试（R4.1 逐次核验记录 + 永久锁存首检失败历史）。
+    private func recordFileVerificationAttempt(
+        trigger: String,
+        startedAt: ContinuousClock.Instant,
+        outcome: FileTaskVerificationOutcome
+    ) {
+        let finishedAt = ContinuousClock.now
+        let origin = turnStartedInstant ?? startedAt
+        func relMs(_ instant: ContinuousClock.Instant) -> Int {
+            let elapsed = instant - origin
+            return max(0, Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
+        }
+        let audit = outcome.audit
+        if lastFileVerificationAttempts.isEmpty && audit.finalStatus != "verified" {
+            fileFirstCheckEverFailed = true
+        }
+        if audit.firstCheckFailed {
+            fileFirstCheckEverFailed = true
+        }
+        if let readable = outcome.fileFirstReadableAt, lastFileFirstReadableTimestamp == nil {
+            lastFileFirstReadableTimestamp = readable
+        }
+        if let stable = outcome.fileStableAt, lastFileStableTimestamp == nil {
+            lastFileStableTimestamp = stable
+        }
+        if case .verified = outcome, lastFileReadyTimestamp == nil {
+            lastFileReadyTimestamp = outcome.fileStableAt ?? outcome.fileFirstReadableAt ?? finishedAt
+        }
+        lastVerificationFinishedTimestamp = finishedAt
+        var finalAudit = audit
+        finalAudit.firstCheckFailed = fileFirstCheckEverFailed || audit.firstCheckFailed
+        lastFileTaskVerificationAudit = finalAudit
+        lastFileVerificationAttempts.append(FileTaskVerificationAttemptRecord(
+            attemptIndex: lastFileVerificationAttempts.count + 1,
+            trigger: trigger,
+            startedRelativeMs: relMs(startedAt),
+            finishedRelativeMs: relMs(finishedAt),
+            status: finalAudit.finalStatus,
+            newCopyCount: finalAudit.newCopyCount,
+            unexpectedExtraCount: finalAudit.unexpectedExtraCount,
+            missingConditions: finalAudit.missingConditions,
+            fileFirstReadableRelativeMs: outcome.fileFirstReadableAt.map(relMs),
+            fileStableRelativeMs: outcome.fileStableAt.map(relMs)
+        ))
     }
 
     // MARK: - Single Step Pipeline
@@ -7514,6 +7621,7 @@ public actor SessionCoordinator {
         if stage == .turnFinished {
             guard !finishedTurnIDs.contains(clock.turnID) else { return }
             finishedTurnIDs.insert(clock.turnID)
+            lastTurnStopReason = detail ?? "unknown"
             lastTurnOutcome = Self.classifyTurnOutcome(
                 detail: detail,
                 blockReason: lastTurnVerificationBlockReason,

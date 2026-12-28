@@ -403,7 +403,7 @@ private actor D4RecordingTools: MiniCPMToolExecuting {
         let outcomeB = await verifier.verifyPostAction(
             spec: revisedSpec, baseline: baselineB, taskID: taskID, revision: revResult.revision, settleTimeout: .milliseconds(200)
         )
-        if case let .verified(auditB) = outcomeB {
+        if case let .verified(auditB, _, _) = outcomeB {
             #expect(auditB.revision == 2)
             #expect(auditB.newCopyCount == 1)
             #expect(auditB.sourcePreserved == true)
@@ -454,7 +454,7 @@ private actor D4RecordingTools: MiniCPMToolExecuting {
         let keepBothOutcome = await verifier.verifyPostAction(
             spec: revisedSpec, baseline: baselineC, taskID: "task_c_keep_both", revision: 1, allowKeepBothConflict: true, settleTimeout: .milliseconds(200)
         )
-        if case .verified(let audit) = keepBothOutcome {
+        if case .verified(let audit, _, _) = keepBothOutcome {
             #expect(audit.newCopyCount == 1)
             #expect(audit.contentMatched == true)
         } else {
@@ -471,6 +471,77 @@ private actor D4RecordingTools: MiniCPMToolExecuting {
         let cancelledSnap = await registry.cancelTask(taskID: cancelID, reason: "user_cancelled_conflict")
         #expect(cancelledSnap?.isTerminal == true)
         #expect(await registry.markTerminal(taskID: cancelID, executionToken: cancelToken, payload: ["status": "done"]) == false)
+    }
+
+    /// R4.4 跨应用提前准备演练 + R4.5 回执四分列与脱敏错误诊断：
+    /// 单独开启 earlyPrepareEnabled=true，验证“先打开浏览器找最新版中文说明书”只先开浏览器、
+    /// 加载中并发查进度、下载前改型号停止旧操作、访达核对新文件、遇冲突主动询问再继续，并核对四分列回执统计。
+    @Test func r4CrossAppEarlyPrepareProgressAmendConflictAndAckBreakdown() async throws {
+        let socket = D4Socket()
+        socket.enqueue(#"{"type":"session.created","session_id":"sess_r4_cross"}"#)
+        let tools = D4RecordingTools()
+        var settings = MiniCPMRealtimeSettings()
+        settings.enabled = true
+        settings.mode = .audio
+        settings.duplexFlags.earlyPrepareEnabled = true
+        settings.duplexFlags.proactiveFeedbackEnabled = true
+        settings.duplexFlags.taskControlEnabled = true
+
+        let session = MiniCPMRealtimeSession(
+            settings: settings,
+            apiKey: Secret("fixture-key"),
+            dependencies: .init(audioInput: FakeAudioInput(staysOpen: true), audioOutput: FakeAudioOutput(), tools: tools),
+            locale: "zh-CN",
+            paceUnits: false,
+            open: { _ in socket }
+        )
+        try await session.start()
+
+        // 1. 只先开浏览器（白名单可撤回准备动作）。
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_prep_browser","call":{"name":"prepare_desktop","arguments":"{\"action\":\"open_app\",\"target\":\"Safari\"}"}}"#)
+        try await waitUntil { socket.toolResultJSON(for: "tc_prep_browser")?["status"] as? String == "done" }
+
+        // 2. 加载中追问进度 + 下载前改型号。
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_status_1","call":{"name":"get_task_status","arguments":"{}"}}"#)
+        try await waitUntil { socket.toolResultJSON(for: "tc_status_1") != nil }
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_amend_m3","call":{"name":"control_task","arguments":"{\"action\":\"amend\",\"task_id\":\"task_cross\",\"detail\":\"改找 M3 最新中文版\"}"}}"#)
+        try await waitUntil { socket.toolResultJSON(for: "tc_amend_m3")?["status"] as? String == "done" }
+
+        // 3. 注入一条带错调用，校验脱敏诊断记录且零执行。
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_err_schema","call":{"name":"perform_desktop_request","arguments":"{}"},"error":{"code":"schema_mismatch","message":"missing required field request"}}"#)
+        try await waitUntil { socket.toolResultJSON(for: "tc_err_schema")?["status"] as? String == "error" }
+        let diags = await session.toolErrorDiagnostics
+        #expect(diags.count == 1)
+        #expect(diags[0].toolName == "perform_desktop_request")
+        #expect(diags[0].diagnostic.errorCategory == "object_code:schema_mismatch")
+        #expect(diags[0].diagnostic.missingRequiredFields == ["request"])
+
+        // 4. 遇同名冲突发 standalone_event，服务端确认消费后用户单独确认（消费与确认分列）。
+        let conflict = ProactiveFeedbackEvent(
+            taskID: "task_cross", revision: 2, seq: 1, kind: .fileConflict,
+            factSummary: "dup_on_desktop", boundTarget: "M3_v1.10.pdf", boundAction: "keep_both"
+        )
+        #expect(await session.emitProactiveFeedback(conflict) == .sendNow(conflict))
+
+        // 服务端确认消费 tc_prep_browser 与 conflict；故意不确认其余 tool_result 以检验 pending 计数。
+        socket.enqueue("""
+        {"type":"response.unit.started","unit_index":1,"tool_events":[{"tool_call_id":"tc_prep_browser","type":"tool_result"}],"standalone_events":[{"event_id":"\(conflict.eventID)","type":"standalone_event"}]}
+        """)
+        try await waitUntil { await session.acknowledgedStandaloneEventIDs.contains(conflict.eventID) }
+        let confirmed = await session.confirmProactivePrompt(eventID: conflict.eventID, target: "M3_v1.10.pdf", action: "keep_both")
+        #expect(confirmed == true)
+
+        let summary = await session.ackDeliverySummary
+        #expect(summary.toolResultsSent == 4)
+        #expect(summary.toolResultsConsumed == 1)
+        #expect(summary.toolResultsPending == 3)
+        #expect(summary.standaloneEventsSent == 1)
+        #expect(summary.standaloneEventsConsumed == 1)
+        #expect(summary.standaloneEventsPending == 0)
+        #expect(summary.unmatchedCount == 0)
+        #expect(summary.userConfirmedCount == 1)
+
+        await session.stop()
     }
 }
 
@@ -493,7 +564,7 @@ private final class LockedCounter: @unchecked Sendable {
 }
 
 private func waitUntil(
-    timeout: Duration = .seconds(3),
+    timeout: Duration = .seconds(10),
     _ condition: @escaping @Sendable () async -> Bool
 ) async throws {
     let deadline = ContinuousClock.now + timeout

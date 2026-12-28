@@ -155,9 +155,33 @@ public struct FileTaskSpec: Equatable, Hashable, Codable, Sendable {
         return nil
     }
 
+    /// 通用提取用户指令中提及的源目录名称提示（严禁硬编码具体样本路径或测试目录名）。
     private static func parseSourceHint(_ text: String) -> String? {
-        if text.contains("CPM-DIVE-测试资料夹") { return "CPM-DIVE-测试资料夹" }
-        if text.contains("测试资料夹") { return "CPM-DIVE-测试资料夹" }
+        // 1. 优先匹配显式引号/书名号包裹的目录名（如「产品文档库」/“测试资料夹”）。
+        if let quotedRegex = try? NSRegularExpression(pattern: #"[「“\"《]([^「」“”\"《》]{2,40})[」”\"》]\s*(?:文件夹|资料夹|目录|folder|directory)?"#, options: [.caseInsensitive]) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            if let match = quotedRegex.firstMatch(in: text, range: range),
+               let r = Range(match.range(at: 1), in: text) {
+                let candidate = String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty { return candidate }
+            }
+        }
+        // 2. 匹配中文“把/从/在 <目录名>(文件夹|资料夹|文档库|目录)”的通用表达（使用 ICU 标准 \p{Han}）。
+        if let zhRegex = try? NSRegularExpression(pattern: #"(?:从|在|把|打开|进入)\s*([A-Za-z0-9_\-\p{Han}]{1,32}?(?:资料夹|文件夹|文档库|目录))"#) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            if let match = zhRegex.firstMatch(in: text, range: range),
+               let r = Range(match.range(at: 1), in: text) {
+                return String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        // 3. 匹配英文 "from/in <name> folder/directory"。
+        if let enRegex = try? NSRegularExpression(pattern: #"(?:from|in)\s+(?:the\s+)?([A-Za-z0-9_\-]{2,32})\s+(?:folder|directory)"#, options: [.caseInsensitive]) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            if let match = enRegex.firstMatch(in: text, range: range),
+               let r = Range(match.range(at: 1), in: text) {
+                return String(text[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
         return nil
     }
 
@@ -239,6 +263,7 @@ public struct FileDirectoryBaseline: Equatable, Sendable {
     public var destinationWritable: Bool
     public var existingFiles: [String: FileEntrySnapshot]
     public var sourceDirectoryURL: URL?
+    public var sourceBaselineFiles: [String: FileEntrySnapshot]
     public var matchingSourceCandidates: [FileEntrySnapshot]
     public var preExistingConflicts: [String]
 
@@ -250,6 +275,7 @@ public struct FileDirectoryBaseline: Equatable, Sendable {
         destinationWritable: Bool,
         existingFiles: [String: FileEntrySnapshot],
         sourceDirectoryURL: URL? = nil,
+        sourceBaselineFiles: [String: FileEntrySnapshot] = [:],
         matchingSourceCandidates: [FileEntrySnapshot] = [],
         preExistingConflicts: [String] = []
     ) {
@@ -260,8 +286,47 @@ public struct FileDirectoryBaseline: Equatable, Sendable {
         self.destinationWritable = destinationWritable
         self.existingFiles = existingFiles
         self.sourceDirectoryURL = sourceDirectoryURL
+        self.sourceBaselineFiles = sourceBaselineFiles
         self.matchingSourceCandidates = matchingSourceCandidates
         self.preExistingConflicts = preExistingConflicts
+    }
+}
+
+/// 单次文件核验尝试的脱敏记录（R4.1 逐次核验轨迹，绝不含绝对路径或文件内容）。
+public struct FileTaskVerificationAttemptRecord: Equatable, Hashable, Codable, Sendable {
+    public var attemptIndex: Int
+    public var trigger: String
+    public var startedRelativeMs: Int
+    public var finishedRelativeMs: Int
+    public var status: String
+    public var newCopyCount: Int
+    public var unexpectedExtraCount: Int
+    public var missingConditions: [String]
+    public var fileFirstReadableRelativeMs: Int?
+    public var fileStableRelativeMs: Int?
+
+    public init(
+        attemptIndex: Int,
+        trigger: String,
+        startedRelativeMs: Int,
+        finishedRelativeMs: Int,
+        status: String,
+        newCopyCount: Int,
+        unexpectedExtraCount: Int,
+        missingConditions: [String],
+        fileFirstReadableRelativeMs: Int? = nil,
+        fileStableRelativeMs: Int? = nil
+    ) {
+        self.attemptIndex = attemptIndex
+        self.trigger = trigger
+        self.startedRelativeMs = startedRelativeMs
+        self.finishedRelativeMs = finishedRelativeMs
+        self.status = status
+        self.newCopyCount = newCopyCount
+        self.unexpectedExtraCount = unexpectedExtraCount
+        self.missingConditions = missingConditions
+        self.fileFirstReadableRelativeMs = fileFirstReadableRelativeMs
+        self.fileStableRelativeMs = fileStableRelativeMs
     }
 }
 
@@ -277,6 +342,7 @@ public struct FileTaskVerificationAudit: Equatable, Hashable, Codable, Sendable 
     public var destinationPermissionOK: Bool
     public var existingConflictCount: Int
     public var newCopyCount: Int
+    public var unexpectedExtraCount: Int
     public var sourcePreserved: Bool?
     public var contentMatched: Bool?
     public var firstCheckFailed: Bool
@@ -294,6 +360,7 @@ public struct FileTaskVerificationAudit: Equatable, Hashable, Codable, Sendable 
         destinationPermissionOK: Bool,
         existingConflictCount: Int,
         newCopyCount: Int,
+        unexpectedExtraCount: Int = 0,
         sourcePreserved: Bool?,
         contentMatched: Bool?,
         firstCheckFailed: Bool,
@@ -310,6 +377,7 @@ public struct FileTaskVerificationAudit: Equatable, Hashable, Codable, Sendable 
         self.destinationPermissionOK = destinationPermissionOK
         self.existingConflictCount = existingConflictCount
         self.newCopyCount = newCopyCount
+        self.unexpectedExtraCount = unexpectedExtraCount
         self.sourcePreserved = sourcePreserved
         self.contentMatched = contentMatched
         self.firstCheckFailed = firstCheckFailed
@@ -318,16 +386,34 @@ public struct FileTaskVerificationAudit: Equatable, Hashable, Codable, Sendable 
     }
 }
 
-/// 文件任务独立核验终态。
+/// 文件任务独立核验终态（附带文件首次可读与内容稳定时刻，未观察到则留空）。
 public enum FileTaskVerificationOutcome: Equatable, Sendable {
-    case verified(audit: FileTaskVerificationAudit)
-    case unverified(missing: String, audit: FileTaskVerificationAudit)
+    case verified(audit: FileTaskVerificationAudit, fileFirstReadableAt: ContinuousClock.Instant? = nil, fileStableAt: ContinuousClock.Instant? = nil)
+    case unverified(missing: String, audit: FileTaskVerificationAudit, fileFirstReadableAt: ContinuousClock.Instant? = nil, fileStableAt: ContinuousClock.Instant? = nil)
     case blocked(reason: String, audit: FileTaskVerificationAudit)
 
     public var audit: FileTaskVerificationAudit {
         switch self {
-        case let .verified(audit), let .unverified(_, audit), let .blocked(_, audit):
+        case let .verified(audit, _, _), let .unverified(_, audit, _, _), let .blocked(_, audit):
             return audit
+        }
+    }
+
+    public var fileFirstReadableAt: ContinuousClock.Instant? {
+        switch self {
+        case let .verified(_, readable, _), let .unverified(_, _, readable, _):
+            return readable
+        case .blocked:
+            return nil
+        }
+    }
+
+    public var fileStableAt: ContinuousClock.Instant? {
+        switch self {
+        case let .verified(_, _, stable), let .unverified(_, _, _, stable):
+            return stable
+        case .blocked:
+            return nil
         }
     }
 }
@@ -387,22 +473,19 @@ public struct LocalFileTaskVerifier: Sendable {
         let resolvedSourceURL: URL?
         if let sourceOverrideURL {
             resolvedSourceURL = sourceOverrideURL
-        } else if let hint = spec.sourceDirectoryHint {
-            let candidate = desktopDirectoryURL.appendingPathComponent(hint, isDirectory: true)
-            var isDir: ObjCBool = false
-            if fm.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue {
-                resolvedSourceURL = candidate
-            } else {
-                resolvedSourceURL = nil
-            }
         } else {
-            resolvedSourceURL = nil
+            resolvedSourceURL = Self.resolveControlledSourceDirectory(
+                spec: spec,
+                searchRoots: [desktopDirectoryURL, documentsDirectoryURL, downloadsDirectoryURL],
+                fileManager: fm
+            )
         }
 
+        var sourceBaselineFiles: [String: FileEntrySnapshot] = [:]
         var sourceCandidates: [FileEntrySnapshot] = []
         if let resolvedSourceURL, fm.isReadableFile(atPath: resolvedSourceURL.path) {
-            let sourceFiles = Self.snapshotDirectory(resolvedSourceURL, fileManager: fm)
-            sourceCandidates = sourceFiles.values
+            sourceBaselineFiles = Self.snapshotDirectory(resolvedSourceURL, fileManager: fm)
+            sourceCandidates = sourceBaselineFiles.values
                 .filter { Self.matchesSpec($0.fileName, spec: spec, ignoreVersionInName: true) }
                 .sorted { Self.compareVersionDescending($0.fileName, $1.fileName) }
         }
@@ -422,19 +505,70 @@ public struct LocalFileTaskVerifier: Sendable {
             destinationWritable: writable,
             existingFiles: existing,
             sourceDirectoryURL: resolvedSourceURL,
+            sourceBaselineFiles: sourceBaselineFiles,
             matchingSourceCandidates: sourceCandidates,
             preExistingConflicts: conflicts.sorted()
         )
     }
 
-    /// P0 动作后：限时等待写入稳定，重新读取目标位置并独立核实名称、份数、字节内容与源文件保留情况。
+    /// 通用解析受控源目录（仅枚举用户已授权根目录的直接一级子目录，绝不硬编码目录名也不递归扫描全盘）。
+    private static func resolveControlledSourceDirectory(
+        spec: FileTaskSpec,
+        searchRoots: [URL],
+        fileManager fm: FileManager
+    ) -> URL? {
+        let hintLower = spec.sourceDirectoryHint?.lowercased()
+        // 1. 先按指令中的目录名提示匹配直接子目录（支持精确或子串匹配，如“测试资料夹”匹配“CPM-DIVE-测试资料夹”）。
+        if let hintLower, !hintLower.isEmpty {
+            for root in searchRoots {
+                guard let children = try? fm.contentsOfDirectory(
+                    at: root,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                ) else { continue }
+                for child in children {
+                    guard (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { continue }
+                    let nameLower = child.lastPathComponent.lowercased()
+                    if nameLower == hintLower || nameLower.contains(hintLower) {
+                        return child
+                    }
+                }
+            }
+        }
+        // 2. 若未显式点名目录或未命中名字，再在目标直接一级子目录中查找唯一包含匹配候选文件的受控子目录。
+        guard spec.modelTag != nil || spec.expectedExtension != nil else { return nil }
+        for root in searchRoots {
+            guard let children = try? fm.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            var matchedDirs: [URL] = []
+            for child in children {
+                guard (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                      fm.isReadableFile(atPath: child.path)
+                else { continue }
+                let files = snapshotDirectory(child, fileManager: fm)
+                if files.values.contains(where: { matchesSpec($0.fileName, spec: spec, ignoreVersionInName: true) }) {
+                    matchedDirs.append(child)
+                }
+            }
+            if matchedDirs.count == 1 {
+                return matchedDirs[0]
+            }
+        }
+        return nil
+    }
+
+    /// P0 动作后：限时等待写入稳定，重新读取目标位置与受控源目录，独立核实名称、份数、字节内容、源文件保留与零额外副本。
     public func verifyPostAction(
         spec: FileTaskSpec,
         baseline: FileDirectoryBaseline,
         taskID: String,
         revision: Int,
         allowKeepBothConflict: Bool = false,
-        settleTimeout: Duration = .milliseconds(1_200)
+        settleTimeout: Duration = .milliseconds(1_200),
+        priorFirstCheckFailed: Bool = false
     ) async -> FileTaskVerificationOutcome {
         guard let destURL = baseline.destinationURL else {
             let audit = FileTaskVerificationAudit(
@@ -482,17 +616,39 @@ public struct LocalFileTaskVerifier: Sendable {
             }
         }
 
-        // 限时等待写入稳定并保留首检结果（首检失败不回填为首次通过）。
+        // 限时等待写入稳定并保留首检结果（首检失败不回填为首次通过）；同时记录文件首次可读与内容稳定时刻。
         let fm = FileManager.default
         let deadline = ContinuousClock.now + settleTimeout
-        var firstCheckFailed = false
+        var firstCheckFailed = priorFirstCheckFailed
         var attempt = 0
         var lastOutcome: FileTaskVerificationOutcome?
+        var fileFirstReadableAt: ContinuousClock.Instant?
+        var fileStableAt: ContinuousClock.Instant?
+        var previousMatchedSnapshot: FileEntrySnapshot?
 
         while true {
             attempt += 1
             let currentDest = Self.snapshotDirectory(destURL, fileManager: fm)
             let currentSource = baseline.sourceDirectoryURL.map { Self.snapshotDirectory($0, fileManager: fm) }
+            let added = Self.newOrChangedFiles(before: baseline.existingFiles, after: currentDest)
+            let matchingNew = added.filter { Self.matchesSpec($0.fileName, spec: spec, ignoreVersionInName: false) }
+            let now = ContinuousClock.now
+            if let firstMatch = matchingNew.first, firstMatch.byteSize > 0 {
+                if fileFirstReadableAt == nil {
+                    fileFirstReadableAt = now
+                }
+                if let prev = previousMatchedSnapshot,
+                   prev.fileName == firstMatch.fileName,
+                   prev.byteSize == firstMatch.byteSize,
+                   prev.contentFingerprint == firstMatch.contentFingerprint {
+                    if fileStableAt == nil { fileStableAt = now }
+                } else {
+                    previousMatchedSnapshot = firstMatch
+                    if settleTimeout == .zero, fileStableAt == nil {
+                        fileStableAt = now
+                    }
+                }
+            }
             let outcome = Self.evaluateSinglePass(
                 spec: spec,
                 baseline: baseline,
@@ -500,10 +656,17 @@ public struct LocalFileTaskVerifier: Sendable {
                 currentSource: currentSource,
                 taskID: taskID,
                 revision: revision,
-                firstCheckFailed: firstCheckFailed
+                firstCheckFailed: firstCheckFailed,
+                fileFirstReadableAt: fileFirstReadableAt,
+                fileStableAt: fileStableAt
             )
             if case .verified = outcome {
-                return outcome
+                // 若有超时窗口，多采样一次确认字节与指纹稳定；零等待模式直接返回。
+                if settleTimeout == .zero || fileStableAt != nil || ContinuousClock.now >= deadline {
+                    return outcome
+                }
+                try? await Task.sleep(for: .milliseconds(60))
+                continue
             }
             if attempt == 1 {
                 firstCheckFailed = true
@@ -523,18 +686,38 @@ public struct LocalFileTaskVerifier: Sendable {
         currentSource: [String: FileEntrySnapshot]?,
         taskID: String,
         revision: Int,
-        firstCheckFailed: Bool
+        firstCheckFailed: Bool,
+        fileFirstReadableAt: ContinuousClock.Instant?,
+        fileStableAt: ContinuousClock.Instant?
     ) -> FileTaskVerificationOutcome {
         let added = newOrChangedFiles(before: baseline.existingFiles, after: currentDest)
         let matchingNew = added.filter { matchesSpec($0.fileName, spec: spec, ignoreVersionInName: false) }
         var missing: [String] = []
+        var unexpectedExtraCount = 0
 
         if added.isEmpty {
             missing.append("no_new_file_in_destination")
         } else if matchingNew.isEmpty {
             missing.append("target_file_constraints_mismatch")
         } else if matchingNew.count > 1 {
+            unexpectedExtraCount += matchingNew.count - 1
             missing.append("multiple_matching_files_created")
+        }
+
+        // 目标目录中若伴随出现了不合条件的额外新文件，记为额外条目（绝不擅自删除）。
+        let nonMatchingNewDest = added.count - matchingNew.count
+        if !matchingNew.isEmpty && nonMatchingNewDest > 0 {
+            unexpectedExtraCount += nonMatchingNewDest
+            missing.append("unexpected_extra_file_in_destination")
+        }
+
+        // R4.3/R4.4：检查受控源目录是否多出额外副本（例如在访达内误按 Cmd+D 生成的 *_副本.pdf）。
+        if let currentSource {
+            let sourceAdded = newOrChangedFiles(before: baseline.sourceBaselineFiles, after: currentSource)
+            if !sourceAdded.isEmpty {
+                unexpectedExtraCount += sourceAdded.count
+                missing.append("unexpected_extra_copy_in_source_dir")
+            }
         }
 
         var sourcePreserved: Bool? = nil
@@ -563,7 +746,15 @@ public struct LocalFileTaskVerifier: Sendable {
             missing.append("empty_target_file")
         }
 
-        let passed = missing.isEmpty && matchingNew.count == 1
+        let passed = missing.isEmpty && matchingNew.count == 1 && unexpectedExtraCount == 0
+        let finalStatus: String
+        if passed {
+            finalStatus = "verified"
+        } else if matchingNew.count == 1 && unexpectedExtraCount > 0 && contentMatched != false && sourcePreserved != false {
+            finalStatus = "partial_extra_copy"
+        } else {
+            finalStatus = "unverified"
+        }
         let audit = FileTaskVerificationAudit(
             taskID: taskID,
             revision: revision,
@@ -575,19 +766,22 @@ public struct LocalFileTaskVerifier: Sendable {
             destinationPermissionOK: true,
             existingConflictCount: baseline.preExistingConflicts.count,
             newCopyCount: matchingNew.count,
+            unexpectedExtraCount: unexpectedExtraCount,
             sourcePreserved: sourcePreserved,
             contentMatched: contentMatched,
             firstCheckFailed: firstCheckFailed,
             missingConditions: missing,
-            finalStatus: passed ? "verified" : "unverified"
+            finalStatus: finalStatus
         )
         if passed {
-            return .verified(audit: audit)
+            return .verified(audit: audit, fileFirstReadableAt: fileFirstReadableAt, fileStableAt: fileStableAt)
         }
         let readableMissing = missing.joined(separator: ",")
         return .unverified(
-            missing: "目标目录(\(baseline.destinationLabel))尚未独立核实到符合条件的文件结果（缺失：\(readableMissing)）。仅打开访达或按键不足以证明复制/保存完成。",
-            audit: audit
+            missing: "目标目录(\(baseline.destinationLabel))文件核验未完整通过（状态：\(finalStatus)，缺失：\(readableMissing)）。存在额外副本时不擅自删除，请核对受控目录。",
+            audit: audit,
+            fileFirstReadableAt: fileFirstReadableAt,
+            fileStableAt: fileStableAt
         )
     }
 
@@ -638,19 +832,28 @@ public struct LocalFileTaskVerifier: Sendable {
         return true
     }
 
-    private static func compareVersionDescending(_ lhs: String, _ rhs: String) -> Bool {
-        extractVersionNumber(lhs) > extractVersionNumber(rhs)
+    /// 语义版本号降序比较（确保 v1.10 > v1.9 > v1.2，避免浮点数把 1.10 误判为 1.1）。
+    public static func compareVersionDescending(_ lhs: String, _ rhs: String) -> Bool {
+        let lv = extractSemanticVersion(lhs)
+        let rv = extractSemanticVersion(rhs)
+        let maxLen = max(lv.count, rv.count)
+        for i in 0..<maxLen {
+            let a = i < lv.count ? lv[i] : 0
+            let b = i < rv.count ? rv[i] : 0
+            if a != b { return a > b }
+        }
+        return lhs > rhs
     }
 
-    private static func extractVersionNumber(_ fileName: String) -> Double {
-        guard let regex = try? NSRegularExpression(pattern: #"v(\d+(?:\.\d+)?)"#, options: [.caseInsensitive]) else {
-            return 0
+    public static func extractSemanticVersion(_ fileName: String) -> [Int] {
+        guard let regex = try? NSRegularExpression(pattern: #"v(\d+(?:\.\d+)*)"#, options: [.caseInsensitive]) else {
+            return []
         }
         let range = NSRange(fileName.startIndex..<fileName.endIndex, in: fileName)
         guard let match = regex.firstMatch(in: fileName, range: range),
               let swiftRange = Range(match.range(at: 1), in: fileName)
-        else { return 0 }
-        return Double(fileName[swiftRange]) ?? 0
+        else { return [] }
+        return fileName[swiftRange].split(separator: ".").compactMap { Int($0) }
     }
 
     private static func snapshotDirectory(_ url: URL, fileManager: FileManager) -> [String: FileEntrySnapshot] {
