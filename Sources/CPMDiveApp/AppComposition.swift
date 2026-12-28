@@ -3007,7 +3007,10 @@ private actor MiniCPMDuplexStageTracker {
         case .actionStarted:
             if timings.firstInputDispatchedMs == nil { timings.firstInputDispatchedMs = ms }
         case .snapshotUpdated, .actionFinished:
-            if timings.firstObservableChangeMs == nil { timings.firstObservableChangeMs = ms }
+            // 仅在首次输入派发之后记录首个可观察变化，排除回合开始时的初始读屏事件。
+            if timings.firstInputDispatchedMs != nil, timings.firstObservableChangeMs == nil {
+                timings.firstObservableChangeMs = ms
+            }
         case .verificationFinished:
             timings.finalVerificationMs = ms
         default:

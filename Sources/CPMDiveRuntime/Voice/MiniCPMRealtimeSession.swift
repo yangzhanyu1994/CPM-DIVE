@@ -1288,14 +1288,16 @@ public actor MiniCPMRealtimeSession {
         )
         switch verdict {
         case .allowQuery:
-            try? await client?.sendToolResult(
+            try? await sendRecordedToolResult(
                 id: id,
-                content: #"{"status":"in_progress","state_kind":"in_progress","do_not_retry_blindly":true,"revision":\#(revision),"message":"previous request is still running; wait for standalone progress events instead of retrying blindly"}"#
+                content: #"{"status":"in_progress","state_kind":"in_progress","do_not_retry_blindly":true,"revision":\#(revision),"message":"previous request is still running; wait for standalone progress events instead of retrying blindly"}"#,
+                timelineStatus: "in_progress"
             )
         case let .throttleWaitForChange(backoffMs):
-            try? await client?.sendToolResult(
+            try? await sendRecordedToolResult(
                 id: id,
-                content: #"{"status":"in_progress","state_kind":"in_progress","do_not_retry_blindly":true,"revision":\#(revision),"throttled":true,"retry_after_ms":\#(backoffMs),"message":"no new progress yet; do not poll or retry blindly, wait for local progress events"}"#
+                content: #"{"status":"in_progress","state_kind":"in_progress","do_not_retry_blindly":true,"revision":\#(revision),"throttled":true,"retry_after_ms":\#(backoffMs),"message":"no new progress yet; do not poll or retry blindly, wait for local progress events"}"#,
+                timelineStatus: "in_progress_throttled"
             )
         }
     }
@@ -1304,36 +1306,40 @@ public actor MiniCPMRealtimeSession {
         defer { toolTasks.removeValue(forKey: id) }
         guard running, !Task.isCancelled else { return }
         let revision = activeGoalRevision
-        try? await client?.sendToolResult(
+        try? await sendRecordedToolResult(
             id: id,
-            content: #"{"status":"clarification_needed","revision":\#(revision),"message":"Conflicting write paused because the speaker source or relation to the current task is unclear. Ask the user to confirm the target before acting."}"#
+            content: #"{"status":"clarification_needed","revision":\#(revision),"message":"Conflicting write paused because the speaker source or relation to the current task is unclear. Ask the user to confirm the target before acting."}"#,
+            timelineStatus: "clarification_needed"
         )
     }
 
     private func replyAlreadyCompleted(id: String) async {
         defer { toolTasks.removeValue(forKey: id) }
         guard running, !Task.isCancelled else { return }
-        try? await client?.sendToolResult(
+        try? await sendRecordedToolResult(
             id: id,
-            content: #"{"status":"already_completed","message":"This exact request was just completed. Do NOT call it again; briefly tell the user it is done and wait for their next voice command."}"#
+            content: #"{"status":"already_completed","message":"This exact request was just completed. Do NOT call it again; briefly tell the user it is done and wait for their next voice command."}"#,
+            timelineStatus: "already_completed"
         )
     }
 
     private func replyUserInterrupted(id: String) async {
         defer { toolTasks.removeValue(forKey: id) }
         guard running, !Task.isCancelled else { return }
-        try? await client?.sendToolResult(
+        try? await sendRecordedToolResult(
             id: id,
-            content: #"{"status":"cancelled","user_interrupted":"true","message":"User took over mouse/keyboard. Stop all desktop actions until the user gives a new explicit command."}"#
+            content: #"{"status":"cancelled","user_interrupted":"true","message":"User took over mouse/keyboard. Stop all desktop actions until the user gives a new explicit command."}"#,
+            timelineStatus: "user_interrupted"
         )
     }
 
     private func replyVisualStale(id: String) async {
         defer { toolTasks.removeValue(forKey: id) }
         guard running, !Task.isCancelled else { return }
-        try? await client?.sendToolResult(
+        try? await sendRecordedToolResult(
             id: id,
-            content: #"{"status":"blocked","visual_stale":"true","message":"Screen capture failed or frontmost window changed; cached frame expired. Wait for a fresh frame before acting."}"#
+            content: #"{"status":"blocked","visual_stale":"true","message":"Screen capture failed or frontmost window changed; cached frame expired. Wait for a fresh frame before acting."}"#,
+            timelineStatus: "visual_stale"
         )
     }
 
@@ -1345,8 +1351,7 @@ public actor MiniCPMRealtimeSession {
             "reason": reason,
             "message": message,
         ])
-        try? await client?.sendToolResult(id: id, content: payload)
-        timeline.record(.toolResultSent, anonymousID: id, status: "disabled")
+        try? await sendRecordedToolResult(id: id, content: payload, timelineStatus: "disabled")
     }
 
     /// D2 优先通道：处理 `get_task_status`（只读快照）与 `control_task`（6 种插话控制），绝不阻塞于普通桌面任务队列。
@@ -1368,8 +1373,7 @@ public actor MiniCPMRealtimeSession {
                     "constraints": activeTaskConstraints,
                 ])
             }
-            try? await client?.sendToolResult(id: call.id, content: enriched)
-            timeline.record(.toolResultSent, anonymousID: call.id, status: "get_task_status")
+            try? await sendRecordedToolResult(id: call.id, content: enriched, timelineStatus: "get_task_status")
             return
         }
 
@@ -1379,8 +1383,7 @@ public actor MiniCPMRealtimeSession {
                 "reason": "invalid_control_task",
                 "message": "control_task requires a valid action",
             ])
-            try? await client?.sendToolResult(id: call.id, content: payload)
-            timeline.record(.toolResultSent, anonymousID: call.id, status: "rejected")
+            try? await sendRecordedToolResult(id: call.id, content: payload, timelineStatus: "rejected")
             return
         }
 
@@ -1391,8 +1394,7 @@ public actor MiniCPMRealtimeSession {
                 "active_revision": activeGoalRevision,
                 "message": "Target goal revision changed; refresh status before acting.",
             ])
-            try? await client?.sendToolResult(id: call.id, content: payload)
-            timeline.record(.toolResultSent, anonymousID: call.id, status: "stale_revision")
+            try? await sendRecordedToolResult(id: call.id, content: payload, timelineStatus: "stale_revision")
             return
         }
 
@@ -1412,8 +1414,7 @@ public actor MiniCPMRealtimeSession {
                 "revision": activeGoalRevision,
                 "confirmation_cards_visible": true,
             ])
-            try? await client?.sendToolResult(id: call.id, content: payload)
-            timeline.record(.toolResultSent, anonymousID: call.id, status: "mute_speech")
+            try? await sendRecordedToolResult(id: call.id, content: payload, timelineStatus: "mute_speech")
 
         case .amend:
             // “不对，换成 X8”：先冻结冲突动作，再递增版本与代次，作废旧保存/确认。
@@ -1441,8 +1442,7 @@ public actor MiniCPMRealtimeSession {
                 "previous_confirmations_invalidated": true,
                 "reuse_verified_context": true,
             ])
-            try? await client?.sendToolResult(id: call.id, content: payload)
-            timeline.record(.toolResultSent, anonymousID: call.id, status: "amend")
+            try? await sendRecordedToolResult(id: call.id, content: payload, timelineStatus: "amend")
 
         case .appendConstraint:
             // “再加上版本号”：追加约束、重新核对完成条件，不清空已完成复制防重表。
@@ -1459,8 +1459,7 @@ public actor MiniCPMRealtimeSession {
                 "constraints": activeTaskConstraints,
                 "recheck_completion_required": true,
             ])
-            try? await client?.sendToolResult(id: call.id, content: payload)
-            timeline.record(.toolResultSent, anonymousID: call.id, status: "append_constraint")
+            try? await sendRecordedToolResult(id: call.id, content: payload, timelineStatus: "append_constraint")
 
         case .pause:
             await recordUserTakeover(exceptCallID: call.id)
@@ -1471,8 +1470,7 @@ public actor MiniCPMRealtimeSession {
                 "revision": activeGoalRevision,
                 "checkpoint_preserved": true,
             ])
-            try? await client?.sendToolResult(id: call.id, content: payload)
-            timeline.record(.toolResultSent, anonymousID: call.id, status: "pause")
+            try? await sendRecordedToolResult(id: call.id, content: payload, timelineStatus: "pause")
 
         case .resume:
             resumeDesktopControl()
@@ -1483,8 +1481,7 @@ public actor MiniCPMRealtimeSession {
                 "revision": activeGoalRevision,
                 "reverify_screen_required": true,
             ])
-            try? await client?.sendToolResult(id: call.id, content: payload)
-            timeline.record(.toolResultSent, anonymousID: call.id, status: "resume")
+            try? await sendRecordedToolResult(id: call.id, content: payload, timelineStatus: "resume")
 
         case .cancel:
             if let tid = request.taskID, !tid.isEmpty {
@@ -1511,8 +1508,7 @@ public actor MiniCPMRealtimeSession {
                 "late_results_rejected": true,
                 "backend_summary": backendReply.contains("dispatched_side_effects") ? "recorded" : "none",
             ])
-            try? await client?.sendToolResult(id: call.id, content: payload)
-            timeline.record(.toolResultSent, anonymousID: call.id, status: "cancel")
+            try? await sendRecordedToolResult(id: call.id, content: payload, timelineStatus: "cancel")
         }
     }
 
@@ -1524,8 +1520,7 @@ public actor MiniCPMRealtimeSession {
             "reason": "control_channel_unhealthy",
             "message": "Control channel is unhealthy; further desktop actions are blocked while local stop remains active.",
         ])
-        try? await client?.sendToolResult(id: id, content: payload)
-        timeline.record(.toolResultSent, anonymousID: id, status: "blocked")
+        try? await sendRecordedToolResult(id: id, content: payload, timelineStatus: "blocked")
     }
 
     private func replyDeferredForSuspectedBargeIn(id: String) async {
@@ -1537,13 +1532,13 @@ public actor MiniCPMRealtimeSession {
             "revision": activeGoalRevision,
             "message": "New mutating write deferred while the user appears to be speaking; read-only queries may continue.",
         ])
-        try? await client?.sendToolResult(id: id, content: payload)
-        timeline.record(.toolResultSent, anonymousID: id, status: "deferred")
+        try? await sendRecordedToolResult(id: id, content: payload, timelineStatus: "deferred")
     }
 
     private func sendRecordedToolResult(id: String, content: String, timelineStatus: String) async throws {
-        try await client?.sendToolResult(id: id, content: content)
+        // 先登记本地已发 ID，避免服务端极速回执早于发送 await 返回时误判为 unmatched。
         sentToolResultIDs.insert(id)
+        try await client?.sendToolResult(id: id, content: content)
         timeline.record(.toolResultSent, anonymousID: id, status: timelineStatus)
     }
 
@@ -1582,8 +1577,7 @@ public actor MiniCPMRealtimeSession {
             "reason": "task_already_cancelled",
             "message": "Cancelled task cannot be revived by a late call.",
         ])
-        try? await client?.sendToolResult(id: id, content: payload)
-        timeline.record(.toolResultSent, anonymousID: id, status: "rejected")
+        try? await sendRecordedToolResult(id: id, content: payload, timelineStatus: "rejected")
     }
 
     private func replyRejectedPrepare(id: String, reason: String) async {
@@ -1594,8 +1588,7 @@ public actor MiniCPMRealtimeSession {
             "reason": reason,
             "message": "prepare_desktop rejected by local whitelist guard; wait for complete request.",
         ])
-        try? await client?.sendToolResult(id: id, content: payload)
-        timeline.record(.toolResultSent, anonymousID: id, status: "rejected")
+        try? await sendRecordedToolResult(id: id, content: payload, timelineStatus: "rejected")
     }
 
     private func handleTool(_ call: MiniCPMToolCall, requestKey: String?, expectedGeneration: UInt64, expectedRevision: Int) async {

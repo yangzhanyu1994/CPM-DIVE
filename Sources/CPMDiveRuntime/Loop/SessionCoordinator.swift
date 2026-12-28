@@ -5087,6 +5087,17 @@ public actor SessionCoordinator {
     }
 
     private func handleTurnLimitReached(message: String, generation: UInt64) async {
+        // 文件任务即便达到步数/超时上限，也补采一次零等待只读独立核验审计，保证报告可追溯终态。
+        if let fileSpec = turnFileSpec, let baseline = turnFileBaseline, lastFileTaskVerificationAudit == nil {
+            let auditOutcome = await dependencies.fileTaskVerifier.verifyPostAction(
+                spec: fileSpec,
+                baseline: baseline,
+                taskID: activeTurnID?.uuidString ?? "turn",
+                revision: 1,
+                settleTimeout: .zero
+            )
+            lastFileTaskVerificationAudit = auditOutcome.audit
+        }
         await presentFailure(message, generation: generation)
         // L-R7-2: `speakReply` is a suspension point; never teardown/transition for a
         // superseded or watchdog-expired generation.
