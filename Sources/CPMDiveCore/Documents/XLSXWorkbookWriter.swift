@@ -1,6 +1,6 @@
 import Foundation
 
-/// 单元格边框线型（映射到 OOXML `ST_BorderStyle`）。
+/// 单元格边框线型（映射到 OOXML `ST_BorderStyle`），宽容解码常见 CSS/自然写法避免整表失败。
 public enum SpreadsheetBorderStyle: String, Codable, Equatable, Hashable, Sendable {
     case none
     case thin
@@ -9,20 +9,58 @@ public enum SpreadsheetBorderStyle: String, Codable, Equatable, Hashable, Sendab
     case dashed
     case dotted
     case double
+
+    public init(from decoder: any Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        switch raw {
+        case "none", "no", "false", "0", "off": self = .none
+        case "thin", "solid", "hair", "normal", "default", "light", "single", "1", "true", "yes": self = .thin
+        case "medium", "bold", "semi", "2": self = .medium
+        case "thick", "heavy", "strong", "3": self = .thick
+        case "dashed", "dash": self = .dashed
+        case "dotted", "dot": self = .dotted
+        case "double": self = .double
+        default: self = .thin
+        }
+    }
 }
 
-/// 单元格水平对齐方式。
+/// 单元格水平对齐方式（宽容解码 `middle`/`centre`/`start`/`end` 等常见别名）。
 public enum SpreadsheetHorizontalAlign: String, Codable, Equatable, Hashable, Sendable {
     case left
     case center
     case right
+
+    public init(from decoder: any Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        switch raw {
+        case "center", "centre", "middle": self = .center
+        case "right", "end": self = .right
+        default: self = .left
+        }
+    }
 }
 
-/// 单元格垂直对齐方式。
+/// 单元格垂直对齐方式（宽容解码 `middle`/`centre` 等常见别名）。
 public enum SpreadsheetVerticalAlign: String, Codable, Equatable, Hashable, Sendable {
     case top
     case center
     case bottom
+
+    public init(from decoder: any Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        switch raw {
+        case "top": self = .top
+        case "bottom": self = .bottom
+        default: self = .center
+        }
+    }
 }
 
 /// 单元格值：支持文本、数值、布尔、空值，以及 `=` 开头的标准公式。
@@ -141,6 +179,72 @@ public struct SpreadsheetStyleRule: Codable, Equatable, Hashable, Sendable {
         self.outerBorderStyle = outerBorderStyle
         self.numberFormat = numberFormat
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case range, fontName, fontSize, bold, italic, fontColor, fillColor
+        case horizontalAlign, verticalAlign, wrapText
+        case borderStyle, borderColor, outerBorderStyle, numberFormat
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.range = (try? c.decode(String.self, forKey: .range)) ?? ""
+        self.fontName = try? c.decodeIfPresent(String.self, forKey: .fontName)
+        if let d = try? c.decodeIfPresent(Double.self, forKey: .fontSize) {
+            self.fontSize = d
+        } else if let s = try? c.decodeIfPresent(String.self, forKey: .fontSize), let d = Double(s) {
+            self.fontSize = d
+        } else {
+            self.fontSize = nil
+        }
+        if let b = try? c.decodeIfPresent(Bool.self, forKey: .bold) {
+            self.bold = b
+        } else if let i = try? c.decodeIfPresent(Int.self, forKey: .bold) {
+            self.bold = (i != 0)
+        } else {
+            self.bold = nil
+        }
+        self.italic = try? c.decodeIfPresent(Bool.self, forKey: .italic)
+        self.fontColor = try? c.decodeIfPresent(String.self, forKey: .fontColor)
+        self.fillColor = try? c.decodeIfPresent(String.self, forKey: .fillColor)
+        self.horizontalAlign = try? c.decodeIfPresent(SpreadsheetHorizontalAlign.self, forKey: .horizontalAlign)
+        self.verticalAlign = try? c.decodeIfPresent(SpreadsheetVerticalAlign.self, forKey: .verticalAlign)
+        self.wrapText = try? c.decodeIfPresent(Bool.self, forKey: .wrapText)
+        self.borderStyle = try? c.decodeIfPresent(SpreadsheetBorderStyle.self, forKey: .borderStyle)
+        self.borderColor = try? c.decodeIfPresent(String.self, forKey: .borderColor)
+        self.outerBorderStyle = try? c.decodeIfPresent(SpreadsheetBorderStyle.self, forKey: .outerBorderStyle)
+        self.numberFormat = try? c.decodeIfPresent(String.self, forKey: .numberFormat)
+    }
+}
+
+/// 单条元素解码失败时安全跳过，防止单条坏样式拖垮整张工作表。
+private struct LossyDecodable<T: Decodable>: Decodable {
+    let value: T?
+    init(from decoder: any Decoder) throws {
+        self.value = try? T(from: decoder)
+    }
+}
+
+/// 兼容字典 `{"1": 18, "A": 18}` 与数组 `[18, 12]` 两种列宽/行高表示。
+private func decodeDimensionMap(from container: KeyedDecodingContainer<SpreadsheetSheetSpec.CodingKeys>, forKey key: SpreadsheetSheetSpec.CodingKeys) -> [String: Double] {
+    if let dict = try? container.decodeIfPresent([String: Double].self, forKey: key) {
+        return dict
+    }
+    if let strDict = try? container.decodeIfPresent([String: String].self, forKey: key) {
+        var out: [String: Double] = [:]
+        for (k, v) in strDict {
+            if let d = Double(v) { out[k] = d }
+        }
+        return out
+    }
+    if let array = try? container.decodeIfPresent([Double].self, forKey: key) {
+        var out: [String: Double] = [:]
+        for (idx, val) in array.enumerated() {
+            out["\(idx + 1)"] = val
+        }
+        return out
+    }
+    return [:]
 }
 
 /// 单张工作表的完整内容与样式规格。
@@ -186,7 +290,7 @@ public struct SpreadsheetSheetSpec: Codable, Equatable, Hashable, Sendable {
         self.styleRules = styleRules
     }
 
-    private enum CodingKeys: String, CodingKey {
+    fileprivate enum CodingKeys: String, CodingKey {
         case name, rows, merges, freezeHeader, autoFilter, headerRowIndex
         case defaultGridBorder, defaultBorderColor, outerBorderStyle
         case columnWidths, rowHeights, styleRules
@@ -194,18 +298,24 @@ public struct SpreadsheetSheetSpec: Codable, Equatable, Hashable, Sendable {
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Sheet1"
-        self.rows = try c.decodeIfPresent([[SpreadsheetCellValue]].self, forKey: .rows) ?? []
-        self.merges = try c.decodeIfPresent([String].self, forKey: .merges) ?? []
-        self.freezeHeader = try c.decodeIfPresent(Bool.self, forKey: .freezeHeader) ?? true
-        self.autoFilter = try c.decodeIfPresent(Bool.self, forKey: .autoFilter) ?? false
-        self.headerRowIndex = try c.decodeIfPresent(Int.self, forKey: .headerRowIndex)
-        self.defaultGridBorder = try c.decodeIfPresent(SpreadsheetBorderStyle.self, forKey: .defaultGridBorder) ?? .thin
-        self.defaultBorderColor = try c.decodeIfPresent(String.self, forKey: .defaultBorderColor) ?? "#595959"
-        self.outerBorderStyle = try c.decodeIfPresent(SpreadsheetBorderStyle.self, forKey: .outerBorderStyle)
-        self.columnWidths = try c.decodeIfPresent([String: Double].self, forKey: .columnWidths) ?? [:]
-        self.rowHeights = try c.decodeIfPresent([String: Double].self, forKey: .rowHeights) ?? [:]
-        self.styleRules = try c.decodeIfPresent([SpreadsheetStyleRule].self, forKey: .styleRules) ?? []
+        self.name = (try? c.decodeIfPresent(String.self, forKey: .name)) ?? "Sheet1"
+        self.rows = (try? c.decodeIfPresent([[SpreadsheetCellValue]].self, forKey: .rows)) ?? []
+        self.merges = ((try? c.decodeIfPresent([LossyDecodable<String>].self, forKey: .merges)) ?? []).compactMap(\.value)
+        self.freezeHeader = (try? c.decodeIfPresent(Bool.self, forKey: .freezeHeader)) ?? true
+        self.autoFilter = (try? c.decodeIfPresent(Bool.self, forKey: .autoFilter)) ?? false
+        if let h = try? c.decodeIfPresent(Int.self, forKey: .headerRowIndex) {
+            self.headerRowIndex = h
+        } else {
+            self.headerRowIndex = 1
+        }
+        self.defaultGridBorder = (try? c.decodeIfPresent(SpreadsheetBorderStyle.self, forKey: .defaultGridBorder)) ?? .thin
+        self.defaultBorderColor = (try? c.decodeIfPresent(String.self, forKey: .defaultBorderColor)) ?? "#595959"
+        self.outerBorderStyle = try? c.decodeIfPresent(SpreadsheetBorderStyle.self, forKey: .outerBorderStyle)
+        self.columnWidths = decodeDimensionMap(from: c, forKey: .columnWidths)
+        self.rowHeights = decodeDimensionMap(from: c, forKey: .rowHeights)
+        self.styleRules = ((try? c.decodeIfPresent([LossyDecodable<SpreadsheetStyleRule>].self, forKey: .styleRules)) ?? [])
+            .compactMap(\.value)
+            .filter { !$0.range.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 }
 

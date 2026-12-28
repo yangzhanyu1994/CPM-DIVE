@@ -4,6 +4,7 @@ import Testing
 import CPMDiveCore
 import CPMDivePlatform
 import CPMDiveProviders
+import CPMDiveRuntime
 @testable import CPMDiveMac
 
 @Suite(.serialized)
@@ -112,6 +113,8 @@ struct SpreadsheetTaskPipelineTests {
         #expect(SpreadsheetTaskPipeline.matches("帮我用WPS做一个带框线的月度排班表"))
         #expect(SpreadsheetTaskPipeline.matches("新建一个Excel销售统计表"))
         #expect(SpreadsheetTaskPipeline.matches("帮我做一张奶茶店成本预算表"))
+        #expect(SpreadsheetTaskPipeline.matches("打开WPS表格录入苹果香蕉橙子的销售数据并统计周总计和总金额"))
+        #expect(SpreadsheetTaskPipeline.matches("用WPS整理一张本周销量数据表并加细黑框线"))
 
         // 未有活跃表时，单独一句“把框线加上”不抢占通用桌面；安全/复制/终端/游戏/备忘录绝不误拦。
         #expect(!SpreadsheetTaskPipeline.matches("打开访达，把测试资料夹里X7的最新版中文说明书复制一份到测试桌面，保留原名"))
@@ -263,5 +266,92 @@ struct SpreadsheetTaskPipelineTests {
             openFile: { _, _ in true }
         )
         #expect(outCancel.status == .cancelled)
+    }
+
+    @Test func toleratesCommonModelJSONVariantsAndFallsBackToSecondGeneratorOnFailure() async throws {
+        SpreadsheetTaskPipeline.resetSessionForTesting()
+        defer { SpreadsheetTaskPipeline.resetSessionForTesting() }
+
+        // 1. 宽容解码：solid/middle/centre/数组型 columnWidths/字符串 fontSize 及夹杂单条坏 styleRule 均不得导致 planFailed。
+        let variantJSON = """
+        {
+          "title": "水果周销量",
+          "summary": "宽容解析测试",
+          "sheets": [
+            {
+              "name": "销售",
+              "rows": [["商品", "单价", "销量", "总金额"], ["苹果", 5, 10, "=B2*C2"]],
+              "defaultGridBorder": "solid",
+              "outerBorderStyle": "bold",
+              "columnWidths": [16, 10, 10, 14],
+              "styleRules": [
+                {"range": "A1:D1", "fontSize": "13", "bold": 1, "horizontalAlign": "centre", "verticalAlign": "middle", "fillColor": "#1F4E78", "fontColor": "#FFFFFF", "borderStyle": "solid"},
+                {"bad": "entry_without_range"}
+              ]
+            }
+          ]
+        }
+        """
+        let parsed = try #require(SpreadsheetTaskPipeline.parseWorkbookSpec(variantJSON))
+        #expect(parsed.sheets.count == 1)
+        #expect(parsed.sheets[0].defaultGridBorder == .thin)
+        #expect(parsed.sheets[0].outerBorderStyle == .medium)
+        #expect(parsed.sheets[0].columnWidths["1"] == 16)
+        #expect(parsed.sheets[0].styleRules.count == 1)
+        #expect(parsed.sheets[0].styleRules[0].horizontalAlign == .center)
+        #expect(parsed.sheets[0].styleRules[0].verticalAlign == .center)
+        #expect(parsed.sheets[0].styleRules[0].fontSize == 13)
+        #expect(parsed.sheets[0].styleRules[0].bold == true)
+
+        // 2. 主模型超时/报错时，自动切换到 GeneratorFallback 中的第二个模型并成功写出 .xlsx。
+        struct FailingGenerator: GeneratorProvider {
+            let id = ProviderID(rawValue: "slow-primary")
+            let kind = ProviderKind.generator
+            let displayName = "SlowPrimary"
+            let capabilities: Set<Capability> = []
+            func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                AsyncThrowingStream { continuation in
+                    continuation.finish(throwing: CPMDiveError.timeout)
+                }
+            }
+        }
+        struct BackupGenerator: GeneratorProvider {
+            let id = ProviderID(rawValue: "backup-gemini")
+            let kind = ProviderKind.generator
+            let displayName = "BackupGemini"
+            let capabilities: Set<Capability> = []
+            let reply: String
+            func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                let text = reply
+                return AsyncThrowingStream { continuation in
+                    continuation.yield(.textDelta(text))
+                    continuation.finish()
+                }
+            }
+        }
+        actor SilentOverlay: Overlay {
+            func show(state: AgentState, detail: String?) async {}
+            func highlight(_ rect: Rect, style: HighlightStyle) async {}
+            func showPointerIntent(at point: Point) async {}
+            func requestConfirmation(_ request: ConfirmationRequest) async -> Bool { true }
+            func hide() async {}
+        }
+
+        let fallback = try #require(GeneratorFallback.make([FailingGenerator(), BackupGenerator(reply: variantJSON)]))
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cpmdive-sheet-fallback-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let outcome = await SpreadsheetTaskPipeline.run(
+            request: "打开WPS表格录入苹果销售数据并加上框线",
+            generator: fallback,
+            overlay: SilentOverlay(),
+            locale: "zh-CN",
+            outputDirectory: tempDir,
+            openFile: { _, _ in true }
+        )
+        #expect(outcome.status == .succeeded)
+        #expect(outcome.fileURL?.lastPathComponent == "水果周销量.xlsx")
+        #expect(outcome.fileURL.map { FileManager.default.fileExists(atPath: $0.path) } == true)
     }
 }

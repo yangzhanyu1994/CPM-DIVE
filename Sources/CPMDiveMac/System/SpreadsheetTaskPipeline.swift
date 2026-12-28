@@ -99,15 +99,17 @@ public enum SpreadsheetTaskPipeline: Sendable {
         let createVerbs = [
             "做", "建", "生成", "创建", "画", "写", "整理成", "做成", "弄个", "弄一个", "搞个", "搞一个",
             "来个", "来一个", "出一个", "做一张", "建一张", "做一个", "做个", "新建",
-            "create", "make", "build", "generate",
+            "制作", "填", "填入", "录入", "输入", "统计", "列出", "编制", "整理", "汇总", "设计",
+            "排一个", "列一个", "列一下", "建表", "制表", "做表",
+            "create", "make", "build", "generate", "fill", "enter", "prepare",
         ]
         if tableNouns.contains(where: { lower.contains($0) }),
            createVerbs.contains(where: { lower.contains($0) }) {
             return true
         }
-        // “用WPS/打开WPS + 做一个XX表” 等带表字样的创作需求。
+        // “用WPS/打开WPS + 做一个XX表 / 录入销售数据 / 加上框线” 等表格创作与排版需求。
         if (lower.contains("wps") || lower.contains("excel") || lower.contains("numbers")),
-           (lower.contains("表") || lower.contains("sheet") || lower.contains("table")),
+           (lower.contains("表") || lower.contains("sheet") || lower.contains("table") || lower.contains("数据") || lower.contains("销量") || lower.contains("框线") || lower.contains("公式")),
            createVerbs.contains(where: { lower.contains($0) }) {
             return true
         }
@@ -409,11 +411,88 @@ public enum SpreadsheetTaskPipeline: Sendable {
             temperature: 0.15,
             reasoningEffort: "low"
         )
-        var raw = ""
-        for try await event in generator.generate(req) {
-            if case let .textDelta(delta) = event { raw += delta }
+        // GeneratorFallback 在首字超时时不自动切换备选模型；这里显式按优先级逐个尝试（带 12s 首字超时守护），
+        // 避免主模型（如 DeepSeek）偶发卡顿时直接 planFailed 退回慢速 GUI 逐格敲字。
+        let candidates = (generator as? GeneratorFallback)?.generators ?? [generator]
+        for (idx, candidate) in candidates.enumerated() {
+            if Task.isCancelled { return nil }
+            let attempt = await collectTextWithFirstByteTimeout(
+                generator: candidate,
+                request: req,
+                firstTextTimeout: .seconds(12),
+                totalTimeout: .seconds(30)
+            )
+            if let parsed = parseWorkbookSpec(attempt.text), !parsed.sheets.isEmpty {
+                ShortcutTrace.log("spreadsheet-pipeline plan ok provider=\(candidate.id.rawValue) attempt=\(idx + 1)/\(candidates.count) rawChars=\(attempt.text.count) sheets=\(parsed.sheets.count)")
+                return parsed
+            }
+            ShortcutTrace.log(
+                "spreadsheet-pipeline plan retry provider=\(candidate.id.rawValue) attempt=\(idx + 1)/\(candidates.count) reason=\(attempt.failureReason ?? "json_parse") rawChars=\(attempt.text.count)",
+                level: .warning
+            )
         }
-        return parseWorkbookSpec(raw)
+        return nil
+    }
+
+    private static func collectTextWithFirstByteTimeout(
+        generator: any GeneratorProvider,
+        request: GenerationRequest,
+        firstTextTimeout: Duration,
+        totalTimeout: Duration
+    ) async -> (text: String, failureReason: String?) {
+        final class StateBox: @unchecked Sendable {
+            private let lock = OSAllocatedUnfairLock<(text: String, gotFirst: Bool, reason: String?)>(
+                initialState: ("", false, nil)
+            )
+            func append(_ delta: String) {
+                lock.withLock {
+                    if !delta.isEmpty { $0.gotFirst = true }
+                    $0.text += delta
+                }
+            }
+            var gotFirst: Bool { lock.withLock { $0.gotFirst } }
+            func setReasonIfEmpty(_ reason: String) {
+                lock.withLock {
+                    if $0.reason == nil { $0.reason = reason }
+                }
+            }
+            func snapshot() -> (String, String?) {
+                lock.withLock { ($0.text, $0.reason) }
+            }
+        }
+
+        let box = StateBox()
+        let streamTask = Task {
+            do {
+                for try await event in generator.generate(request) {
+                    if Task.isCancelled { break }
+                    if case let .textDelta(delta) = event {
+                        box.append(delta)
+                    }
+                }
+            } catch {
+                box.setReasonIfEmpty(ShortcutTrace.describe(error))
+            }
+        }
+        let firstByteGuard = Task {
+            try? await Task.sleep(for: firstTextTimeout)
+            guard !Task.isCancelled else { return }
+            if !box.gotFirst {
+                box.setReasonIfEmpty("timeout-firstText")
+                streamTask.cancel()
+            }
+        }
+        let totalGuard = Task {
+            try? await Task.sleep(for: totalTimeout)
+            guard !Task.isCancelled else { return }
+            box.setReasonIfEmpty("timeout-total")
+            streamTask.cancel()
+        }
+        await streamTask.value
+        firstByteGuard.cancel()
+        totalGuard.cancel()
+        let (text, reason) = box.snapshot()
+        return (text, reason)
     }
 
     /// 容错解析模型输出的 JSON（兼容偶发 Markdown 围栏与前后空白）。
