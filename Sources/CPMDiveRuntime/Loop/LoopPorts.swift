@@ -41,6 +41,11 @@ public struct ObservationUpdate: Sendable {
         self.metadata = metadata
         self.imageFrameInPoints = imageFrameInPoints
     }
+
+    /// 构造与当前观察绑定的界面身份锚点（记录序号、前台应用、窗口、页面指纹、焦点与目标范围）。
+    public func bindingAnchor(targetBounds: Rect? = nil, scale: Double = 1.0) -> ScreenBindingAnchor {
+        ScreenBindingAnchor.from(observation: self, targetBounds: targetBounds, scale: scale)
+    }
 }
 
 /// Observes the current UI state before and after actions.
