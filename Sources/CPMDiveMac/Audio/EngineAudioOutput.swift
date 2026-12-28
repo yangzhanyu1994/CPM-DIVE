@@ -76,6 +76,8 @@ public final class EngineAudioOutput: AudioOutput, @unchecked Sendable {
 
     /// Plays a stream of audio chunks until it finishes or is stopped.
     public func play(_ chunks: AsyncThrowingStream<AudioChunk, Error>) async throws {
+        // 严格单轨播放：新语音开播前立即停掉并排空上一轮残留播放器，杜绝双轨声音叠播混乱。
+        await stop()
         let lender = route.input
         let shared = await lender?.beginSharedPlayback()
         let engine: AVAudioEngine

@@ -817,4 +817,34 @@ struct GoalCompletionVerifierTests {
             Issue.record("Expected incomplete when only open/activate substeps ran, got \(onlyOpened)")
         }
     }
+
+    @Test func askedOutcomeRelaysQuestionAndSpreadsheetTasksGetLargerStepBudget() {
+        let askedOutcome = SessionCoordinator.classifyTurnOutcome(
+            detail: "ask",
+            blockReason: nil,
+            unverifiedReason: nil,
+            askedQuestion: "请问表格需要几列、表头是什么？"
+        )
+        #expect(askedOutcome == .asked("请问表格需要几列、表头是什么？"))
+
+        let eval = MiniCPMToolOutcomeEvaluator.evaluate(
+            taskID: "t-wps-ask",
+            added: [entry("type \"姓名\""), entry("press tab")],
+            finalState: .idle,
+            turnOutcome: askedOutcome,
+            watchdogYielded: false,
+            verificationBlockReason: nil,
+            verificationUnverifiedReason: nil,
+            screenChanged: true,
+            answerShown: false,
+            isContinuousTask: false
+        )
+        #expect(eval.status == "needs_input")
+        #expect(eval.payload["question"] == "请问表格需要几列、表头是什么？")
+        #expect(eval.payload["completed_steps"]?.contains("press tab") == true)
+        #expect(eval.countsAsRequestMade)
+
+        let spreadsheetSpec = TaskExecutionSpec.resolve(for: "在WPS表格里填入数据并加上所有框线")
+        #expect(spreadsheetSpec.budget.maxStepsPerTurn >= 28)
+    }
 }

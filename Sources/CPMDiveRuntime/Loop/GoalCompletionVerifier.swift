@@ -558,6 +558,7 @@ public enum GoalCompletionVerifier: Sendable {
 public enum SessionTurnOutcome: Equatable, Sendable {
     case completed
     case answered
+    case asked(String?)
     case stepLimitReached
     case failed(String?)
     case cancelled
@@ -1557,6 +1558,21 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
                 payload["hint"] = "Screen did NOT change after this action — this direction may be blocked or the board lacks focus. Try a DIFFERENT direction instead of repeating the same key."
             }
             return Evaluation(status: "done", payload: payload, countsAsRequestMade: true)
+        }
+
+        if case let .asked(question) = turnOutcome {
+            let trimmed = question?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let promptText = trimmed.isEmpty ? "桌面执行需要你补充或确认下一步信息。" : trimmed
+            var payload: [String: String] = [
+                "task_id": taskID,
+                "status": "needs_input",
+                "question": promptText,
+                "message": "Desktop execution paused to ask the user: \(promptText) Relay this question clearly to the user; do NOT claim the task is done or repeat completed steps.",
+            ]
+            if !completedSummary.isEmpty {
+                payload["completed_steps"] = completedSummary
+            }
+            return Evaluation(status: "needs_input", payload: payload, countsAsRequestMade: true)
         }
 
         if turnOutcome == .answered || answerShown {

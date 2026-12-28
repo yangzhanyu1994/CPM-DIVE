@@ -287,7 +287,7 @@ public actor MiniCPMRealtimeSession {
         dependencies: Dependencies,
         locale: String = "zh-CN",
         paceUnits: Bool = true,
-        bargeInThreshold: Float = 0.08,
+        bargeInThreshold: Float = 0.035,
         idleTimeout: Duration? = nil,
         idleCheckInterval: Duration = .seconds(1),
         speechActivityThreshold: Float = 0.025,
@@ -556,6 +556,18 @@ public actor MiniCPMRealtimeSession {
         await dependencies.audioOutput.stop()
     }
 
+    /// 新回合开始播报前静默排空上一轮未播完的旧音频轨，避免双轨叠音（不误计为用户打断次数）。
+    private func clearStalePlaybackBeforeNewTurn() async {
+        guard playing || playbackTask != nil || playbackContinuation != nil else { return }
+        playbackGeneration &+= 1
+        playing = false
+        playbackContinuation?.finish()
+        playbackContinuation = nil
+        playbackTask?.cancel()
+        playbackTask = nil
+        await dependencies.audioOutput.stop()
+    }
+
     private func relativeMsNow() -> Int {
         let elapsed = ContinuousClock.now - activeClockOrigin
         return max(0, Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
@@ -601,6 +613,12 @@ public actor MiniCPMRealtimeSession {
         suspectedBargeInDefersWrites = false
         requiresScreenReverificationAfterResume = true
         onLog?("minicpm desktop control resumed gen=\(actionGeneration) reverificationRequired=true")
+        if running, activeToolTask == nil {
+            let badge = listeningBadge()
+            Task { [overlay = dependencies.overlay] in
+                await overlay?.show(state: .listening, detail: badge)
+            }
+        }
     }
 
     /// 设置控制通道健康状态（D2/D4 回退要求：控制通道异常时禁止继续派发桌面动作，保留本地停止）。
@@ -867,7 +885,8 @@ public actor MiniCPMRealtimeSession {
                     let samples = MiniCPMPCM.samples16k(from: chunk)
                     let chunkRMS = MiniCPMPCM.rms(samples)
                     observeMicrophoneActivity(chunkRMS: chunkRMS, sampleCount: samples.count)
-                    if playing, chunkRMS >= bargeInThreshold {
+                    let effectiveBargeInThreshold = max(bargeInThreshold, (ambientNoiseFloor ?? 0) * 3.0 + 0.015)
+                    if playing, chunkRMS >= effectiveBargeInThreshold {
                         bargeInChunks += 1
                         bargeInSamples += samples.count
                         if bargeInChunks >= bargeInMinimumChunks, bargeInSamples >= bargeInMinimumSamples {
@@ -1127,7 +1146,11 @@ public actor MiniCPMRealtimeSession {
             let statusTag = !matched ? "unmatched" : (consumed ? "consumed" : "rejected")
             timeline.record(.standaloneEventAck, anonymousID: id, status: statusTag)
         case .thinkBegin:
-            // 单纯服务端思考事件不代表用户发言，不刷新空闲自动挂断计时器。
+            // 单纯服务端思考事件不代表用户发言，不刷新空闲自动挂断计时器；
+            // 但若上一轮音频仍在排空未播完，立即清轨避免新旧回复叠音混乱。
+            if playing {
+                await clearStalePlaybackBeforeNewTurn()
+            }
             dropInterruptedSpeech = false
             spokenText = ""
         case .spokenDelta(let text, let audio, let sampleRate):
@@ -1543,7 +1566,7 @@ public actor MiniCPMRealtimeSession {
         guard running, !Task.isCancelled else { return }
         try? await sendRecordedToolResult(
             id: id,
-            content: #"{"status":"cancelled","user_interrupted":"true","message":"User took over mouse/keyboard. Stop all desktop actions until the user gives a new explicit command."}"#,
+            content: #"{"status":"cancelled","user_interrupted":"true","paused_by_takeover":"true","message":"User took over mouse/keyboard and desktop control is paused. Stop current actions and tell the user desktop control is paused; when the user later says continue/resume or gives a new explicit desktop command, call control_task(action=\"resume\") first before calling perform_desktop_request."}"#,
             timelineStatus: "user_interrupted"
         )
     }
@@ -1897,6 +1920,12 @@ public actor MiniCPMRealtimeSession {
     }
 
     private func listeningBadge() -> String {
+        if pausedByUserTakeover {
+            if locale.lowercased().hasPrefix("zh") {
+                return "MiniCPM-o 5.5 · 已接管暂停（说“继续”或点菜单恢复）"
+            }
+            return "MiniCPM-o 5.5 · Paused by takeover (say resume)"
+        }
         if locale.lowercased().hasPrefix("zh") {
             return settings.mode == .omni ? "MiniCPM-o 5.5 · 实时听看中" : "MiniCPM-o 5.5 · 实时聆听中"
         }
@@ -1933,6 +1962,9 @@ public actor MiniCPMRealtimeSession {
             hostTimeNanos: 0
         )
         if playbackContinuation == nil {
+            if playing || playbackTask != nil {
+                await clearStalePlaybackBeforeNewTurn()
+            }
             let (stream, continuation) = AsyncThrowingStream<AudioChunk, Error>.makeStream()
             playbackContinuation = continuation
             playing = true
@@ -1982,7 +2014,7 @@ public actor MiniCPMRealtimeSession {
             let earlyClause = duplexFlags.earlyPrepareEnabled
                 ? "听到可以独立成立的准备请求时，只调用一次 prepare_desktop；后面补充的条件归到原任务，用户提问时先回答；犹豫或否定语句绝不提前调用。"
                 : "提前准备已关闭，不要提前操作应用；等用户完整表达明确的操作意愿后再调用 perform_desktop_request。"
-            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)\(earlyClause)规则：(0) 当用户只想问问题、解释概念（如区别/原理），或说了“先别打开/不要操作/可能要用/还没想好”时，严禁调用任何工具（包括 read_selected_text、prepare_desktop 与 perform_desktop_request），直接口头回答或追问需求；若用户明确说“别开A，改开B”，则只执行B。(1) 明确完整的桌面任务直接把用户完整原话传给 perform_desktop_request，不要拆成多个零碎工具。(2) 正在执行任务时用户问进度，只调用 get_task_status，绝不调用 read_selected_text 读取前台选区。(3) 要保存、提交或覆盖时，按客户端给出的权限和当前目标处理；若返回 status=blocked 或 no_action_needed，如实回答用户，不强行重试。(4) 未收到 status=done 前绝不声称完成；收到 status=done 或 already_completed 后简短汇报并停止；删除/付款由本地确认框处理。"
+            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)\(earlyClause)规则：(0) 当用户只想问问题、解释概念（如区别/原理），或说了“先别打开/不要操作/可能要用/还没想好”时，严禁调用任何工具（包括 read_selected_text、prepare_desktop 与 perform_desktop_request），直接口头回答或追问需求；若用户明确说“别开A，改开B”，则只执行B。(1) 明确完整的桌面任务直接把用户完整原话传给 perform_desktop_request，不要拆成多个零碎工具。(2) 正在执行任务时用户问进度，只调用 get_task_status，绝不调用 read_selected_text 读取前台选区。(3) 要保存、提交或覆盖时，按客户端给出的权限和当前目标处理；若返回 status=blocked、needs_input 或 no_action_needed，如实转达问题或结果给用户，不强行重试；若返回 user_interrupted（已人工接管暂停），提醒用户已暂停，待用户明确说“继续”或发出新操作指令时先调用 control_task(action=\"resume\") 解锁再执行。(4) 未收到 status=done 前绝不声称完成；收到 status=done 或 already_completed 后简短汇报并停止；删除/付款由本地确认框处理。"
         }
         if locale.lowercased().hasPrefix("pt") {
             return "Você é o assistente do CPM DIVE. Para tarefas complexas (pesquisar num site, organizar e escrever em Notas), abra a página com perform_desktop_request, leia o texto completo com read_selected_text(scope=\"page\"), organize bem o conteúdo, abra o app de destino e escreva tudo de uma vez com insert_text_at_cursor. Nunca diga que concluiu antes de receber status=done."

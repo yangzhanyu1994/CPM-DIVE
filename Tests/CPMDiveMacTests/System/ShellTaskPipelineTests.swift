@@ -21,6 +21,8 @@ struct ShellTaskPipelineTests {
         #expect(!ShellTaskPipeline.matches("关闭浏览器"))
         #expect(!ShellTaskPipeline.matches("别新建文件夹"))
         #expect(!ShellTaskPipeline.matches("帮我一直玩2048"))
+        #expect(!ShellTaskPipeline.matches("打开WPS做一个表格"))
+        #expect(!ShellTaskPipeline.matches("在WPS里新建表格并加上框线"))
     }
 
     @Test func parsesPlannedCommandWithOrWithoutCodeFence() {

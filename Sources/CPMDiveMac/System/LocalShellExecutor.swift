@@ -244,13 +244,20 @@ public enum ShellTaskPipeline: Sendable {
         if explicitShell.contains(where: { lower.contains($0) }) { return true }
 
         // 2. 创建本地表格/文件/文件夹（直接用 python3/zsh 生成标准 .xlsx/.csv 并打开，彻底避开 WPS 登录窗）。
+        // 若用户明确要求打开或在 WPS / Excel / Numbers 界面内操作且未要求终端/脚本，则交由桌面规划器直接操作该应用。
+        let guiSpreadsheetAppCues = [
+            "打开wps", "打开 wps", "在wps", "在 wps", "用wps", "用 wps", "wps里", "wps中",
+            "打开numbers", "打开 numbers", "在numbers", "在 numbers",
+            "打开excel", "打开 excel", "在excel", "在 excel",
+        ]
+        let wantsGuiSpreadsheetApp = guiSpreadsheetAppCues.contains(where: { lower.contains($0) })
         let localFileCreate = [
             "新建excel", "建一个excel", "做一个excel", "做个excel", "生成excel", "新建一个excel",
             "新建表格", "做个表格", "建一个表格", "生成表格", "生成csv", "新建csv",
             "新建文件夹", "创建文件夹", "建个文件夹", "建一个文件夹",
             "create excel", "make an excel", "create folder", "make a folder",
         ]
-        if localFileCreate.contains(where: { lower.contains($0) }) { return true }
+        if !wantsGuiSpreadsheetApp, localFileCreate.contains(where: { lower.contains($0) }) { return true }
 
         // 3. 本机文件目录查询、搜索与批量整理。
         let localFileOps = [
@@ -398,7 +405,7 @@ public enum ShellTaskPipeline: Sendable {
         Convert the user's request into ONE safe, self-contained macOS zsh command (no sudo, no reading ~/.ssh or Keychains or env secrets).
         Guidelines:
         - Use $HOME/Desktop, $HOME/Downloads, $HOME/Documents for user folders.
-        - To create an Excel/spreadsheet file without opening slow login dialogs: use python3 to write a clean UTF-8-BOM .csv (or .xlsx if openpyxl is installed, else .csv) on $HOME/Desktop and run `open "<filepath>"` so the user sees it immediately.
+        - To create an Excel/spreadsheet file without opening slow login dialogs: use python3 to write a clean .xlsx (with openpyxl if installed, or pure stdlib zipfile OOXML with thin cell borders when borders/formatting are requested, else UTF-8-BOM .csv) on $HOME/Desktop and run `open "<filepath>"` so the user sees it immediately.
         - Keep commands concise, deterministic, and single-shot.
         Output STRICT JSON only (no markdown fences):
         {"summary":"10字以内中文简述","command":"exact zsh command"}

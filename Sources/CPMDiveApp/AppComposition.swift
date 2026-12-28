@@ -508,7 +508,10 @@ final class AppComposition {
         overlay.dismissed = { [weak self] in
             self?.openMicrophone.pillDismissed()
             self?.invocation?.answerLeft()
-            if self?.minicpmLive == true { Task { await self?.stopMiniCPM() } }
+            // 断线自动重连或会话准备阶段由程序切换/收起旧浮窗，绝不能误判为用户主动停止实时会话。
+            if let self, self.minicpmLive, !self.minicpmReconnecting, !self.invocationPreparing {
+                Task { await self.stopMiniCPM() }
+            }
             self?.settled()
         }
         wake = controller
@@ -1974,6 +1977,7 @@ final class AppComposition {
                                     case let .blocked(reason): return .failed(reason ?? "导航被阻断")
                                     case let .unverified(reason): return .failed(reason ?? "未能确认打开游戏")
                                     case let .failed(reason): return .failed(reason ?? "导航失败")
+                                    case let .asked(question): return .failed(question ?? "导航需要补充信息")
                                     case .noAction: return .failed("未执行导航操作")
                                     }
                                 },
@@ -2098,6 +2102,8 @@ final class AppComposition {
                                         return .failed(reason ?? "未能确认导航成功")
                                     case let .failed(reason):
                                         return .failed(reason ?? "导航失败")
+                                    case let .asked(question):
+                                        return .failed(question ?? "导航需要补充信息")
                                     case .noAction:
                                         return .failed("未执行导航操作")
                                     }
@@ -2189,7 +2195,10 @@ final class AppComposition {
                         }
                         let outcome = await shellTask.value
                         await taskRegistry.detachCancel(taskID: taskID, executionToken: executionToken)
-                        if outcome.status != .unmatched {
+                        // 若未命中或尚未执行任何命令即规划失败（零副作用），安全回退到通用桌面规划，避免 3 秒空转直接失败。
+                        if outcome.status == .planFailed {
+                            ShortcutTrace.log("minicpm shell-pipeline planFailed without side effects; falling back to desktop loop")
+                        } else if outcome.status != .unmatched {
                             let payload: [String: String]
                             switch outcome.status {
                             case .succeeded:
@@ -2458,6 +2467,7 @@ final class AppComposition {
               await minicpmConnectionControl.shouldProceedReconnect(expectedGeneration: expectedGen) else {
             minicpmReconnecting = false
             await minicpmConnectionControl.finishReconnect()
+            await assembly.overlay.hide()
             return
         }
         guard attempt <= 3 else {
@@ -2568,7 +2578,9 @@ final class AppComposition {
             await current.stop()
             session = nil
         }
-        await assembly.overlay.hide()
+        if userInitiated {
+            await assembly.overlay.hide()
+        }
         stateChanged(.idle)
         if minicpmWakeClaimed {
             minicpmWakeClaimed = false

@@ -337,6 +337,55 @@ private actor ReviewToolsRecorder: MiniCPMToolExecuting {
 
         await session.stop()
     }
+
+    @Test func takeoverBadgeAndReplyGuideModelToResumeViaControlTask() async throws {
+        actor BadgeOverlay: Overlay {
+            private(set) var details: [String] = []
+            func show(state: AgentState, detail: String?) async {
+                if let detail { details.append(detail) }
+            }
+            func highlight(_ rect: Rect, style: HighlightStyle) async {}
+            func showPointerIntent(at point: Point) async {}
+            func requestConfirmation(_ request: ConfirmationRequest) async -> Bool { true }
+            func hide() async {}
+        }
+
+        let socket = MockRealtimeSocket()
+        let tools = StubToolExecutor()
+        let overlay = BadgeOverlay()
+        let session = MiniCPMRealtimeSession(
+            settings: MiniCPMRealtimeSettings(enabled: true, mode: .audio, generateAudio: false, duplexFlags: .defaultProduction),
+            apiKey: "test-key",
+            dependencies: .init(
+                audioInput: SilentAudioInput(),
+                audioOutput: SilentAudioOutput(),
+                screen: nil,
+                tools: tools,
+                overlay: overlay
+            ),
+            locale: "zh-CN",
+            open: { _ in socket }
+        )
+        try await session.start()
+
+        await session.recordUserTakeover()
+        let detailsAfterTakeover = await overlay.details
+        #expect(detailsAfterTakeover.last?.contains("已接管暂停") == true)
+
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_while_paused","call":{"name":"perform_desktop_request","arguments":"{\"request\":\"打开访达\"}"}}"#)
+        try await waitUntil {
+            socket.toolResultJSON(for: "tc_while_paused")?["user_interrupted"] as? String == "true"
+        }
+        let reply = socket.toolResultJSON(for: "tc_while_paused")
+        #expect(reply?["paused_by_takeover"] as? String == "true")
+        #expect((reply?["message"] as? String)?.contains("control_task(action=\"resume\")") == true)
+
+        await session.resumeDesktopControl()
+        try await waitUntil {
+            await overlay.details.last?.contains("实时聆听中") == true
+        }
+        await session.stop()
+    }
 }
 
 private func waitUntil(

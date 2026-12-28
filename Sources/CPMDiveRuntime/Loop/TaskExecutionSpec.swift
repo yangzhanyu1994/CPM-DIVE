@@ -322,7 +322,7 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
             )
         }
 
-        // 4. 其余常规任务：按读写意图区分允许操作。
+        // 4. 其余常规任务：按读写意图区分允许操作；电子表格多单元格填写与框线设置放宽单轮步数避免半截截断。
         let allowed: TaskAllowedOperations
         if intent.isWriteIntent {
             allowed = .readAndWrite
@@ -331,13 +331,15 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
         } else {
             allowed = .interactive
         }
+        let isSpreadsheetEdit = isSpreadsheetEditRequest(lower, isWriteIntent: intent.isWriteIntent)
+        let effectiveMaxSteps = (isSpreadsheetEdit && baseMaxSteps >= 12) ? max(baseMaxSteps, 28) : baseMaxSteps
         return TaskExecutionSpec(
             goal: trimmed,
             continuationMode: .standard,
             allowedOperations: allowed,
             stopCondition: .goalCompleted,
             budget: TaskExecutionBudget(
-                maxStepsPerTurn: baseMaxSteps,
+                maxStepsPerTurn: effectiveMaxSteps,
                 turnTimeLimit: baseTurnTimeLimit,
                 realtimeWatchdogSeconds: 35
             ),
@@ -430,6 +432,14 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
             "summarize", "read ", "tell me", "what is", "show me",
         ]
         return readSignals.contains { lower.contains($0) }
+    }
+
+    /// 识别电子表格多单元格填表/制表/加框线请求，单轮步数预算适当放宽，避免敲 6 个格就触发 12 步上限。
+    private static func isSpreadsheetEditRequest(_ lower: String, isWriteIntent: Bool) -> Bool {
+        let spreadsheetCues = ["表格", "excel", "wps", "numbers", "单元格", "框线", "边框", "spreadsheet", "worksheet"]
+        guard spreadsheetCues.contains(where: { lower.contains($0) }) else { return false }
+        let editCues = ["做", "建", "填", "写", "输入", "加上", "添加", "设置", "框线", "边框", "表头", "列", "行", "fill", "border", "create", "edit"]
+        return isWriteIntent || editCues.contains(where: { lower.contains($0) })
     }
 }
 

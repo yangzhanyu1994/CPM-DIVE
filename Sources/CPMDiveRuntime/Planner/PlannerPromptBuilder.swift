@@ -332,7 +332,7 @@ public struct PlannerPromptBuilder: Sendable {
         guard configuration.promptTokenBudget >= Self.taskHintsMinimumPromptBudget else { return "" }
         return """
 
-        - You can do any multi-step task here; safety gate checks risky steps. Write every step this screen allows, one per line; stop without done when the next needs the new screen, else end with done. Never repeat <history>. Games: 1–2 moves until Game Over. Switch apps via open "APP". Web search: open-url a search page below with TERMS; in a browser use cmd+l or click/scroll in-place (never repeat open-url). Missing app/site: go there, unasked. If impossible, end with cannot "REASON".\(searchPages)
+        - You can do any multi-step task here; safety gate checks risky steps. Write every step this screen allows, one per line; stop without done when the next needs the new screen, else end with done. Never repeat <history>. Games: 1–2 moves until Game Over. Switch apps via open "APP". Web search: open-url a search page below with TERMS; in a browser use cmd+l or click/scroll in-place (never repeat open-url). Missing app/site: go there, unasked. Spreadsheets (WPS/Excel/Numbers): on a start page click the visible New Sheet/"新建表格" button (don't rely on cmd+n alone); fill cells efficiently (tab across columns, return for next row, or type TSV with \\t and \\n when pasting into a grid); to add borders to all filled cells, select the data region (cmd+a inside the table) then press cmd+1 (Format Cells) -> Border tab -> Outline and Inside -> return instead of guessing tiny toolbar icons. If impossible, end with cannot "REASON".\(searchPages)
         """
     }
 

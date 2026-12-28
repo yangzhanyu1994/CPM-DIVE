@@ -268,7 +268,7 @@ public enum DedicatedPipelineExitPolicy: Sendable {
     ) -> DedicatedPipelineExitDecision {
         // 安全拦截、取消或已完成：严禁切换通道继续执行。
         switch outcome {
-        case .blocked, .cancelled, .completed, .answered:
+        case .blocked, .cancelled, .completed, .answered, .asked:
             return .stopAndReport(outcome)
         case .unverified:
             return .verifyExistingSideEffectFirst

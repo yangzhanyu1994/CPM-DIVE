@@ -196,6 +196,74 @@ private actor RecordingTools: MiniCPMToolExecuting {
         await session.stop()
     }
 
+    @Test func newReplyTurnClearsDrainingPreviousAudioWithoutOverlapping() async throws {
+        final class SlowDrainAudioOutput: AudioOutput, @unchecked Sendable {
+            private let lock = NSLock()
+            private var plays = 0
+            private var stops = 0
+            private var active = 0
+            private var maxConcurrent = 0
+            var isPlaying: Bool {
+                get async { lock.withLock { active > 0 } }
+            }
+            func play(_ chunks: AsyncThrowingStream<AudioChunk, Error>) async throws {
+                lock.withLock {
+                    plays += 1
+                    active += 1
+                    maxConcurrent = max(maxConcurrent, active)
+                }
+                defer { lock.withLock { active = max(0, active - 1) } }
+                for try await _ in chunks {}
+                // 模拟底层 AVAudioPlayerNode 在流结束后仍有残余缓冲在排空。
+                try await Task.sleep(for: .seconds(5))
+            }
+            func stop() async {
+                lock.withLock { stops += 1 }
+            }
+            func counts() -> (plays: Int, stops: Int, maxConcurrent: Int) {
+                lock.withLock { (plays, stops, maxConcurrent) }
+            }
+        }
+
+        let socket = SessionSocket()
+        socket.enqueue(#"{"type":"session.created","session_id":"sess_overlap"}"#)
+        let input = FakeAudioInput(staysOpen: true)
+        let output = SlowDrainAudioOutput()
+        var settings = MiniCPMRealtimeSettings()
+        settings.mode = .audio
+        settings.generateAudio = true
+        let session = MiniCPMRealtimeSession(
+            settings: settings,
+            apiKey: Secret("fixture-key"),
+            dependencies: .init(audioInput: input, audioOutput: output, tools: RecordingTools()),
+            paceUnits: false,
+            open: { _ in socket }
+        )
+        try await session.start()
+
+        let spoken = MiniCPMPCM.encodeBase64(Array(repeating: Float(0.1), count: 240))
+        socket.enqueue("""
+        {"type":"response.spoken.delta","steps":[{"kind":"text","text":"Old turn"}],"audio":"\(spoken)","sample_rate":24000}
+        """)
+        try await waitUntil { output.counts().plays == 1 }
+        // 上一轮 spoken.end 到达，但播放器仍在排空旧缓冲（playing 仍为 true）。
+        socket.enqueue(#"{"type":"response.spoken.end","reason":"listen","full_text":"Old turn"}"#)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(await session.isPlaying == true)
+
+        // 新一轮 think.begin + spoken.delta 到达：必须先停掉旧轨道，不得叠播，也不误计为用户打断。
+        socket.enqueue(#"{"type":"response.think.begin"}"#)
+        socket.enqueue("""
+        {"type":"response.spoken.delta","steps":[{"kind":"text","text":"New turn"}],"audio":"\(spoken)","sample_rate":24000}
+        """)
+        try await waitUntil { output.counts().plays == 2 }
+        let snap = output.counts()
+        #expect(snap.stops >= 1)
+        let summary = await session.duplexSummary()
+        #expect(summary.audioBargeInStopCount == 0)
+        await session.stop()
+    }
+
     @Test func spokenEndFinishesPlaybackStreamSoNextVoiceDoesNotFalseBargeIn() async throws {
         let socket = SessionSocket()
         socket.enqueue(#"{"type":"session.created","session_id":"sess_end"}"#)

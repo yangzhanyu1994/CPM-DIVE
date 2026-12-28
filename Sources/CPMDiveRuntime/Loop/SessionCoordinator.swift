@@ -334,6 +334,8 @@ public actor SessionCoordinator {
     public private(set) var lastTurnVerificationUnverifiedReason: String?
     /// 最近一轮 `runTurn` 的唯一权威终态，防止出现“成功一步后达上限/失败却被外部评估器报 done”。
     public private(set) var lastTurnOutcome: SessionTurnOutcome = .noAction
+    /// 最近一轮规划器向用户发出的追问正文（仅在 `lastTurnOutcome == .asked(...)` 时有值）。
+    public private(set) var lastAskedQuestion: String?
     /// 最近一轮 `runTurn` 的执行停止原因（与文件核验结果严格分列，如 done / limit / unverified / blocked / cancelled）。
     public private(set) var lastTurnStopReason: String = "none"
     /// R5.1：最近一轮文件任务的执行路线（file_manager_direct / finder_ui），两条路线单列统计。
@@ -2453,6 +2455,8 @@ public actor SessionCoordinator {
             return .failed(reason ?? "未能打开目标网页")
         case .noAction:
             return .failed("未执行任何打开目标网页的操作")
+        case let .asked(question):
+            return .failed(question ?? "导航需要人工补充信息")
         }
     }
 
@@ -2477,6 +2481,7 @@ public actor SessionCoordinator {
             lastTurnVerificationBlockReason = nil
             lastTurnVerificationUnverifiedReason = nil
             lastTurnOutcome = .noAction
+            lastAskedQuestion = nil
             lastTurnStopReason = "none"
             lastFileExecutionRoute = nil
             lastFileTaskVerificationAudit = nil
@@ -2690,6 +2695,8 @@ public actor SessionCoordinator {
                         }
                     case .noAction:
                         detail = "nothing-done"
+                    case .asked:
+                        detail = "ask"
                     }
                     if !result.message.isEmpty {
                         await dependencies.overlay.showAnswer(result.message, isComplete: true)
@@ -4026,6 +4033,7 @@ public actor SessionCoordinator {
                         let asked = withheldDataFiltered(question)
                         let shown = AnswerText.withoutPasswords(asked.map(withheldDataPrefixed) ?? withheldDataAlone())
                         askedQuestion = shown
+                        lastAskedQuestion = shown
                         turnReply = .asked(shown)
                         // M17: the next request is the answer to this question.
                         openQuestion = OpenQuestion(
@@ -7754,7 +7762,8 @@ public actor SessionCoordinator {
             lastTurnOutcome = Self.classifyTurnOutcome(
                 detail: detail,
                 blockReason: lastTurnVerificationBlockReason,
-                unverifiedReason: lastTurnVerificationUnverifiedReason
+                unverifiedReason: lastTurnVerificationUnverifiedReason,
+                askedQuestion: lastAskedQuestion
             )
             await rememberTurn(ending: detail)
         }
@@ -7774,7 +7783,8 @@ public actor SessionCoordinator {
     static func classifyTurnOutcome(
         detail: String?,
         blockReason: String?,
-        unverifiedReason: String?
+        unverifiedReason: String?,
+        askedQuestion: String? = nil
     ) -> SessionTurnOutcome {
         let token = (detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if token == "done" || token == "web-research-done" {
@@ -7782,6 +7792,9 @@ public actor SessionCoordinator {
         }
         if token == "answered" || token == "replied" {
             return .answered
+        }
+        if token == "ask" || token == "asked" {
+            return .asked(askedQuestion)
         }
         if token == "limit" {
             return .stepLimitReached
