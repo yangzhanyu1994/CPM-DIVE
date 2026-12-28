@@ -10,6 +10,7 @@ public enum MiniCPMRealtimeSessionEvent: Hashable, Sendable {
     case speaking
     case interrupted
     case toolFinished
+    case visualDegraded(reason: String)
     case idleTimedOut(seconds: Int)
     case serverClosed(reason: String)
     case failed(String)
@@ -30,6 +31,8 @@ public actor MiniCPMRealtimeSession {
         public var frontAppID: (@Sendable () async -> String?)?
         /// 截图失败时允许复用的最大旧帧有效期，默认 3 秒；超时或切窗即失效。
         public var frameMaxAge: Duration
+        /// D3.2 音视解耦预算：单次同步等待新帧的上限（默认 150ms），超时立即不阻塞音频流。
+        public var frameCaptureBudget: Duration
         /// 可选：当可信用户改口或明确停止时通知外部取消正在运行的旧任务/确认框。
         public var onCancelActiveWork: (@Sendable () async -> Void)?
 
@@ -41,6 +44,7 @@ public actor MiniCPMRealtimeSession {
             overlay: (any Overlay)? = nil,
             frontAppID: (@Sendable () async -> String?)? = nil,
             frameMaxAge: Duration = .seconds(3),
+            frameCaptureBudget: Duration = .milliseconds(150),
             onCancelActiveWork: (@Sendable () async -> Void)? = nil
         ) {
             self.audioInput = audioInput
@@ -50,6 +54,7 @@ public actor MiniCPMRealtimeSession {
             self.overlay = overlay
             self.frontAppID = frontAppID
             self.frameMaxAge = frameMaxAge
+            self.frameCaptureBudget = frameCaptureBudget
             self.onCancelActiveWork = onCancelActiveWork
         }
     }
@@ -126,6 +131,12 @@ public actor MiniCPMRealtimeSession {
     private var pendingSamples: [Float] = []
     /// 缓存的最近一张截屏及其采集时间与前台应用身份，避免截图失败时无限复用过期或旧窗口画面。
     private var lastJPEG: (data: Data, capturedAt: ContinuousClock.Instant, appID: String?)?
+    /// D3.2 音视解耦：独立单槽位异步取帧任务（限制积压=1，慢截图不拖住音频采集与 1s 发送节奏）。
+    private var frameRefreshTask: Task<Void, Never>?
+    private var frameRefreshWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var lastVisualDegradedNotified = false
+    /// D3.1 主动反馈协调器：按 (taskID, revision, seq) 去重、跟踪四态、延后合并与旧确认作废。
+    private var feedbackCoordinator = ProactiveFeedbackCoordinator()
     /// 当最近截图失败且缓存画面已过期或窗口已切换时为 true，暂停依赖视觉的桌面动作直到重新抓到新帧。
     private var visualStale = false
     /// 脱敏双工时间线记录器（D0）：仅记录事件类别、相对毫秒、匿名标识与状态。
@@ -223,6 +234,8 @@ public actor MiniCPMRealtimeSession {
         let sid = await client.sessionID ?? ""
         negotiatedCapabilities = await client.sessionCapabilities
         timeline.reset()
+        feedbackCoordinator.reset()
+        lastVisualDegradedNotified = false
         consumedToolResultIDs.removeAll(keepingCapacity: false)
         consumedStandaloneEventIDs.removeAll(keepingCapacity: false)
         lastStartedUnitIndex = nil
@@ -320,7 +333,13 @@ public actor MiniCPMRealtimeSession {
             } else {
                 voiceActivityChunks = 0
                 voiceActivitySamples = 0
+                let wasSpeaking = suspectedBargeInDefersWrites
                 suspectedBargeInDefersWrites = false
+                if wasSpeaking {
+                    Task { [weak self] in
+                        await self?.flushDeferredProactiveFeedback()
+                    }
+                }
                 // 稳态背景音缓慢并入底噪基线。
                 ambientNoiseFloor = floor * 0.85 + chunkRMS * 0.15
             }
@@ -341,6 +360,11 @@ public actor MiniCPMRealtimeSession {
         idleWatchdogTask = nil
         captureTask?.cancel()
         captureTask = nil
+        frameRefreshTask?.cancel()
+        frameRefreshTask = nil
+        let pendingFrameWaiters = frameRefreshWaiters.values
+        frameRefreshWaiters.removeAll(keepingCapacity: false)
+        for waiter in pendingFrameWaiters { waiter.resume() }
         eventTask?.cancel()
         eventTask = nil
         for task in toolTasks.values { task.cancel() }
@@ -363,6 +387,8 @@ public actor MiniCPMRealtimeSession {
         pausedByUserTakeover = false
         lastJPEG = nil
         visualStale = false
+        lastVisualDegradedNotified = false
+        feedbackCoordinator.reset()
         await interruptPlayback()
         await dependencies.audioInput.stop()
         await client?.close()
@@ -440,6 +466,83 @@ public actor MiniCPMRealtimeSession {
     public var isControlChannelHealthy: Bool { controlChannelHealthy }
     public var needsScreenReverificationAfterResume: Bool { requiresScreenReverificationAfterResume }
     public var currentTaskConstraints: [String] { activeTaskConstraints }
+    public var proactiveFeedbackMetrics: ProactiveFeedbackCoordinator.Metrics { feedbackCoordinator.metrics }
+
+    /// D3.1 将脱敏的任务阶段/阻碍/终态事实通过 `input.standalone_event` 注入实时会话。
+    /// 严格不刷新 `lastActivityAt`，避免靠虚假事件延长空闲自动挂断计时器（D3.2）。
+    @discardableResult
+    public func emitProactiveFeedback(_ event: ProactiveFeedbackEvent) async -> ProactiveFeedbackCoordinator.EnqueueDecision {
+        let decision = feedbackCoordinator.submit(
+            event,
+            proactiveEnabled: settings.duplexFlags.proactiveFeedbackEnabled,
+            userSpeaking: suspectedBargeInDefersWrites,
+            routineSpeechSuppressed: suppressRoutineProgressSpeech
+        )
+        guard case let .sendNow(ready) = decision else {
+            return decision
+        }
+        await sendStandaloneFeedbackEvent(ready)
+        return decision
+    }
+
+    /// 冲刷在用户说话期间被延后并合并的最新阶段进度。
+    public func flushDeferredProactiveFeedback() async {
+        guard running, !suspectedBargeInDefersWrites else { return }
+        let readyEvents = feedbackCoordinator.drainDeferredEvents(
+            proactiveEnabled: settings.duplexFlags.proactiveFeedbackEnabled,
+            routineSpeechSuppressed: suppressRoutineProgressSpeech
+        )
+        for event in readyEvents {
+            await sendStandaloneFeedbackEvent(event)
+        }
+    }
+
+    /// 登记用户对冲突/高危提示的明确确认（严格绑定当前版本、目标与动作；服务端回执绝不等于确认）。
+    @discardableResult
+    public func confirmProactivePrompt(eventID: String, target: String, action: String) -> Bool {
+        feedbackCoordinator.recordUserConfirmation(
+            eventID: eventID,
+            activeRevision: activeGoalRevision,
+            target: target,
+            action: action
+        )
+    }
+
+    public func hasValidProactiveConfirmation(taskID: String, target: String, action: String) -> Bool {
+        feedbackCoordinator.hasValidUserConfirmation(
+            taskID: taskID,
+            revision: activeGoalRevision,
+            target: target,
+            action: action
+        )
+    }
+
+    public func proactiveFeedbackState(for eventID: String) -> ProactiveFeedbackDeliveryState? {
+        feedbackCoordinator.deliveryState(for: eventID)
+    }
+
+    private func sendStandaloneFeedbackEvent(_ event: ProactiveFeedbackEvent) async {
+        guard running, let client else { return }
+        var payload: [String: Any] = [
+            "task_id": event.taskID,
+            "revision": event.revision,
+            "seq": event.seq,
+            "kind": event.kind.rawValue,
+            "fact": event.factSummary,
+        ]
+        if let missing = event.missingEvidence, !missing.isEmpty {
+            payload["missing_evidence"] = missing
+        }
+        if let target = event.boundTarget, !target.isEmpty {
+            payload["target"] = target
+        }
+        if let action = event.boundAction, !action.isEmpty {
+            payload["action"] = action
+        }
+        let encoded = MiniCPMDesktopTools.encodeJSON(payload)
+        try? await client.sendStandaloneEvent(id: event.eventID, content: encoded)
+        timeline.record(.standaloneEventSent, anonymousID: event.eventID, status: event.kind.rawValue)
+    }
     public var sessionCapabilities: MiniCPMSessionCapabilities? { negotiatedCapabilities }
     public var duplexTimelineSnapshot: [MiniCPMDuplexTimelineEntry] { timeline.snapshot }
     public var acknowledgedToolResultIDs: Set<String> { consumedToolResultIDs }
@@ -662,40 +765,30 @@ public actor MiniCPMRealtimeSession {
             excludeOwnWindows: true,
             showsCursor: true
         )
-        let now = ContinuousClock.now
-        do {
-            let captured = try await screen.capture(configuration)
-            guard running, !Task.isCancelled else { return nil }
-            if captured.image.mimeType == "image/jpeg", !captured.image.data.isEmpty {
-                lastJPEG = (data: captured.image.data, capturedAt: now, appID: currentAppID)
-                visualStale = false
-                return captured.image.data
-            }
-        } catch {
-            guard running, !Task.isCancelled else { return nil }
-            // 截图失败时仅允许在 TTL 内且前台窗口身份明确一致时短暂复用；若身份读取失败（nil）则 fail-closed 立即失效。
-            if let cached = lastJPEG {
-                let fresh = (now - cached.capturedAt) <= dependencies.frameMaxAge
-                let sameApp: Bool
-                if hasFrontIdentityProvider {
-                    sameApp = (currentAppID != nil && cached.appID != nil && currentAppID == cached.appID)
-                } else {
-                    sameApp = true
+        // D3.2 音视解耦：启动至多 1 个后台异步抓帧任务（限制积压=1），绝不让慢截图无限阻塞音频流。
+        if frameRefreshTask == nil {
+            let capturedScreen = screen
+            let frontID = currentAppID
+            frameRefreshTask = Task { [weak self] in
+                let result: Result<ScreenFrame, Error>
+                do {
+                    result = .success(try await capturedScreen.capture(configuration))
+                } catch {
+                    result = .failure(error)
                 }
-                if fresh, sameApp {
-                    return cached.data
-                }
-                lastJPEG = nil
-                visualStale = true
-                onLog?("minicpm screen cache invalidated fresh=\(fresh) sameApp=\(sameApp)")
-                return nil
+                await self?.finishBackgroundFrameCapture(result: result, appID: frontID)
             }
-            visualStale = true
-            return nil
         }
+
+        // 在短预算内等待本次后台抓帧完成；若超时（慢截图），立刻脱钩返回合规缓存帧或进入 visualStale。
+        if frameRefreshTask != nil {
+            await waitForFrameRefresh(budget: dependencies.frameCaptureBudget)
+        }
+
         guard running, !Task.isCancelled else { return nil }
+        let checkNow = ContinuousClock.now
         if let cached = lastJPEG {
-            let fresh = (now - cached.capturedAt) <= dependencies.frameMaxAge
+            let fresh = (checkNow - cached.capturedAt) <= dependencies.frameMaxAge
             let sameApp: Bool
             if hasFrontIdentityProvider {
                 sameApp = (currentAppID != nil && cached.appID != nil && currentAppID == cached.appID)
@@ -703,12 +796,71 @@ public actor MiniCPMRealtimeSession {
                 sameApp = true
             }
             if fresh, sameApp {
+                visualStale = false
+                lastVisualDegradedNotified = false
                 return cached.data
             }
+            lastJPEG = nil
+            onLog?("minicpm screen cache invalidated fresh=\(fresh) sameApp=\(sameApp)")
         }
-        lastJPEG = nil
         visualStale = true
+        if !lastVisualDegradedNotified {
+            lastVisualDegradedNotified = true
+            eventsContinuation.yield(.visualDegraded(reason: "frame_unavailable_or_switched"))
+        }
         return nil
+    }
+
+    private func finishBackgroundFrameCapture(result: Result<ScreenFrame, Error>, appID: String?) {
+        frameRefreshTask = nil
+        if running, case let .success(captured) = result,
+           captured.image.mimeType == "image/jpeg", !captured.image.data.isEmpty {
+            lastJPEG = (data: captured.image.data, capturedAt: .now, appID: appID)
+            visualStale = false
+            lastVisualDegradedNotified = false
+        }
+        let waiters = frameRefreshWaiters.values
+        frameRefreshWaiters.removeAll(keepingCapacity: false)
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func cancelFrameRefreshWaiter(id: UUID) {
+        if let waiter = frameRefreshWaiters.removeValue(forKey: id) {
+            waiter.resume()
+        }
+    }
+
+    private func waitForFrameRefresh(budget: Duration) async {
+        guard frameRefreshTask != nil else { return }
+        let safeBudget = budget > .zero ? budget : .milliseconds(50)
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                await self.awaitNextFrameCompletion()
+            }
+            group.addTask {
+                try? await Task.sleep(for: safeBudget)
+            }
+            await group.next()
+            group.cancelAll()
+        }
+    }
+
+    private func awaitNextFrameCompletion() async {
+        guard frameRefreshTask != nil else { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if frameRefreshTask == nil || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    frameRefreshWaiters[waiterID] = continuation
+                }
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelFrameRefreshWaiter(id: waiterID)
+            }
+        }
     }
 
     private func handle(_ event: MiniCPMRealtimeEvent) async {
@@ -736,6 +888,7 @@ public actor MiniCPMRealtimeSession {
         case .standaloneEventAck(let id, let consumed, _):
             if consumed, !id.isEmpty {
                 consumedStandaloneEventIDs.insert(id)
+                feedbackCoordinator.markServerConsumed(eventID: id, consumed: true)
             }
             timeline.record(.standaloneEventAck, anonymousID: id, status: consumed ? "consumed" : "rejected")
         case .thinkBegin:
@@ -745,6 +898,9 @@ public actor MiniCPMRealtimeSession {
         case .spokenDelta(let text, let audio, let sampleRate):
             guard !dropInterruptedSpeech else { break }
             if !text.isEmpty {
+                if spokenText.isEmpty {
+                    feedbackCoordinator.markNextEventSpoken()
+                }
                 spokenText += text
                 // Progress speech may overlap desktop work. Keep playing audio without
                 // replacing the live action overlay with a response card.
@@ -1050,12 +1206,12 @@ public actor MiniCPMRealtimeSession {
         case .allowQuery:
             try? await client?.sendToolResult(
                 id: id,
-                content: #"{"status":"in_progress","revision":\#(revision),"message":"previous request is still running; wait for progress before retrying"}"#
+                content: #"{"status":"in_progress","state_kind":"in_progress","do_not_retry_blindly":true,"revision":\#(revision),"message":"previous request is still running; wait for standalone progress events instead of retrying blindly"}"#
             )
         case let .throttleWaitForChange(backoffMs):
             try? await client?.sendToolResult(
                 id: id,
-                content: #"{"status":"in_progress","revision":\#(revision),"throttled":true,"retry_after_ms":\#(backoffMs),"message":"no new progress yet; do not poll repeatedly, wait for the running task to report an update"}"#
+                content: #"{"status":"in_progress","state_kind":"in_progress","do_not_retry_blindly":true,"revision":\#(revision),"throttled":true,"retry_after_ms":\#(backoffMs),"message":"no new progress yet; do not poll or retry blindly, wait for local progress events"}"#
             )
         }
     }
@@ -1180,6 +1336,9 @@ public actor MiniCPMRealtimeSession {
             activeGoalRevision += 1
             actionGeneration &+= 1
             suspectedBargeInDefersWrites = false
+            if let tid = request.taskID, !tid.isEmpty {
+                feedbackCoordinator.invalidatePriorRevisions(taskID: tid, activeRevision: activeGoalRevision)
+            }
             let stale = toolTasks.filter { $0.key != call.id }
             for (id, task) in stale {
                 task.cancel()

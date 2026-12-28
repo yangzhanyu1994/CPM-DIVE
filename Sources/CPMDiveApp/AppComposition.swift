@@ -2355,6 +2355,13 @@ final class AppComposition {
                         switch event {
                         case .connected:
                             self.minicpmConnectedAt = ContinuousClock.now
+                        case .visualDegraded:
+                            let notice = appText(
+                                "A captura de tela está indisponível. Ações visuais foram pausadas; você pode pausar ou mudar para áudio.",
+                                "Screen capture is unavailable. Visual actions are paused; you can pause or switch to audio-only mode.",
+                                chinese: "屏幕画面暂时不可用，已暂停视觉操作，可先暂停或改用纯音频对话。"
+                            )
+                            await self.assembly.overlay.showAnswer(notice, isComplete: true)
                         case .idleTimedOut(let seconds):
                             await self.stopMiniCPM(userInitiated: true)
                             let notice = appText(
