@@ -2199,6 +2199,10 @@ final class AppComposition {
                                 }
                                 return "\(appKey)#\(winTitle)#\(CFHash(win))#\(geom)"
                             }
+                        },
+                        onCancelActiveWork: {
+                            await taskRegistry.cancelAllActive()
+                            await current.interrupt(source: .ui)
                         }
                     ),
                     locale: locale,

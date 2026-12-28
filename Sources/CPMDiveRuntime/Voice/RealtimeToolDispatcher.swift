@@ -1,0 +1,79 @@
+import Foundation
+import CPMDiveCore
+
+/// 实时会话中触发目标变更的输入来源可信度。
+public enum TrustedUserInputSource: String, Equatable, Hashable, Codable, Sendable {
+    /// 经麦克风语音活动门限确认的真实用户人声。
+    case trustedVoice
+    /// 经由本地 UI 显式提交的用户文本指令。
+    case trustedText
+    /// 语音通道无法确认发言来源（如来源不明的声道或未关联到用户说话事件）。
+    case unverifiedVoice
+    /// 来自网页正文、页面弹窗或外部不可信文本（严禁更改任务目标）。
+    case untrustedPageContent
+}
+
+/// 实时调度中对新指令意图的分类。
+public enum RealtimeDirectiveKind: String, Equatable, Hashable, Codable, Sendable {
+    /// 立即停止/暂停（“先停一下”“停”“暂停”）。
+    case pauseOrStop
+    /// 改口/追加或修正条件（“改存到桌面”“只要中文版”“换成…”）。
+    case amendment
+    /// 核对现状并继续当前任务（“继续”“接着”）。
+    case continueExisting
+    /// 显式切换为全新任务（“换个任务”“新任务”）。
+    case switchNewTask
+    /// 普通新请求。
+    case normalRequest
+    /// 与进行中任务关系不明，需先请用户明确。
+    case ambiguous
+}
+
+/// 实时工具调度的纯函数分类器：区分停止、改口、继续、换任务与关系不明指令。
+public enum RealtimeDirectiveClassifier: Sendable {
+    public static func classify(_ rawText: String, hasActiveTask: Bool) -> RealtimeDirectiveKind {
+        let lower = rawText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return .ambiguous }
+
+        let stopCues = [
+            "先停一下", "停一下", "停止", "先停", "别动", "暂停", "取消任务", "停下来",
+            "stop now", "hold on", "pause task", "cancel task",
+        ]
+        if lower == "停" || lower == "stop" || lower == "pause" || stopCues.contains(where: { lower.contains($0) }) {
+            return .pauseOrStop
+        }
+
+        let switchCues = [
+            "换个任务", "换一个任务", "新任务", "做另一个", "别做这个了", "改做别的",
+            "switch task", "new task", "different task",
+        ]
+        if switchCues.contains(where: { lower.contains($0) }) {
+            return .switchNewTask
+        }
+
+        let continueCues = [
+            "继续", "接着", "往下做", "继续吧", "继续执行", "continue", "resume", "keep going",
+        ]
+        if continueCues.contains(where: { lower == $0 || lower.hasPrefix($0) }) {
+            return .continueExisting
+        }
+
+        let amendmentCues = [
+            "只要", "改存到", "改为", "改成", "换到", "换成", "改到", "不要英文", "改成中文", "只要中文",
+            "存到桌面", "放到桌面", "改名为", "改成桌面", "而是", "改为存",
+            "only chinese", "instead", "save to desktop", "change to", "make it ",
+        ]
+        if hasActiveTask && amendmentCues.contains(where: { lower.contains($0) }) {
+            return .amendment
+        }
+
+        if hasActiveTask {
+            // 简短指代且未指明目标/关系的模糊表达，先问清再执行冲突写入。
+            let ambiguousCues = ["那个", "这个吧", "换一下", "弄那个", "do that", "that one"]
+            if lower.count <= 8 && ambiguousCues.contains(where: { lower.contains($0) }) {
+                return .ambiguous
+            }
+        }
+        return .normalRequest
+    }
+}

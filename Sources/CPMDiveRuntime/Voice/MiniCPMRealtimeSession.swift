@@ -30,6 +30,8 @@ public actor MiniCPMRealtimeSession {
         public var frontAppID: (@Sendable () async -> String?)?
         /// 截图失败时允许复用的最大旧帧有效期，默认 3 秒；超时或切窗即失效。
         public var frameMaxAge: Duration
+        /// 可选：当可信用户改口或明确停止时通知外部取消正在运行的旧任务/确认框。
+        public var onCancelActiveWork: (@Sendable () async -> Void)?
 
         public init(
             audioInput: any AudioInput,
@@ -38,7 +40,8 @@ public actor MiniCPMRealtimeSession {
             tools: any MiniCPMToolExecuting,
             overlay: (any Overlay)? = nil,
             frontAppID: (@Sendable () async -> String?)? = nil,
-            frameMaxAge: Duration = .seconds(3)
+            frameMaxAge: Duration = .seconds(3),
+            onCancelActiveWork: (@Sendable () async -> Void)? = nil
         ) {
             self.audioInput = audioInput
             self.audioOutput = audioOutput
@@ -47,6 +50,7 @@ public actor MiniCPMRealtimeSession {
             self.overlay = overlay
             self.frontAppID = frontAppID
             self.frameMaxAge = frameMaxAge
+            self.onCancelActiveWork = onCancelActiveWork
         }
     }
 
@@ -83,6 +87,15 @@ public actor MiniCPMRealtimeSession {
     private var activeToolTask: Task<Void, Never>?
     private var activeToolID: String?
     private var activeToolRequest: String?
+    /// 当前可信用户轮次编号（仅由真实麦克风人声或显式可信文本输入递增，网页文本绝不递增）。
+    private var currentUserTurnID: UInt64 = 0
+    /// 正在执行的桌面工具所属的用户轮次与目标版本。
+    private var activeToolUserTurnID: UInt64?
+    private var activeGoalRevision: Int = 1
+    /// 语音通道来源未确认时暂停冲突写入，等待用户明确目标。
+    private var awaitingUserClarification = false
+    /// 记录最近一次可信用户输入被解析出的指令类型，用于区分用户改口/换任务与模型重试。
+    private var pendingTrustedDirective: RealtimeDirectiveKind?
     /// 当前语音轮次内刚刚返回 `status=done` 的变更类工具去重记录，防止模型收到 done 后串行复读同一任务；
     /// 一旦用户重新开口说话（`observeMicrophoneActivity`）或超过冷却窗口即自动清空。
     private var completedToolRequestsInVoiceTurn: [String: ContinuousClock.Instant] = [:]
@@ -260,7 +273,9 @@ public actor MiniCPMRealtimeSession {
                     lastActivityAt = ContinuousClock.now
                     voiceActivityChunks = 0
                     voiceActivitySamples = 0
-                    // 用户再次开口发新指令，解除上一轮的已完成工具防复读记录。
+                    // 用户再次开口发新指令，推进可信用户轮次并解除上一轮的已完成工具防复读记录。
+                    currentUserTurnID &+= 1
+                    awaitingUserClarification = false
                     completedToolRequestsInVoiceTurn.removeAll(keepingCapacity: true)
                 }
             } else {
@@ -294,6 +309,9 @@ public actor MiniCPMRealtimeSession {
         activeToolTask = nil
         activeToolID = nil
         activeToolRequest = nil
+        activeToolUserTurnID = nil
+        pendingTrustedDirective = nil
+        awaitingUserClarification = false
         completedToolRequestsInVoiceTurn.removeAll(keepingCapacity: false)
         actionGeneration &+= 1
         pausedByUserTakeover = false
@@ -336,12 +354,15 @@ public actor MiniCPMRealtimeSession {
         activeToolTask = nil
         activeToolID = nil
         activeToolRequest = nil
+        activeToolUserTurnID = nil
+        pendingTrustedDirective = nil
         completedToolRequestsInVoiceTurn.removeAll(keepingCapacity: false)
         var cancelledCount = 0
         for (id, task) in pending where id != exceptCallID {
             task.cancel()
             cancelledCount += 1
         }
+        await dependencies.onCancelActiveWork?()
         onLog?("minicpm user takeover gen=\(actionGeneration) cancelled=\(cancelledCount)")
         if running, exceptCallID == nil {
             await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
@@ -355,9 +376,53 @@ public actor MiniCPMRealtimeSession {
         onLog?("minicpm desktop control resumed gen=\(actionGeneration)")
     }
 
-    /// 供测试与诊断读取当前是否处于人工接管暂停态或画面过期态。
+    /// 供测试与诊断读取当前是否处于人工接管暂停态、画面过期态、当前目标版本与待澄清状态。
     public var isDesktopPausedByTakeover: Bool { pausedByUserTakeover }
     public var isVisualFrameStale: Bool { visualStale }
+    public var currentGoalRevision: Int { activeGoalRevision }
+    public var isAwaitingUserClarification: Bool { awaitingUserClarification }
+
+    /// 登记来自可信或不可信通道的新用户输入事件（04.1 / 04.2 / 04.3）：
+    /// - 网页文字（`.untrustedPageContent`）绝不能改变任务目标或版本号；
+    /// - 无法确认来源的语音（`.unverifiedVoice`）暂停冲突写入并要求用户明确目标；
+    /// - 可信用户语音/文本递增用户轮次，遇到“先停一下”立即撤销派发资格，遇到改口则递增版本号并作废旧步骤。
+    @discardableResult
+    public func recordUserInputEvent(source: TrustedUserInputSource, text: String? = nil) async -> RealtimeDirectiveKind? {
+        switch source {
+        case .untrustedPageContent:
+            onLog?("minicpm ignored untrusted page content directive")
+            return nil
+        case .unverifiedVoice:
+            awaitingUserClarification = true
+            onLog?("minicpm unverified voice source; pausing conflicting writes until clarified")
+            return .ambiguous
+        case .trustedVoice, .trustedText:
+            currentUserTurnID &+= 1
+            awaitingUserClarification = false
+            completedToolRequestsInVoiceTurn.removeAll(keepingCapacity: true)
+            let hasActive = activeToolTask != nil
+            let directive = text.map { RealtimeDirectiveClassifier.classify($0, hasActiveTask: hasActive) }
+            pendingTrustedDirective = directive
+            if directive == .pauseOrStop {
+                await recordUserTakeover()
+                return .pauseOrStop
+            }
+            if directive == .amendment || directive == .switchNewTask {
+                activeGoalRevision += 1
+                actionGeneration &+= 1
+                let stale = toolTasks
+                toolTasks.removeAll()
+                activeToolTask = nil
+                activeToolID = nil
+                activeToolRequest = nil
+                activeToolUserTurnID = nil
+                for task in stale.values { task.cancel() }
+                await dependencies.onCancelActiveWork?()
+                onLog?("minicpm user \(directive?.rawValue ?? "amend") bumped revision=\(activeGoalRevision) gen=\(actionGeneration)")
+            }
+            return directive
+        }
+    }
 
     /// Ends the current playback stream cleanly once the server finishes speaking, letting queued
     /// audio drain naturally before `playbackEnded` clears `playing`.
@@ -614,12 +679,24 @@ public actor MiniCPMRealtimeSession {
         await stop()
     }
 
-    /// Runs desktop tools off the WebSocket event loop while serializing desktop turns so duplicate
-    /// calls never interrupt an in-flight turn.
+    /// Runs desktop tools off the WebSocket event loop while distinguishing model retries,
+    /// trusted user amendments/stops, and unverified/untrusted goal changes.
     private func startTool(_ call: MiniCPMToolCall) {
         guard !call.id.isEmpty, !handledTools.contains(call.id) else { return }
         handledTools.insert(call.id)
         let isMutating = MiniCPMDesktopTools.isMutatingOrInputCall(call)
+        let callRequestText = MiniCPMDesktopTools.requestText(from: call.argumentsJSON) ?? ""
+        let directive = RealtimeDirectiveClassifier.classify(callRequestText, hasActiveTask: activeToolTask != nil)
+
+        // 1. “先停一下”或人工接管：立即撤销派发资格，取消等待及剩余动作。
+        if isMutating && directive == .pauseOrStop {
+            let callID = call.id
+            toolTasks[callID] = Task { [weak self] in
+                await self?.recordUserTakeover(exceptCallID: callID)
+                await self?.replyUserInterrupted(id: callID)
+            }
+            return
+        }
         if isMutating, pausedByUserTakeover {
             let callID = call.id
             toolTasks[callID] = Task { [weak self] in
@@ -627,12 +704,81 @@ public actor MiniCPMRealtimeSession {
             }
             return
         }
+
+        // 2. 语音来源不明或指令关系不明时，暂停冲突写入并请用户明确目标。
+        if isMutating && (awaitingUserClarification || directive == .ambiguous) {
+            let callID = call.id
+            toolTasks[callID] = Task { [weak self] in
+                await self?.replyClarificationNeeded(id: callID)
+            }
+            return
+        }
+
         let dedupeKey = MiniCPMDesktopTools.deduplicationKey(for: call)
+        let hasNewTrustedUserTurn = (activeToolUserTurnID != nil && currentUserTurnID != activeToolUserTurnID)
+
         if activeToolTask != nil {
             let sameRequest = (dedupeKey != nil && dedupeKey == activeToolRequest)
             let bothDesktop = MiniCPMDesktopTools.isDesktopTool(call.name)
                 && (activeToolRequest?.hasPrefix("\(MiniCPMDesktopTools.performDesktopRequest)\u{0}") == true)
-            if sameRequest || bothDesktop {
+            if sameRequest {
+                // 同一工具调用重发：只返回进度，绝不重复写入。
+                let callID = call.id
+                toolTasks[callID] = Task { [weak self] in
+                    await self?.replyToolInProgress(id: callID)
+                }
+                return
+            }
+            if bothDesktop {
+                // 仅当存在可信新用户轮次（且明确为改口/换任务）时才允许递增版本并替换旧任务；
+                // 否则（模型自行重发或网页文本诱导改目标）绝不改写目标。
+                let effectiveDirective = pendingTrustedDirective ?? directive
+                if hasNewTrustedUserTurn && (effectiveDirective == .amendment || effectiveDirective == .switchNewTask) {
+                    activeGoalRevision += 1
+                    actionGeneration &+= 1
+                    let stale = toolTasks
+                    toolTasks.removeAll()
+                    activeToolTask = nil
+                    activeToolID = nil
+                    activeToolRequest = nil
+                    activeToolUserTurnID = nil
+                    for task in stale.values { task.cancel() }
+                    pendingTrustedDirective = nil
+                    onLog?("minicpm superseding active task for trusted \(effectiveDirective.rawValue) revision=\(activeGoalRevision)")
+                    let cancelHook = dependencies.onCancelActiveWork
+                    let callID = call.id
+                    let capturedGeneration = actionGeneration
+                    let capturedRevision = activeGoalRevision
+                    let capturedTurn = currentUserTurnID
+                    let task = Task { [weak self] in
+                        await cancelHook?()
+                        await self?.handleTool(
+                            call,
+                            requestKey: dedupeKey,
+                            expectedGeneration: capturedGeneration,
+                            expectedRevision: capturedRevision
+                        )
+                    }
+                    activeToolTask = task
+                    activeToolID = callID
+                    activeToolRequest = dedupeKey
+                    activeToolUserTurnID = capturedTurn
+                    toolTasks[callID] = task
+                    return
+                }
+                if !hasNewTrustedUserTurn && isMutating {
+                    // 同一轮无新可信用户输入却发起不同写入目标（例如受网页文字诱导或模型臆造改口）：返回进度或要求澄清，禁止改写目标。
+                    let callID = call.id
+                    let needsClarify = (directive == .amendment || directive == .switchNewTask)
+                    toolTasks[callID] = Task { [weak self] in
+                        if needsClarify {
+                            await self?.replyClarificationNeeded(id: callID)
+                        } else {
+                            await self?.replyToolInProgress(id: callID)
+                        }
+                    }
+                    return
+                }
                 let callID = call.id
                 toolTasks[callID] = Task { [weak self] in
                     await self?.replyToolInProgress(id: callID)
@@ -654,25 +800,45 @@ public actor MiniCPMRealtimeSession {
             }
             completedToolRequestsInVoiceTurn.removeValue(forKey: dedupeKey)
         }
+        pendingTrustedDirective = nil
         let previous = activeToolTask
         let callID = call.id
         let capturedGeneration = actionGeneration
+        let capturedRevision = activeGoalRevision
+        let capturedTurn = currentUserTurnID
         let task = Task { [weak self] in
             if let previous { await previous.value }
-            await self?.handleTool(call, requestKey: dedupeKey, expectedGeneration: capturedGeneration)
+            await self?.handleTool(
+                call,
+                requestKey: dedupeKey,
+                expectedGeneration: capturedGeneration,
+                expectedRevision: capturedRevision
+            )
         }
         activeToolTask = task
         activeToolID = callID
         activeToolRequest = dedupeKey
+        activeToolUserTurnID = capturedTurn
         toolTasks[callID] = task
     }
 
     private func replyToolInProgress(id: String) async {
         defer { toolTasks.removeValue(forKey: id) }
         guard running, !Task.isCancelled else { return }
+        let revision = activeGoalRevision
         try? await client?.sendToolResult(
             id: id,
-            content: #"{"status":"in_progress","message":"previous request is still running"}"#
+            content: #"{"status":"in_progress","revision":\#(revision),"message":"previous request is still running; wait for progress before retrying"}"#
+        )
+    }
+
+    private func replyClarificationNeeded(id: String) async {
+        defer { toolTasks.removeValue(forKey: id) }
+        guard running, !Task.isCancelled else { return }
+        let revision = activeGoalRevision
+        try? await client?.sendToolResult(
+            id: id,
+            content: #"{"status":"clarification_needed","revision":\#(revision),"message":"Conflicting write paused because the speaker source or relation to the current task is unclear. Ask the user to confirm the target before acting."}"#
         )
     }
 
@@ -703,20 +869,25 @@ public actor MiniCPMRealtimeSession {
         )
     }
 
-    private func handleTool(_ call: MiniCPMToolCall, requestKey: String?, expectedGeneration: UInt64) async {
+    private func handleTool(_ call: MiniCPMToolCall, requestKey: String?, expectedGeneration: UInt64, expectedRevision: Int) async {
         defer {
             toolTasks.removeValue(forKey: call.id)
             if activeToolID == call.id {
                 activeToolID = nil
                 activeToolRequest = nil
                 activeToolTask = nil
+                activeToolUserTurnID = nil
             }
         }
         guard running, !Task.isCancelled else { return }
         let isMutating = MiniCPMDesktopTools.isMutatingOrInputCall(call)
-        // 执行前再次核对任务代次与接管状态，确保排队期间发生接管时绝不执行任何写入/菜单/滚动/桌面动作。
-        if isMutating, (pausedByUserTakeover || expectedGeneration != actionGeneration) {
+        // 执行前再次核对任务代次、目标版本与接管状态，确保排队期间发生改口或接管时绝不执行旧动作。
+        if isMutating, (pausedByUserTakeover || expectedGeneration != actionGeneration || expectedRevision != activeGoalRevision) {
             await replyUserInterrupted(id: call.id)
+            return
+        }
+        if isMutating, awaitingUserClarification {
+            await replyClarificationNeeded(id: call.id)
             return
         }
         // 全模态模式下若截图连续失败导致画面过期或同应用切窗，暂停依赖视觉的动作直到获取新画面。
@@ -725,10 +896,14 @@ public actor MiniCPMRealtimeSession {
             return
         }
         await dependencies.overlay?.show(state: .acting, detail: toolBadge(for: call))
-        // 关键修补（第三轮 P1·02）：await 浮层返回后、真正派发执行器前再次复检运行状态、取消标志、任务代次、接管与画面状态！
+        // 关键修补（第三轮 P1·02 + PR04）：await 浮层返回后、真正派发执行器前再次复检运行状态、取消标志、任务代次、目标版本、接管与画面状态！
         guard running, !Task.isCancelled else { return }
-        if isMutating, (pausedByUserTakeover || expectedGeneration != actionGeneration) {
+        if isMutating, (pausedByUserTakeover || expectedGeneration != actionGeneration || expectedRevision != activeGoalRevision) {
             await replyUserInterrupted(id: call.id)
+            return
+        }
+        if isMutating, awaitingUserClarification {
+            await replyClarificationNeeded(id: call.id)
             return
         }
         if isMutating, settings.mode == .omni, visualStale {
@@ -737,6 +912,11 @@ public actor MiniCPMRealtimeSession {
         }
         let result = await dependencies.tools.execute(call)
         guard running, !Task.isCancelled else { return }
+        // 竞态防迟到回调（04.2）：若执行期间已因用户改口或停止递增了代次/版本，丢弃旧迟到结果，绝不覆盖当前状态。
+        if isMutating, (expectedGeneration != actionGeneration || expectedRevision != activeGoalRevision) {
+            onLog?("minicpm dropped stale tool result call=\(call.id) expectedRev=\(expectedRevision) activeRev=\(activeGoalRevision)")
+            return
+        }
         if result.contains("\"user_interrupted\"") {
             await recordUserTakeover(exceptCallID: call.id)
         }
