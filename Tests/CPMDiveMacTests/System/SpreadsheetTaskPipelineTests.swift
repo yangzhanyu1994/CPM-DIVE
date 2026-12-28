@@ -285,11 +285,11 @@ struct SpreadsheetTaskPipelineTests {
               "outerBorderStyle": "bold",
               "columnWidths": [16, 10, 10, 14],
               "styleRules": [
-                {"range": "A1:D1", "fontSize": "13", "bold": 1, "horizontalAlign": "centre", "verticalAlign": "middle", "fillColor": "#1F4E78", "fontColor": "#FFFFFF", "borderStyle": "solid"},
-                {"bad": "entry_without_range"}
-              ]
-            }
-          ]
+                {"range": "A1:D1", "fontSize": "13", "bold": 1, "horizontalAlign": "centre", "verticalAlign": "middle", "fillColor": "#1F4E78", "fontColor": "#FFFFFF", "borderStyle": "solid",},
+                {"bad": "entry_without_range"},
+              ],
+            },
+          ],
         }
         """
         let parsed = try #require(SpreadsheetTaskPipeline.parseWorkbookSpec(variantJSON))
@@ -321,7 +321,9 @@ struct SpreadsheetTaskPipelineTests {
             let displayName = "BackupGemini"
             let capabilities: Set<Capability> = []
             let reply: String
+            let capturedRequest = OSAllocatedUnfairLock<GenerationRequest?>(initialState: nil)
             func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                capturedRequest.withLock { $0 = request }
                 let text = reply
                 return AsyncThrowingStream { continuation in
                     continuation.yield(.textDelta(text))
@@ -337,7 +339,8 @@ struct SpreadsheetTaskPipelineTests {
             func hide() async {}
         }
 
-        let fallback = try #require(GeneratorFallback.make([FailingGenerator(), BackupGenerator(reply: variantJSON)]))
+        let backup = BackupGenerator(reply: variantJSON)
+        let fallback = try #require(GeneratorFallback.make([FailingGenerator(), backup]))
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("cpmdive-sheet-fallback-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -353,5 +356,8 @@ struct SpreadsheetTaskPipelineTests {
         #expect(outcome.status == .succeeded)
         #expect(outcome.fileURL?.lastPathComponent == "水果周销量.xlsx")
         #expect(outcome.fileURL.map { FileManager.default.fileExists(atPath: $0.path) } == true)
+        let sentReq = backup.capturedRequest.withLock { $0 }
+        #expect(sentReq?.reasoningEffort == nil)
+        #expect((sentReq?.maxOutputTokens ?? 0) >= 8_192)
     }
 }

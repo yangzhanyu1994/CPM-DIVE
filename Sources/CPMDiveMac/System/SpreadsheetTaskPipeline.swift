@@ -407,9 +407,9 @@ public enum SpreadsheetTaskPipeline: Sendable {
                 ChatMessage(role: .system, content: [.text(system)]),
                 ChatMessage(role: .user, content: [.text(userPrompt)]),
             ],
-            maxOutputTokens: 2_800,
+            maxOutputTokens: 8_192,
             temperature: 0.15,
-            reasoningEffort: "low"
+            reasoningEffort: nil
         )
         // GeneratorFallback 在首字超时时不自动切换备选模型；这里显式按优先级逐个尝试（带 12s 首字超时守护），
         // 避免主模型（如 DeepSeek）偶发卡顿时直接 planFailed 退回慢速 GUI 逐格敲字。
@@ -420,14 +420,15 @@ public enum SpreadsheetTaskPipeline: Sendable {
                 generator: candidate,
                 request: req,
                 firstTextTimeout: .seconds(12),
-                totalTimeout: .seconds(30)
+                totalTimeout: .seconds(35)
             )
             if let parsed = parseWorkbookSpec(attempt.text), !parsed.sheets.isEmpty {
                 ShortcutTrace.log("spreadsheet-pipeline plan ok provider=\(candidate.id.rawValue) attempt=\(idx + 1)/\(candidates.count) rawChars=\(attempt.text.count) sheets=\(parsed.sheets.count)")
                 return parsed
             }
+            let parseDiag = diagnoseJSONFailure(attempt.text)
             ShortcutTrace.log(
-                "spreadsheet-pipeline plan retry provider=\(candidate.id.rawValue) attempt=\(idx + 1)/\(candidates.count) reason=\(attempt.failureReason ?? "json_parse") rawChars=\(attempt.text.count)",
+                "spreadsheet-pipeline plan retry provider=\(candidate.id.rawValue) attempt=\(idx + 1)/\(candidates.count) reason=\(attempt.failureReason ?? parseDiag) rawChars=\(attempt.text.count)",
                 level: .warning
             )
         }
@@ -495,7 +496,7 @@ public enum SpreadsheetTaskPipeline: Sendable {
         return (text, reason)
     }
 
-    /// 容错解析模型输出的 JSON（兼容偶发 Markdown 围栏与前后空白）。
+    /// 容错解析模型输出的 JSON（兼容偶发 Markdown 围栏、尾部逗号与前后空白）。
     public static func parseWorkbookSpec(_ raw: String) -> SpreadsheetWorkbookSpec? {
         let cleaned = raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -506,7 +507,27 @@ public enum SpreadsheetTaskPipeline: Sendable {
               let end = cleaned.lastIndex(of: "}"),
               start <= end else { return nil }
         let slice = String(cleaned[start...end])
-        guard let data = slice.data(using: .utf8) else { return nil }
+        if let data = slice.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(SpreadsheetWorkbookSpec.self, from: data) {
+            return decoded
+        }
+        // 二次容错：移除对象/数组末尾多余逗号（常见 LLM 输出瑕疵）。
+        let sanitized = slice.replacingOccurrences(
+            of: #",\s*([}\]])"#,
+            with: "$1",
+            options: .regularExpression
+        )
+        guard let data = sanitized.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(SpreadsheetWorkbookSpec.self, from: data)
+    }
+
+    private static func diagnoseJSONFailure(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "empty_output" }
+        guard trimmed.contains("{") else { return "no_json_object" }
+        let opens = trimmed.filter { $0 == "{" }.count
+        let closes = trimmed.filter { $0 == "}" }.count
+        if opens > closes { return "json_truncated" }
+        return "json_parse"
     }
 }

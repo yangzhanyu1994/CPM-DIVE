@@ -1479,7 +1479,8 @@ final class AppComposition {
                 requestMade = false
                 let current = try assembly.makeSession(
                     router: router, speech: AppleSpeechProvider(),
-                    synthesis: AppleTextToSpeechProvider(), silent: silent, events: events)
+                    synthesis: AppleTextToSpeechProvider(), silent: silent, events: events,
+                    disableDedicatedPipelines: true)
                 await current.start(monitorVoice: false)
                 session = current
                 // 记录 MiniCPM 桌面执行链路中的每一步开始与失败原因，便于排查 WPS 等第三方界面点击异常。
