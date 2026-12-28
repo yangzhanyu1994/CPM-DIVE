@@ -255,6 +255,9 @@ public struct AgentTestVoiceScript {
                 waited += Self.poll
             }
             try await waitUntilAtRest(surface, end: end)
+        case .minicpmDuplex:
+            // 由 AppAgentTestHost 直接驱动 MiniCPMRealtimeSession 实时双工灌流，不经过单次唤醒语音脚本。
+            return true
         }
         return true
     }

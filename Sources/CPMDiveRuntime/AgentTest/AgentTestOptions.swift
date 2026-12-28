@@ -138,7 +138,7 @@ public struct AgentTestOptions: Hashable, Sendable {
             guard audioPath.hasPrefix("/") else { return .invalid("\(audioFlag) must be an absolute path") }
             let rawMode = audioValues[audioModeFlag] ?? AgentTestAudioMode.hold.rawValue
             guard let mode = AgentTestAudioMode(rawValue: rawMode) else {
-                return .invalid("\(audioModeFlag) must be hold, open or wake")
+                return .invalid("\(audioModeFlag) must be hold, open, wake or minicpm_duplex")
             }
             var releaseAfter = 0
             if let raw = audioValues[releaseAfterFlag] {

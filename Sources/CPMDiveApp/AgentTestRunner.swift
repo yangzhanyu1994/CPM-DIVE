@@ -176,10 +176,20 @@ private final class AppAgentTestHost: AgentTestHost, AgentTestVoiceSurface {
             self?.answer = $0
             self?.calls.answered(atMs: self?.recording?.positionMs ?? 0)
         }
-        if let audio = options.audio, let recording {
-            var outcome = await runRecording(audio, recording, hooks: hooks)
-            outcome.answer = answer
-            return outcome
+        if let audio = options.audio {
+            if audio.mode == .minicpmDuplex {
+                let duplex = await app.runMiniCPMDuplexAudioTest(
+                    wavURL: audio.file,
+                    reportDirectory: options.reportDirectory,
+                    executionMode: options.executionMode
+                )
+                return AgentTestTurnOutcome(succeeded: duplex.succeeded, notice: duplex.notice, answer: answer)
+            }
+            if let recording {
+                var outcome = await runRecording(audio, recording, hooks: hooks)
+                outcome.answer = answer
+                return outcome
+            }
         }
         let succeeded = await app.runInvocationForAgentTest(command, hooks: hooks)
         return AgentTestTurnOutcome(succeeded: succeeded, notice: app.model.notice, answer: answer)

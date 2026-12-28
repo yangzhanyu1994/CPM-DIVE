@@ -2567,6 +2567,363 @@ final class AppComposition {
         }
         ShortcutTrace.log("minicpm stopped userInitiated=\(userInitiated)")
     }
+
+    /// 供 `VERSAILLES_AGENT_TEST=1` + `--agent-test-audio-mode minicpm_duplex` 使用的线上全双工实盘测试入口：
+    /// 仅在已签名 App 进程内部读取已授权密钥，按真实 1s/16,000-sample 节奏将 WAV 录音灌入线上 MiniCPM-o 5.5，
+    /// 并将严格脱敏的时间线、能力项、回执与提前量写入 `<reportDirectory>/minicpm-duplex.json`。
+    func runMiniCPMDuplexAudioTest(
+        wavURL: URL,
+        reportDirectory: URL,
+        executionMode: AgentTestExecutionMode
+    ) async -> (succeeded: Bool, notice: String?) {
+        let wav: AgentTestWAV
+        do {
+            wav = try AgentTestWAV.load(wavURL)
+        } catch {
+            return (false, "could not load WAV: \(error)")
+        }
+        await model.load()
+        await model.refreshPermissions()
+        guard let apiKey = try? await secretStore.secret(for: MiniCPMRealtimeSettings.secretRef) else {
+            return (false, "missing MiniCPM-o 5.5 API key")
+        }
+
+        let env = ProcessInfo.processInfo.environment
+        var settings = MiniCPMRealtimeSettings.load()
+        settings.enabled = true
+        if let rawEarly = env["VERSAILLES_MINICPM_TEST_EARLY_PREPARE"] {
+            settings.duplexFlags.earlyPrepareEnabled = (rawEarly != "0" && rawEarly.lowercased() != "false")
+        }
+        if let rawMode = env["VERSAILLES_MINICPM_TEST_MODE"], let parsed = MiniCPMRealtimeMode(rawValue: rawMode.lowercased()) {
+            settings.mode = parsed
+        }
+        // 若屏幕录制权限未授权则自动降级为 audio 模式，绝不弹出权限框。
+        if settings.mode == .omni && !CGPreflightScreenCaptureAccess() {
+            settings.mode = .audio
+        }
+        let dryRun = env["VERSAILLES_MINICPM_TEST_DRY_RUN"] == "1"
+        let tailSeconds = max(3, min(20, Int(env["VERSAILLES_MINICPM_TEST_TAIL_SECONDS"] ?? "") ?? 8))
+        let speechEndMs = wav.speechSpans().last?.endMs ?? wav.durationMs
+
+        let locale: String = switch model.state.locale {
+        case .zhHans: "zh-CN"
+        case .ptBR: "pt-BR"
+        case .en: "en-US"
+        }
+
+        let audioInput = RecordedMiniCPMAudioInput(samples: wav.samples, tailSilenceSeconds: tailSeconds)
+        let audioOutput = SilentMiniCPMAudioOutput()
+        let recorder = MiniCPMDuplexLiveToolRecorder()
+        let router = await makeRouter()
+        let currentSession = try? assembly.makeSession(
+            router: router,
+            speech: AppleSpeechProvider(),
+            synthesis: AppleTextToSpeechProvider(),
+            silent: true,
+            events: EventBus(),
+            disableDedicatedPipelines: executionMode == .general
+        )
+        await currentSession?.start(monitorVoice: false)
+
+        let executor = MiniCPMDesktopToolExecutor(
+            log: { ShortcutTrace.log($0) },
+            atomic: .init(
+                prepareDesktop: { [assembly, weak self] req in
+                    if dryRun {
+                        await recorder.record(callID: "prepare", toolName: MiniCPMDesktopTools.prepareDesktop, status: "dry_run_allowed")
+                        return MiniCPMDesktopTools.encodeJSON(["status": "done", "dry_run": true, "app": req.target])
+                    }
+                    let resolvedApp = self?.installedApplications.resolveExactApplication(named: req.target)
+                    let resolvedBundleID: String?
+                    let resolvedDisplayName: String
+                    if let resolvedApp {
+                        resolvedBundleID = resolvedApp.bundleID
+                        resolvedDisplayName = resolvedApp.displayName
+                    } else if ["访达", "finder"].contains(req.target.lowercased()) {
+                        resolvedBundleID = "com.apple.finder"
+                        resolvedDisplayName = req.target
+                    } else {
+                        resolvedBundleID = nil
+                        resolvedDisplayName = req.target
+                    }
+                    let step = ActionStep(
+                        id: UUID(),
+                        action: .openApplication(name: resolvedDisplayName),
+                        rationale: "prepare_desktop",
+                        origin: .planner
+                    )
+                    let eval = SafetyGate().evaluate(
+                        step: step,
+                        context: SafetyContext(target: TargetContext(), now: Date()),
+                        taint: .clean,
+                        bundleIdentifier: resolvedBundleID,
+                        applicationDisplayName: resolvedDisplayName,
+                        applicationNameFromUserRequest: true,
+                        requestText: req.target
+                    )
+                    guard eval.verdict == .allow else {
+                        await recorder.record(callID: "prepare", toolName: MiniCPMDesktopTools.prepareDesktop, status: "blocked")
+                        return MiniCPMDesktopTools.encodeJSON(["status": "blocked"])
+                    }
+                    do {
+                        let app = try await assembly.applications.open(application: resolvedBundleID ?? resolvedDisplayName)
+                        await recorder.record(callID: "prepare", toolName: MiniCPMDesktopTools.prepareDesktop, status: "done")
+                        return MiniCPMDesktopTools.encodeJSON(["status": "done", "app": app.name])
+                    } catch {
+                        await recorder.record(callID: "prepare", toolName: MiniCPMDesktopTools.prepareDesktop, status: "failed")
+                        return MiniCPMDesktopTools.encodeJSON(["status": "failed"])
+                    }
+                },
+                getTaskStatus: { [weak self] tid in
+                    let snap: MiniCPMTaskRegistry.TaskProgressSnapshot?
+                    if let tid, !tid.isEmpty {
+                        snap = await self?.minicpmTaskRegistry.progress(for: tid)
+                    } else {
+                        snap = await self?.minicpmTaskRegistry.latestProgress()
+                    }
+                    let status = snap == nil ? "idle" : (snap!.isTerminal ? "terminal" : (snap!.isPaused ? "paused" : "in_progress"))
+                    await recorder.record(callID: tid ?? "latest", toolName: MiniCPMDesktopTools.getTaskStatus, status: status)
+                    return MiniCPMDesktopTools.encodeJSON(["status": status, "revision": snap?.revision ?? 1])
+                },
+                controlTask: { req in
+                    await recorder.record(callID: req.taskID ?? "active", toolName: MiniCPMDesktopTools.controlTask, status: req.action.rawValue)
+                    return MiniCPMDesktopTools.encodeJSON(["status": "done", "action": req.action.rawValue])
+                }
+            ),
+            runRequestWithTaskID: { request, _ in
+                if dryRun {
+                    await recorder.record(callID: "desktop", toolName: MiniCPMDesktopTools.performDesktopRequest, status: "dry_run_recorded")
+                    return MiniCPMDesktopTools.encodeJSON(["status": "done", "dry_run": true])
+                }
+                guard let currentSession else {
+                    await recorder.record(callID: "desktop", toolName: MiniCPMDesktopTools.performDesktopRequest, status: "unavailable")
+                    return MiniCPMDesktopTools.encodeJSON(["status": "failed"])
+                }
+                let transcript = MiniCPMDesktopTools.addressedTranscript(request: request, locale: locale)
+                await currentSession.runTurn(transcript: transcript)
+                let outcome = await currentSession.lastTurnOutcome
+                let status: String = switch outcome {
+                case .completed, .answered: "done"
+                case .cancelled: "cancelled"
+                case .blocked: "blocked"
+                case .unverified: "unverified"
+                default: "failed"
+                }
+                await recorder.record(callID: "desktop", toolName: MiniCPMDesktopTools.performDesktopRequest, status: status)
+                return MiniCPMDesktopTools.encodeJSON(["status": status])
+            }
+        )
+
+        let realtime = MiniCPMRealtimeSession(
+            settings: settings,
+            apiKey: apiKey,
+            dependencies: .init(
+                audioInput: audioInput,
+                audioOutput: audioOutput,
+                screen: settings.mode == .omni ? assembly.screen : nil,
+                tools: executor,
+                overlay: nil,
+                frontAppID: { await Self.frontExternalApp()?.bundleID }
+            ),
+            locale: locale,
+            paceUnits: true,
+            idleTimeout: .seconds(max(30, wav.durationMs / 1000 + tailSeconds + 15)),
+            onLog: { ShortcutTrace.log($0) }
+        )
+
+        let eventCollector = Task<[String], Never> {
+            var names: [String] = []
+            let stream = await realtime.events
+            for await event in stream {
+                let tag: String = switch event {
+                case .connected: "connected"
+                case .listening: "listening"
+                case .speaking: "speaking"
+                case .interrupted: "interrupted"
+                case .toolFinished: "tool_finished"
+                case .visualDegraded(let r): "visual_degraded:\(r)"
+                case .idleTimedOut(let s): "idle_timed_out:\(s)"
+                case .serverClosed(let r): "server_closed:\(r)"
+                case .failed(let r): "failed:\(r)"
+                case .closed: "closed"
+                }
+                names.append(tag)
+                if case .closed = event { break }
+            }
+            return names
+        }
+
+        do {
+            try await realtime.start()
+        } catch {
+            await currentSession?.stop()
+            eventCollector.cancel()
+            return (false, "minicpm connect failed: \(error.localizedDescription)")
+        }
+
+        // 等待真实音频播完 + 尾段观察窗口（若会话提前被服务端关闭则立刻结束）。
+        let totalWaitMs = wav.durationMs + tailSeconds * 1000
+        let deadline = ContinuousClock.now + .milliseconds(totalWaitMs)
+        while ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(200))
+            if eventCollector.isCancelled { break }
+        }
+
+        let timeline = await realtime.duplexTimelineSnapshot
+        let capabilities = await realtime.sessionCapabilities
+        let ackTools = Array(await realtime.acknowledgedToolResultIDs).sorted()
+        let ackEvents = Array(await realtime.acknowledgedStandaloneEventIDs).sorted()
+        await realtime.stop()
+        await currentSession?.stop()
+        let sessionEvents = await eventCollector.value
+        let toolRecords = await recorder.records
+        let outputStats = audioOutput.stats()
+
+        let firstToolDoneMs = timeline.first { $0.kind == .toolCallDone }?.relativeMs
+        let firstActionMs = timeline.first { $0.kind == .firstVisibleAction }?.relativeMs
+        let referenceMs = firstActionMs ?? firstToolDoneMs
+        let leadTimeMs = referenceMs.map { MiniCPMDuplexTimelineRecorder.positiveLeadTimeMs(speechEndMs: speechEndMs, firstActionMs: $0) } ?? 0
+        let arrivedBeforeSpeechEnd = referenceMs.map { $0 < speechEndMs } ?? false
+        let connected = sessionEvents.contains("connected")
+        let failedEvent = sessionEvents.first { $0.hasPrefix("failed:") }
+
+        let report = MiniCPMDuplexLiveReport(
+            mode: settings.mode.rawValue,
+            dryRun: dryRun,
+            earlyPrepareEnabled: settings.duplexFlags.earlyPrepareEnabled,
+            connected: connected,
+            capabilities: capabilities,
+            wavDurationMs: wav.durationMs,
+            speechEndMs: speechEndMs,
+            firstToolCallDoneMs: firstToolDoneMs,
+            firstVisibleActionMs: firstActionMs,
+            leadTimeMs: leadTimeMs,
+            arrivedBeforeSpeechEnd: arrivedBeforeSpeechEnd,
+            acknowledgedToolResultIDs: ackTools,
+            acknowledgedStandaloneEventIDs: ackEvents,
+            toolRecords: toolRecords,
+            spokenAudioChunks: outputStats.chunks,
+            spokenAudioBytes: outputStats.bytes,
+            sessionEvents: sessionEvents,
+            timeline: timeline
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(report) {
+            try? data.write(to: reportDirectory.appendingPathComponent("minicpm-duplex.json"), options: .atomic)
+        }
+        return (connected && failedEvent == nil, failedEvent)
+    }
+}
+
+private struct MiniCPMDuplexLiveToolRecord: Hashable, Codable, Sendable {
+    var callID: String
+    var toolName: String
+    var status: String
+}
+
+private actor MiniCPMDuplexLiveToolRecorder {
+    private(set) var records: [MiniCPMDuplexLiveToolRecord] = []
+    func record(callID: String, toolName: String, status: String) {
+        records.append(MiniCPMDuplexLiveToolRecord(callID: callID, toolName: toolName, status: status))
+    }
+}
+
+private struct MiniCPMDuplexLiveReport: Codable, Sendable {
+    var mode: String
+    var dryRun: Bool
+    var earlyPrepareEnabled: Bool
+    var connected: Bool
+    var capabilities: MiniCPMSessionCapabilities?
+    var wavDurationMs: Int
+    var speechEndMs: Int
+    var firstToolCallDoneMs: Int?
+    var firstVisibleActionMs: Int?
+    var leadTimeMs: Int
+    var arrivedBeforeSpeechEnd: Bool
+    var acknowledgedToolResultIDs: [String]
+    var acknowledgedStandaloneEventIDs: [String]
+    var toolRecords: [MiniCPMDuplexLiveToolRecord]
+    var spokenAudioChunks: Int
+    var spokenAudioBytes: Int
+    var sessionEvents: [String]
+    var timeline: [MiniCPMDuplexTimelineEntry]
+}
+
+/// 按真实 16kHz 实时速率（每 200ms 送 3,200 采样 = 16,000 samples/秒）将 WAV 录音与尾段静音喂给 MiniCPMRealtimeSession。
+private final class RecordedMiniCPMAudioInput: AudioInput, @unchecked Sendable {
+    private let samples: [Int16]
+    private let tailSilenceSeconds: Int
+    private let lock = NSLock()
+    private var feederTask: Task<Void, Never>?
+
+    var level: AsyncStream<Float> {
+        AsyncStream { $0.finish() }
+    }
+
+    init(samples: [Int16], tailSilenceSeconds: Int) {
+        self.samples = samples
+        self.tailSilenceSeconds = tailSilenceSeconds
+    }
+
+    func start(_ configuration: AudioInputConfiguration) async throws -> AsyncThrowingStream<AudioChunk, Error> {
+        let (stream, continuation) = AsyncThrowingStream<AudioChunk, Error>.makeStream()
+        let pcmSamples = samples
+        let tailSamples = tailSilenceSeconds * 16_000
+        let format = AudioFormat(sampleRate: 16_000, channelCount: 1, encoding: .pcmInt16)
+        let task = Task {
+            let chunkSize = 3_200 // 200ms @ 16kHz
+            var offset = 0
+            let total = pcmSamples.count + tailSamples
+            while offset < total && !Task.isCancelled {
+                let end = min(total, offset + chunkSize)
+                var data = Data(capacity: (end - offset) * 2)
+                for idx in offset..<end {
+                    let sample: Int16 = idx < pcmSamples.count ? pcmSamples[idx] : 0
+                    var little = sample.littleEndian
+                    withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+                }
+                continuation.yield(AudioChunk(format: format, data: data, hostTimeNanos: 0))
+                offset = end
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            continuation.finish()
+        }
+        lock.withLock { feederTask = task }
+        return stream
+    }
+
+    func stop() async {
+        let task = lock.withLock { () -> Task<Void, Never>? in
+            let current = feederTask
+            feederTask = nil
+            return current
+        }
+        task?.cancel()
+    }
+}
+
+/// 静音接收线上 MiniCPM-o 5.5 返回音频并仅统计包数与字节数，避免自动化测试外放干扰。
+private final class SilentMiniCPMAudioOutput: AudioOutput, @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks = 0
+    private var bytes = 0
+    var isPlaying: Bool { get async { false } }
+
+    func play(_ stream: AsyncThrowingStream<AudioChunk, Error>) async throws {
+        for try await chunk in stream {
+            lock.withLock {
+                chunks += 1
+                bytes += chunk.data.count
+            }
+        }
+    }
+
+    func stop() async {}
+
+    func stats() -> (chunks: Int, bytes: Int) {
+        lock.withLock { (chunks, bytes) }
+    }
 }
 
 /// Prevents MiniCPM's ambient listening/thinking pill updates from cancelling an active safety confirmation prompt.

@@ -10,6 +10,8 @@ public enum AgentTestAudioMode: String, Hashable, Codable, Sendable {
     /// The room of an ordinary day: the app waits for its name, and the file may call it, go on without the name in the
     /// window that stays open, or say what is not for it.
     case wake
+    /// 将真实 16kHz WAV 录音按真实 1s/unit 节奏灌入线上 MiniCPM-o 5.5 全双工会话并导出脱敏双工报告。
+    case minicpmDuplex = "minicpm_duplex"
 }
 
 public struct AgentTestAudioOptions: Hashable, Sendable {
