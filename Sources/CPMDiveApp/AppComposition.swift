@@ -1517,9 +1517,22 @@ final class AppComposition {
                                 "message": "User took over; prepare_desktop refused to steal focus.",
                             ])
                         }
+                        let resolvedApp = self?.installedApplications.resolveExactApplication(named: prepareRequest.target)
+                        let resolvedBundleID: String?
+                        let resolvedDisplayName: String
+                        if let resolvedApp {
+                            resolvedBundleID = resolvedApp.bundleID
+                            resolvedDisplayName = resolvedApp.displayName
+                        } else if ["访达", "finder"].contains(prepareRequest.target.lowercased()) {
+                            resolvedBundleID = "com.apple.finder"
+                            resolvedDisplayName = prepareRequest.target
+                        } else {
+                            resolvedBundleID = nil
+                            resolvedDisplayName = prepareRequest.target
+                        }
                         let step = ActionStep(
                             id: UUID(),
-                            action: .openApplication(name: prepareRequest.target),
+                            action: .openApplication(name: resolvedDisplayName),
                             rationale: "prepare_desktop",
                             origin: .planner
                         )
@@ -1527,7 +1540,8 @@ final class AppComposition {
                             step: step,
                             context: SafetyContext(target: TargetContext(), now: Date()),
                             taint: .clean,
-                            applicationDisplayName: prepareRequest.target,
+                            bundleIdentifier: resolvedBundleID,
+                            applicationDisplayName: resolvedDisplayName,
                             applicationNameFromUserRequest: true,
                             requestText: prepareRequest.target
                         )
@@ -1538,7 +1552,7 @@ final class AppComposition {
                             ])
                         }
                         do {
-                            let app = try await assembly.applications.open(application: prepareRequest.target)
+                            let app = try await assembly.applications.open(application: resolvedBundleID ?? resolvedDisplayName)
                             return MiniCPMDesktopTools.encodeJSON([
                                 "status": "done",
                                 "action": prepareRequest.action.rawValue,
