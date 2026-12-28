@@ -402,23 +402,25 @@ public enum SpreadsheetTaskPipeline: Sendable {
             userPrompt = request
         }
 
-        let req = GenerationRequest(
-            messages: [
-                ChatMessage(role: .system, content: [.text(system)]),
-                ChatMessage(role: .user, content: [.text(userPrompt)]),
-            ],
-            maxOutputTokens: 8_192,
-            temperature: 0.15,
-            reasoningEffort: nil
-        )
-        // GeneratorFallback 在首字超时时不自动切换备选模型；这里显式按优先级逐个尝试（带 12s 首字超时守护），
-        // 避免主模型（如 DeepSeek）偶发卡顿时直接 planFailed 退回慢速 GUI 逐格敲字。
+        // GeneratorFallback 在首字超时时不自动切换备选模型；这里显式按优先级逐个尝试（带 12s 首字超时守护）。
+        // 对 DeepSeek 显式传 reasoningEffort="none" 关闭耗时思考链，1-3 秒直出完整 JSON 且不挤占输出 token；
+        // 对 Gemini 等其余模型保持 nil，允许按原生 effortLadder 自动回退。
         let candidates = (generator as? GeneratorFallback)?.generators ?? [generator]
         for (idx, candidate) in candidates.enumerated() {
             if Task.isCancelled { return nil }
+            let isDeepSeek = candidate.id.rawValue.lowercased().contains("deepseek")
+            let candidateReq = GenerationRequest(
+                messages: [
+                    ChatMessage(role: .system, content: [.text(system)]),
+                    ChatMessage(role: .user, content: [.text(userPrompt)]),
+                ],
+                maxOutputTokens: 8_192,
+                temperature: 0.15,
+                reasoningEffort: isDeepSeek ? "none" : nil
+            )
             let attempt = await collectTextWithFirstByteTimeout(
                 generator: candidate,
-                request: req,
+                request: candidateReq,
                 firstTextTimeout: .seconds(12),
                 totalTimeout: .seconds(35)
             )
@@ -472,7 +474,11 @@ public enum SpreadsheetTaskPipeline: Sendable {
                     }
                 }
             } catch {
-                box.setReasonIfEmpty(ShortcutTrace.describe(error))
+                if case let CPMDiveError.http(status, _) = error {
+                    box.setReasonIfEmpty("http_\(status)")
+                } else {
+                    box.setReasonIfEmpty(ShortcutTrace.describe(error))
+                }
             }
         }
         let firstByteGuard = Task {

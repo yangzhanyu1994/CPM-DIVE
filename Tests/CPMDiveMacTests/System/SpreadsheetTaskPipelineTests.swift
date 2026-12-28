@@ -305,12 +305,14 @@ struct SpreadsheetTaskPipelineTests {
 
         // 2. 主模型超时/报错时，自动切换到 GeneratorFallback 中的第二个模型并成功写出 .xlsx。
         struct FailingGenerator: GeneratorProvider {
-            let id = ProviderID(rawValue: "slow-primary")
+            let id = ProviderID(rawValue: "deepseek")
             let kind = ProviderKind.generator
             let displayName = "SlowPrimary"
             let capabilities: Set<Capability> = []
+            let capturedRequest = OSAllocatedUnfairLock<GenerationRequest?>(initialState: nil)
             func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
-                AsyncThrowingStream { continuation in
+                capturedRequest.withLock { $0 = request }
+                return AsyncThrowingStream { continuation in
                     continuation.finish(throwing: CPMDiveError.timeout)
                 }
             }
@@ -339,8 +341,9 @@ struct SpreadsheetTaskPipelineTests {
             func hide() async {}
         }
 
+        let primary = FailingGenerator()
         let backup = BackupGenerator(reply: variantJSON)
-        let fallback = try #require(GeneratorFallback.make([FailingGenerator(), backup]))
+        let fallback = try #require(GeneratorFallback.make([primary, backup]))
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("cpmdive-sheet-fallback-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -356,6 +359,7 @@ struct SpreadsheetTaskPipelineTests {
         #expect(outcome.status == .succeeded)
         #expect(outcome.fileURL?.lastPathComponent == "水果周销量.xlsx")
         #expect(outcome.fileURL.map { FileManager.default.fileExists(atPath: $0.path) } == true)
+        #expect(primary.capturedRequest.withLock { $0 }?.reasoningEffort == "none")
         let sentReq = backup.capturedRequest.withLock { $0 }
         #expect(sentReq?.reasoningEffort == nil)
         #expect((sentReq?.maxOutputTokens ?? 0) >= 8_192)
