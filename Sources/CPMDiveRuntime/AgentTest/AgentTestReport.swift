@@ -35,6 +35,132 @@ public enum AgentTestOutcome: String, Hashable, Codable, Sendable {
     case failed
 }
 
+/// 单步脱敏统计记录：仅保留允许导出的字段，不包含原始命令、屏幕内容或截图。
+public struct AgentTestBaselineStepRecord: Hashable, Codable, Sendable {
+    public var stepIndex: Int
+    public var taskID: String
+    public var goalRevision: Int
+    public var actionVerb: String
+    public var origin: ActionOrigin
+    public var outcome: String
+    public var failureCategory: String?
+    public var durationMs: Int
+    public var retryIndex: Int
+
+    public init(
+        stepIndex: Int,
+        taskID: String,
+        goalRevision: Int,
+        actionVerb: String,
+        origin: ActionOrigin,
+        outcome: String,
+        failureCategory: String? = nil,
+        durationMs: Int,
+        retryIndex: Int = 0
+    ) {
+        self.stepIndex = stepIndex
+        self.taskID = taskID
+        self.goalRevision = goalRevision
+        self.actionVerb = actionVerb
+        self.origin = origin
+        self.outcome = outcome
+        self.failureCategory = failureCategory
+        self.durationMs = durationMs
+        self.retryIndex = retryIndex
+    }
+}
+
+/// 单次运行的脱敏基线统计指标（仅在开启基线统计时写入报告）。
+public struct AgentTestBaselineMetrics: Hashable, Codable, Sendable {
+    public var taskID: String
+    public var goalRevision: Int
+    public var executionMode: AgentTestExecutionMode
+    public var actualRoute: String?
+    public var failureCategory: String?
+    public var stageDurationsMs: [String: Int]
+    public var plannerCalls: Int
+    public var verificationCalls: Int
+    public var retryCount: Int
+    public var steps: [AgentTestBaselineStepRecord]
+
+    public init(
+        taskID: String,
+        goalRevision: Int,
+        executionMode: AgentTestExecutionMode,
+        actualRoute: String?,
+        failureCategory: String?,
+        stageDurationsMs: [String: Int],
+        plannerCalls: Int,
+        verificationCalls: Int,
+        retryCount: Int,
+        steps: [AgentTestBaselineStepRecord]
+    ) {
+        self.taskID = taskID
+        self.goalRevision = goalRevision
+        self.executionMode = executionMode
+        self.actualRoute = actualRoute
+        self.failureCategory = failureCategory
+        self.stageDurationsMs = stageDurationsMs
+        self.plannerCalls = plannerCalls
+        self.verificationCalls = verificationCalls
+        self.retryCount = retryCount
+        self.steps = steps
+    }
+}
+
+/// 严格白名单脱敏导出载荷：只包含允许字段，绝不导出原始命令 (`command`)、截图 (`captures`) 或回答正文 (`answer`)。
+public struct AgentTestBaselineExport: Hashable, Codable, Sendable {
+    public var schemaVersion: Int
+    public var taskID: String
+    public var goalRevision: Int
+    public var executionMode: AgentTestExecutionMode
+    public var actualRoute: String?
+    public var outcome: AgentTestOutcome
+    public var failureCategory: String?
+    public var durationMs: Int
+    public var stageDurationsMs: [String: Int]
+    public var plannerCalls: Int
+    public var verificationCalls: Int
+    public var retryCount: Int
+    public var steps: [AgentTestBaselineStepRecord]
+
+    public init(
+        schemaVersion: Int = 1,
+        taskID: String,
+        goalRevision: Int,
+        executionMode: AgentTestExecutionMode,
+        actualRoute: String?,
+        outcome: AgentTestOutcome,
+        failureCategory: String?,
+        durationMs: Int,
+        stageDurationsMs: [String: Int],
+        plannerCalls: Int,
+        verificationCalls: Int,
+        retryCount: Int,
+        steps: [AgentTestBaselineStepRecord]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.taskID = taskID
+        self.goalRevision = goalRevision
+        self.executionMode = executionMode
+        self.actualRoute = actualRoute
+        self.outcome = outcome
+        self.failureCategory = failureCategory
+        self.durationMs = durationMs
+        self.stageDurationsMs = stageDurationsMs
+        self.plannerCalls = plannerCalls
+        self.verificationCalls = verificationCalls
+        self.retryCount = retryCount
+        self.steps = steps
+    }
+
+    public func encoded() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(self)
+    }
+}
+
 /// `result.json` of one agent test run. Every free-text field is redacted before it is stored.
 public struct AgentTestReport: Hashable, Codable, Sendable {
     public struct StateEntry: Hashable, Codable, Sendable {
@@ -98,13 +224,19 @@ public struct AgentTestReport: Hashable, Codable, Sendable {
     /// What the pill answered, when the request was a question. Already without secrets (`AnswerText`); it stays in
     /// this local file and never goes to the log.
     public var answer: String?
+    /// 测试执行模式（仅在开启基线统计或非默认模式时记录，关闭统计且默认模式下保持 nil）。
+    public var executionMode: AgentTestExecutionMode?
+    /// 基线统计记录（关闭统计时为 nil，确保关闭后报告结构与原版完全一致）。
+    public var baselineMetrics: AgentTestBaselineMetrics?
 
     public init(schemaVersion: Int, command: String, provider: AgentTestProviderMode,
                 outcome: AgentTestOutcome, error: String?, startedAt: Date, durationMs: Int,
                 states: [StateEntry], stages: [StageEntry], actions: [ActionEntry],
                 confirmation: ConfirmationEntry?, interruptions: [String], captures: Captures,
                 paidCalls: Int = 0,
-                providerConfigSource: AgentTestProviderConfigSource? = nil) {
+                providerConfigSource: AgentTestProviderConfigSource? = nil,
+                executionMode: AgentTestExecutionMode? = nil,
+                baselineMetrics: AgentTestBaselineMetrics? = nil) {
         self.schemaVersion = schemaVersion
         self.command = command
         self.provider = provider
@@ -120,6 +252,8 @@ public struct AgentTestReport: Hashable, Codable, Sendable {
         self.captures = captures
         self.paidCalls = paidCalls
         self.providerConfigSource = providerConfigSource
+        self.executionMode = executionMode
+        self.baselineMetrics = baselineMetrics
     }
 
     public init(from decoder: any Decoder) throws {
@@ -142,6 +276,8 @@ public struct AgentTestReport: Hashable, Codable, Sendable {
                                                              forKey: .providerConfigSource)
         audio = try container.decodeIfPresent(AgentTestAudioReport.self, forKey: .audio)
         answer = try container.decodeIfPresent(String.self, forKey: .answer)
+        executionMode = try container.decodeIfPresent(AgentTestExecutionMode.self, forKey: .executionMode)
+        baselineMetrics = try container.decodeIfPresent(AgentTestBaselineMetrics.self, forKey: .baselineMetrics)
     }
 
     /// Pretty, key-sorted JSON with ISO-8601 dates.
@@ -150,6 +286,54 @@ public struct AgentTestReport: Hashable, Codable, Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
         return try encoder.encode(self)
+    }
+
+    /// 导出严格白名单的脱敏基线统计：仅保留允许字段，不包含原始命令、回答文本或截图路径。
+    public func baselineExport(taskID: String? = nil, goalRevision: Int = 1) -> AgentTestBaselineExport {
+        if let metrics = baselineMetrics {
+            return AgentTestBaselineExport(
+                taskID: taskID ?? metrics.taskID,
+                goalRevision: metrics.goalRevision,
+                executionMode: executionMode ?? metrics.executionMode,
+                actualRoute: metrics.actualRoute,
+                outcome: outcome,
+                failureCategory: metrics.failureCategory,
+                durationMs: durationMs,
+                stageDurationsMs: metrics.stageDurationsMs,
+                plannerCalls: metrics.plannerCalls,
+                verificationCalls: metrics.verificationCalls,
+                retryCount: metrics.retryCount,
+                steps: metrics.steps
+            )
+        }
+        let resolvedTaskID = taskID ?? "task-\(String(UUID().uuidString.prefix(8)).lowercased())"
+        let computed = AgentTestBaselineMetricsBuilder.build(
+            taskID: resolvedTaskID,
+            goalRevision: goalRevision,
+            executionMode: executionMode ?? .standard,
+            outcome: outcome,
+            stages: stages,
+            actions: actions,
+            paidCalls: paidCalls
+        )
+        return AgentTestBaselineExport(
+            taskID: computed.taskID,
+            goalRevision: computed.goalRevision,
+            executionMode: computed.executionMode,
+            actualRoute: computed.actualRoute,
+            outcome: outcome,
+            failureCategory: computed.failureCategory,
+            durationMs: durationMs,
+            stageDurationsMs: computed.stageDurationsMs,
+            plannerCalls: computed.plannerCalls,
+            verificationCalls: computed.verificationCalls,
+            retryCount: computed.retryCount,
+            steps: computed.steps
+        )
+    }
+
+    public func encodedBaselineExport(taskID: String? = nil, goalRevision: Int = 1) throws -> Data {
+        try baselineExport(taskID: taskID, goalRevision: goalRevision).encoded()
     }
 
     /// Masks credentials and personal data in a captured log.
@@ -177,11 +361,152 @@ enum AgentTestRedaction {
     }
 }
 
+/// 从阶段时序与动作日志汇总严格脱敏的基线统计数据。
+enum AgentTestBaselineMetricsBuilder {
+    static func build(
+        taskID: String,
+        goalRevision: Int,
+        executionMode: AgentTestExecutionMode,
+        outcome: AgentTestOutcome,
+        stages: [AgentTestReport.StageEntry],
+        actions: [AgentTestReport.ActionEntry],
+        paidCalls: Int
+    ) -> AgentTestBaselineMetrics {
+        let actualRoute = stages.first(where: { $0.stage == .routeDecided })?.detail
+        let verificationCalls = stages.filter { $0.stage == .verificationStarted }.count
+        let plannerRounds = stages.filter { $0.stage == .firstPlannerLine }.count
+        let plannerCalls = max(plannerRounds, max(0, paidCalls - verificationCalls))
+
+        // 计算各阶段耗时：相邻阶段增量及验收起止区间累计。
+        var stageDurationsMs: [String: Int] = [:]
+        var previousAtMs = 0
+        var activeVerificationStart: Int?
+        var verificationTotalMs = 0
+        var verificationRepairRetries = 0
+        for entry in stages {
+            let delta = max(0, entry.atMs - previousAtMs)
+            stageDurationsMs[entry.stage.rawValue, default: 0] += delta
+            previousAtMs = max(previousAtMs, entry.atMs)
+            if entry.stage == .verificationStarted {
+                activeVerificationStart = entry.atMs
+            } else if entry.stage == .verificationFinished {
+                if let start = activeVerificationStart {
+                    verificationTotalMs += max(0, entry.atMs - start)
+                    activeVerificationStart = nil
+                }
+                if entry.detail == "incomplete" {
+                    verificationRepairRetries += 1
+                }
+            }
+        }
+        if verificationCalls > 0 {
+            stageDurationsMs["verificationTotal"] = verificationTotalMs
+        }
+
+        // 每步匿名统计：只取动作动词、来源、结果与失败类别，不导出原始文本。
+        var seenVerbCounts: [String: Int] = [:]
+        var actionRetries = 0
+        let steps: [AgentTestBaselineStepRecord] = actions.enumerated().map { index, action in
+            let verb = actionVerb(from: action.line)
+            let prevCount = seenVerbCounts[verb, default: 0]
+            let isRetry = prevCount > 0 && action.outcome != "success"
+            if isRetry { actionRetries += 1 }
+            seenVerbCounts[verb] = prevCount + 1
+            return AgentTestBaselineStepRecord(
+                stepIndex: index + 1,
+                taskID: taskID,
+                goalRevision: goalRevision,
+                actionVerb: verb,
+                origin: action.origin,
+                outcome: action.outcome,
+                failureCategory: stepFailureCategory(for: action),
+                durationMs: action.durationMs,
+                retryIndex: prevCount
+            )
+        }
+
+        let failureCategory = runFailureCategory(outcome: outcome, stages: stages, actions: actions)
+        let retryCount = verificationRepairRetries + actionRetries + max(0, plannerRounds - 1)
+        return AgentTestBaselineMetrics(
+            taskID: taskID,
+            goalRevision: goalRevision,
+            executionMode: executionMode,
+            actualRoute: actualRoute,
+            failureCategory: failureCategory,
+            stageDurationsMs: stageDurationsMs,
+            plannerCalls: plannerCalls,
+            verificationCalls: verificationCalls,
+            retryCount: retryCount,
+            steps: steps
+        )
+    }
+
+    private static func actionVerb(from sanitizedLine: String) -> String {
+        let first = sanitizedLine.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? "unknown"
+        return first.isEmpty ? "unknown" : first
+    }
+
+    private static func stepFailureCategory(for action: AgentTestReport.ActionEntry) -> String? {
+        switch action.outcome {
+        case "success":
+            return nil
+        case "cancelled":
+            return "cancelled"
+        case "skipped":
+            let reason = (action.reason ?? "").lowercased()
+            if reason.contains("confirm") { return "confirmation_declined" }
+            return "safety_blocked"
+        default:
+            return "action_failed"
+        }
+    }
+
+    private static func runFailureCategory(
+        outcome: AgentTestOutcome,
+        stages: [AgentTestReport.StageEntry],
+        actions: [AgentTestReport.ActionEntry]
+    ) -> String? {
+        switch outcome {
+        case .succeeded:
+            return nil
+        case .awaitingConfirmation:
+            return "confirmation_required"
+        case .blocked:
+            return "safety_blocked"
+        case .paidCallLimit:
+            return "paid_call_limit"
+        case .timedOut:
+            return "timeout"
+        case .error:
+            return "runtime_error"
+        case .failed:
+            if let finish = stages.last(where: { $0.stage == .turnFinished })?.detail {
+                switch finish {
+                case "unverified": return "verification_unverified"
+                case "blocked", "declined": return "verification_blocked"
+                case "incomplete": return "verification_incomplete"
+                case "limit": return "step_limit_reached"
+                case "cancelled", "stopped": return "cancelled"
+                default: break
+                }
+            }
+            if actions.contains(where: { $0.outcome == "failed" }) {
+                return "action_failed"
+            }
+            return "failed"
+        }
+    }
+}
+
 /// Collects one run's events and builds its report. Events after `finish` are ignored.
 public actor AgentTestRecorder {
     private let command: String
     private let provider: AgentTestProviderMode
     private let startedAt: Date
+    private let executionMode: AgentTestExecutionMode
+    private let collectBaselineStats: Bool
+    private let anonymousTaskID: String
+    private let goalRevision: Int
     private var states: [AgentTestReport.StateEntry] = []
     private var stages: [AgentTestReport.StageEntry] = []
     private var confirmation: AgentTestReport.ConfirmationEntry?
@@ -189,10 +514,18 @@ public actor AgentTestRecorder {
     private var errors: [String] = []
     private var finished: AgentTestReport?
 
-    public init(command: String, provider: AgentTestProviderMode, startedAt: Date) {
+    public init(command: String, provider: AgentTestProviderMode, startedAt: Date,
+                executionMode: AgentTestExecutionMode = .standard,
+                collectBaselineStats: Bool = false,
+                anonymousTaskID: String? = nil,
+                goalRevision: Int = 1) {
         self.command = command
         self.provider = provider
         self.startedAt = startedAt
+        self.executionMode = executionMode
+        self.collectBaselineStats = collectBaselineStats
+        self.anonymousTaskID = anonymousTaskID ?? "task-\(String(UUID().uuidString.prefix(8)).lowercased())"
+        self.goalRevision = max(1, goalRevision)
     }
 
     public var confirmationRequested: Bool { confirmation != nil }
@@ -248,6 +581,21 @@ public actor AgentTestRecorder {
         } else {
             outcome = succeeded ? .succeeded : .failed
         }
+        let actionEntries = journal.map(Self.action)
+        let metrics: AgentTestBaselineMetrics? = collectBaselineStats
+            ? AgentTestBaselineMetricsBuilder.build(
+                taskID: anonymousTaskID,
+                goalRevision: goalRevision,
+                executionMode: executionMode,
+                outcome: outcome,
+                stages: stages,
+                actions: actionEntries,
+                paidCalls: paidCalls
+            )
+            : nil
+        let recordedMode: AgentTestExecutionMode? = (collectBaselineStats || executionMode != .standard)
+            ? executionMode
+            : nil
         let report = AgentTestReport(
             schemaVersion: 1,
             command: AgentTestRedaction.clean(command),
@@ -258,12 +606,14 @@ public actor AgentTestRecorder {
             durationMs: milliseconds(from: startedAt, to: finishedAt),
             states: states,
             stages: stages,
-            actions: journal.map(Self.action),
+            actions: actionEntries,
             confirmation: confirmation,
             interruptions: interruptions,
             captures: captures,
             paidCalls: paidCalls,
-            providerConfigSource: providerConfigSource)
+            providerConfigSource: providerConfigSource,
+            executionMode: recordedMode,
+            baselineMetrics: metrics)
         finished = report
         return report
     }

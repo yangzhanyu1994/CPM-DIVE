@@ -101,6 +101,9 @@ final class AgentTestRunner {
         if let data = try? report.encoded() {
             try? data.write(to: directory.appendingPathComponent("result.json"), options: .atomic)
         }
+        if report.baselineMetrics != nil, let baseline = try? report.encodedBaselineExport() {
+            try? baseline.write(to: directory.appendingPathComponent("baseline.json"), options: .atomic)
+        }
     }
 }
 
@@ -167,7 +170,8 @@ private final class AppAgentTestHost: AgentTestHost, AgentTestVoiceSurface {
                 // Kinds only in the log, never which app.
                 let outcome = await front.restore()
                 print("Versailles agent test: front app \(outcome.rawValue)")
-            })
+            },
+            disableDedicatedPipelines: options.executionMode == .general)
         app.overlay.answered = { [weak self] in
             self?.answer = $0
             self?.calls.answered(atMs: self?.recording?.positionMs ?? 0)

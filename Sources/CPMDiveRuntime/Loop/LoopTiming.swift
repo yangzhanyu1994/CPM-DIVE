@@ -12,6 +12,8 @@ public enum LoopTimingStage: String, CaseIterable, Hashable, Codable, Sendable {
     case actionStarted
     case actionFinished
     case snapshotUpdated
+    case verificationStarted
+    case verificationFinished
     case turnFinished
 }
 

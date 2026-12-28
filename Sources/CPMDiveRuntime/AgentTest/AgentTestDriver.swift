@@ -164,7 +164,9 @@ public actor AgentTestDriver {
         self.config = config
         self.recorder = AgentTestRecorder(command: options.command,
                                           provider: options.providerScript == nil ? .configured : .scripted,
-                                          startedAt: clock.now)
+                                          startedAt: clock.now,
+                                          executionMode: options.executionMode,
+                                          collectBaselineStats: options.collectBaselineStats)
     }
 
     public func run() async -> AgentTestRunResult {

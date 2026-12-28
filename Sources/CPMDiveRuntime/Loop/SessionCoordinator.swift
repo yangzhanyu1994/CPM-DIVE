@@ -48,6 +48,8 @@ public struct SessionCoordinatorConfiguration: Hashable, Sendable {
     public var explanationDisplayDuration: Duration
     /// The shortcut held to answer a question, as a person reads it ("Fn+Control"). Nil: only the button answers.
     public var answerShortcut: String?
+    /// 通用模式开关（测试对照用）：为 `true` 时关闭按场景匹配的专用流程，仅保留通用动作与安全检查；生产默认 `false`。
+    public var disableDedicatedPipelines: Bool
 
     public init(
         maxStepsPerTurn: Int = 12,
@@ -71,9 +73,11 @@ public struct SessionCoordinatorConfiguration: Hashable, Sendable {
         terminalCleanupTimeout: Duration = .milliseconds(100),
         openedApplicationFrontTimeout: Duration = .seconds(3),
         explanationDisplayDuration: Duration = .seconds(3),
-        answerShortcut: String? = nil
+        answerShortcut: String? = nil,
+        disableDedicatedPipelines: Bool = false
     ) {
         self.answerShortcut = answerShortcut
+        self.disableDedicatedPipelines = disableDedicatedPipelines
         self.maxStepsPerTurn = max(1, maxStepsPerTurn)
         self.turnTimeLimit = turnTimeLimit
         self.interruptedDisplayDuration = interruptedDisplayDuration
@@ -2454,7 +2458,8 @@ public actor SessionCoordinator {
         }
         let answeredText = continuedQuestion == nil ? transcript.text : requestText + "\n" + transcript.text
         // 若命中端到端专用管道（网页调研写备忘录 / 受控终端），按其真实状态落盘终态，绝不把失败/取消/未核实记成 completed。
-        if continuedQuestion == nil, !pausesPlayer, !inWebResearchNavigation, !bypassCompletionVerificationForTurn,
+        if !configuration.disableDedicatedPipelines,
+           continuedQuestion == nil, !pausesPlayer, !inWebResearchNavigation, !bypassCompletionVerificationForTurn,
            let handler = dependencies.webResearchHandler {
             let locale = transcript.locale
             let navTranscriptLocale = locale
@@ -2464,6 +2469,7 @@ public actor SessionCoordinator {
             }
             if let result {
                 guard !Task.isCancelled, activeTurnGeneration == generation else { return }
+                await emitTiming(stage: .routeDecided, detail: result.routeTag ?? "dedicated")
                 let detail: String
                 switch result.outcome {
                 case .completed:
@@ -4423,6 +4429,7 @@ public actor SessionCoordinator {
                     return copy
                 }
                 turnChecklist?.update(history: historyNow, snapshot: currentObservation?.snapshot)
+                await emitTiming(stage: .verificationStarted, detail: "deterministic")
                 var verdict = GoalCompletionVerifier.verifyDeterministic(
                     request: transcript.text,
                     checklist: turnChecklist,
@@ -4430,17 +4437,20 @@ public actor SessionCoordinator {
                     snapshot: currentObservation?.snapshot,
                     lastScreenChanged: lastObservedScreenChanged
                 )
+                await emitTiming(stage: .verificationFinished, detail: Self.verificationTimingDetail(verdict))
                 if case .verified = verdict,
                    PlannerPromptBuilder.isComplexMultiStepRequest(transcript.text),
                    let modelVerifier = dependencies.completionVerifier {
                     let zh = transcript.locale.lowercased().hasPrefix("zh")
                     await dependencies.overlay.show(state: .thinking, detail: zh ? "正在验收任务是否完整完成…" : "Verifying completion…")
+                    await emitTiming(stage: .verificationStarted, detail: "model")
                     verdict = await modelVerifier(
                         transcript.text,
                         historyNow,
                         currentObservation?.snapshot,
                         currentObservation?.image
                     )
+                    await emitTiming(stage: .verificationFinished, detail: Self.verificationTimingDetail(verdict))
                 }
                 guard canContinueGeneration(generation) else { return }
                 switch verdict {
@@ -7376,6 +7386,15 @@ public actor SessionCoordinator {
             await rememberTurn(ending: detail)
         }
         await timingBus.publish(clock.makeEvent(stage: stage, detail: detail))
+    }
+
+    private static func verificationTimingDetail(_ verdict: CompletionVerdict) -> String {
+        switch verdict {
+        case .verified: return "verified"
+        case .incomplete: return "incomplete"
+        case .blocked: return "blocked"
+        case .unverified: return "unverified"
+        }
     }
 
     /// 将每条 `runTurn` 退出分支的结束标记统一映射为权威 `SessionTurnOutcome`。

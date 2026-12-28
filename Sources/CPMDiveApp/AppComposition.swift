@@ -33,6 +33,8 @@ final class AppComposition {
         /// The same: what the listening for the name handed over, whether the pill opened for it, and what it left out.
         var called: (@MainActor (WakeActivation, Bool) -> Void)? = nil
         var refused: (@Sendable (_ text: String, _ reason: String) -> Void)? = nil
+        /// 通用模式测试开关：为 `true` 时关闭专用流程，仅保留通用动作与全部安全检查。
+        var disableDedicatedPipelines: Bool = false
     }
 
     /// The device, or the recording of an agent test run: then no device is ever made or opened.
@@ -1094,7 +1096,8 @@ final class AppComposition {
             let current = try assembly.makeSession(
                 router: await RoutingServices(registry: registry, applications: installedApplications).makeRouter(),
                 speech: AppleSpeechProvider(), synthesis: AppleTextToSpeechProvider(), silent: true,
-                events: events)
+                events: events,
+                disableDedicatedPipelines: hooks.disableDedicatedPipelines)
             session = current
             let observers = Task {
                 for await event in observed { await hooks.event(event) }
@@ -1281,7 +1284,8 @@ final class AppComposition {
             current = try assembly.makeSession(router: router, speech: speech,
                 synthesis: synthesis ?? AppleTextToSpeechProvider(), silent: agentTest != nil || model.silent,
                 events: events,
-                reopenListeningOnAsk: listening)
+                reopenListeningOnAsk: listening,
+                disableDedicatedPipelines: agentTest?.disableDedicatedPipelines ?? false)
         } catch {
             model.notice = VoiceProblem.describing(error).message()
             return false

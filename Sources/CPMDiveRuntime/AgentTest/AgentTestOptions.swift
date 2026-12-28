@@ -1,6 +1,12 @@
 import Foundation
 import CPMDiveCore
 
+/// 测试执行模式：默认模式保留生产行为；通用模式关闭按场景匹配的专用流程，仅保留通用动作与全部安全检查。
+public enum AgentTestExecutionMode: String, Hashable, Codable, Sendable {
+    case standard = "default"
+    case general = "general"
+}
+
 /// Launch options for the one-shot agent test mode.
 ///
 /// The mode is active only when `VERSAILLES_AGENT_TEST=1` is in the environment *and*
@@ -12,9 +18,13 @@ public struct AgentTestOptions: Hashable, Sendable {
     public static let environmentFlag = "VERSAILLES_AGENT_TEST"
     public static let providerVariable = "VERSAILLES_AGENT_TEST_PROVIDER"
     public static let timeoutVariable = "VERSAILLES_AGENT_TEST_TIMEOUT"
+    public static let executionModeVariable = "VERSAILLES_AGENT_TEST_MODE"
+    public static let baselineStatsVariable = "VERSAILLES_AGENT_TEST_BASELINE_STATS"
     public static let commandFlag = "--agent-test-command"
     public static let reportFlag = "--agent-test-report"
     public static let keysFlag = "--agent-test-keys"
+    public static let executionModeFlag = "--agent-test-mode"
+    public static let baselineStatsFlag = "--agent-test-baseline-stats"
     public static let audioFlag = "--agent-test-audio"
     public static let audioModeFlag = "--agent-test-audio-mode"
     public static let releaseAfterFlag = "--agent-test-release-after"
@@ -34,19 +44,27 @@ public struct AgentTestOptions: Hashable, Sendable {
     public var timeout: Duration
     /// Load `VERSAILLES_*` keys from `~/.config/versailles/keys.env` into an in-memory overlay.
     public var loadKeys: Bool
+    /// 测试执行模式（默认为 `.standard`，保持生产默认值不变）。
+    public var executionMode: AgentTestExecutionMode
+    /// 是否采集并导出脱敏基线统计（默认为 `false`，关闭后报告与原版一致）。
+    public var collectBaselineStats: Bool
 
     /// A recording that takes the microphone's place; `command` is then empty.
     public var audio: AgentTestAudioOptions?
 
     public init(command: String, reportDirectory: URL, providerScript: URL? = nil,
                 timeout: Duration = AgentTestOptions.defaultTimeout,
-                loadKeys: Bool = false, audio: AgentTestAudioOptions? = nil) {
+                loadKeys: Bool = false, audio: AgentTestAudioOptions? = nil,
+                executionMode: AgentTestExecutionMode = .standard,
+                collectBaselineStats: Bool = false) {
         self.audio = audio
         self.command = command
         self.reportDirectory = reportDirectory
         self.providerScript = providerScript
         self.timeout = timeout
         self.loadKeys = loadKeys
+        self.executionMode = executionMode
+        self.collectBaselineStats = collectBaselineStats
     }
 
     public enum Parsed: Hashable, Sendable {
@@ -63,6 +81,8 @@ public struct AgentTestOptions: Hashable, Sendable {
         var command: String?
         var report: String?
         var loadKeys = false
+        var executionModeRaw: String?
+        var baselineStatsFlagSeen = false
         var audioValues: [String: String] = [:]
         let audioFlags = [audioFlag, audioModeFlag, releaseAfterFlag, voiceFlag]
         var index = 1
@@ -74,7 +94,13 @@ public struct AgentTestOptions: Hashable, Sendable {
                 index += 1
                 continue
             }
-            guard argument == commandFlag || argument == reportFlag || audioFlags.contains(argument) else {
+            if argument == baselineStatsFlag {
+                guard !baselineStatsFlagSeen else { return .invalid("\(baselineStatsFlag) given twice") }
+                baselineStatsFlagSeen = true
+                index += 1
+                continue
+            }
+            guard argument == commandFlag || argument == reportFlag || argument == executionModeFlag || audioFlags.contains(argument) else {
                 index += 1
                 continue
             }
@@ -86,6 +112,9 @@ public struct AgentTestOptions: Hashable, Sendable {
             } else if argument == commandFlag {
                 guard command == nil else { return .invalid("\(argument) given twice") }
                 command = value
+            } else if argument == executionModeFlag {
+                guard executionModeRaw == nil else { return .invalid("\(argument) given twice") }
+                executionModeRaw = value
             } else {
                 guard report == nil else { return .invalid("\(argument) given twice") }
                 report = value
@@ -146,10 +175,25 @@ public struct AgentTestOptions: Hashable, Sendable {
             timeout = .seconds(seconds)
         }
 
+        let resolvedModeRaw = executionModeRaw ?? environment[executionModeVariable]
+        let executionMode: AgentTestExecutionMode
+        if let resolvedModeRaw, !resolvedModeRaw.isEmpty {
+            guard let parsedMode = AgentTestExecutionMode(rawValue: resolvedModeRaw.lowercased()) else {
+                return .invalid("\(executionModeFlag) must be default or general")
+            }
+            executionMode = parsedMode
+        } else {
+            executionMode = .standard
+        }
+
+        let collectBaselineStats = baselineStatsFlagSeen || environment[baselineStatsVariable] == "1"
+
         return .enabled(AgentTestOptions(command: trimmed,
                                          reportDirectory: reportURL,
                                          providerScript: script, timeout: timeout,
-                                         loadKeys: loadKeys, audio: audio))
+                                         loadKeys: loadKeys, audio: audio,
+                                         executionMode: executionMode,
+                                         collectBaselineStats: collectBaselineStats))
     }
 
     /// Pure syntactic validation for a report directory path.

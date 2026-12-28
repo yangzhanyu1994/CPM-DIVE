@@ -516,9 +516,16 @@ struct GoalCompletionVerifierTests {
         actor NavBlocker {
             var entered = false
             var continuation: CheckedContinuation<Void, Never>?
+            var enteredWaiter: CheckedContinuation<Void, Never>?
             func block() async {
                 entered = true
+                enteredWaiter?.resume()
+                enteredWaiter = nil
                 await withCheckedContinuation { continuation = $0 }
+            }
+            func waitUntilEntered() async {
+                if entered { return }
+                await withCheckedContinuation { enteredWaiter = $0 }
             }
             func release() {
                 continuation?.resume()
@@ -576,10 +583,7 @@ struct GoalCompletionVerifierTests {
             providerID: FastPathEngine.typedProviderID, origin: .typed
         )
         let turn1Task = Task { await coordinator.runTurn(transcript: t1) }
-        for _ in 0..<4_000 {
-            if await blocker.entered { break }
-            await Task.yield()
-        }
+        await blocker.waitUntilEntered()
         #expect(await blocker.entered == true)
         let interruptTask = Task { await coordinator.interrupt(source: .ui) }
         for _ in 0..<20 { await Task.yield() }

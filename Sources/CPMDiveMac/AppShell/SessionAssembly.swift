@@ -470,7 +470,8 @@ public struct SessionAssembly: Sendable {
                             listener: (any SpeechToTextProvider)? = nil,
                             synthesis: (any TextToSpeechProvider)?, silent: Bool,
                             events: EventBus, reopenListeningOnAsk: Bool = false,
-                            answerShortcut: String? = nil) throws -> SessionCoordinator {
+                            answerShortcut: String? = nil,
+                            disableDedicatedPipelines: Bool = false) throws -> SessionCoordinator {
         let filtered = try filteredActivity()
         VoiceInTheRoom.compareWords(with: speech)
         let executor = ActionExecutor(input: input, applications: applications,
@@ -518,7 +519,7 @@ public struct SessionAssembly: Sendable {
                     case .cancelled: turnOutcome = .cancelled
                     case .failed: turnOutcome = .failed(outcome.message)
                     }
-                    return DedicatedTaskResult(outcome: turnOutcome, message: outcome.message)
+                    return DedicatedTaskResult(outcome: turnOutcome, message: outcome.message, routeTag: "dedicated:fruitSlicer")
                 }
                 if WebResearchToNotesPipeline.matches(request) {
                     let outcome = await WebResearchToNotesPipeline.run(
@@ -550,7 +551,7 @@ public struct SessionAssembly: Sendable {
                     case .unverified: turnOutcome = .unverified(outcome.message)
                     case .failed: turnOutcome = .failed(outcome.message)
                     }
-                    return DedicatedTaskResult(outcome: turnOutcome, message: outcome.message)
+                    return DedicatedTaskResult(outcome: turnOutcome, message: outcome.message, routeTag: "dedicated:webResearch")
                 }
                 if ShellTaskPipeline.matches(request) {
                     let outcome = await ShellTaskPipeline.run(
@@ -564,13 +565,13 @@ public struct SessionAssembly: Sendable {
                     case .unmatched:
                         return nil
                     case .succeeded:
-                        return DedicatedTaskResult(outcome: .completed, message: outcome.message)
+                        return DedicatedTaskResult(outcome: .completed, message: outcome.message, routeTag: "dedicated:shell")
                     case .blocked:
-                        return DedicatedTaskResult(outcome: .blocked(outcome.message), message: outcome.message)
+                        return DedicatedTaskResult(outcome: .blocked(outcome.message), message: outcome.message, routeTag: "dedicated:shell")
                     case .cancelled:
-                        return DedicatedTaskResult(outcome: .cancelled, message: outcome.message)
+                        return DedicatedTaskResult(outcome: .cancelled, message: outcome.message, routeTag: "dedicated:shell")
                     case .timedOut, .failed, .planFailed:
-                        return DedicatedTaskResult(outcome: .failed(outcome.message), message: outcome.message)
+                        return DedicatedTaskResult(outcome: .failed(outcome.message), message: outcome.message, routeTag: "dedicated:shell")
                     }
                 }
                 return nil
@@ -598,7 +599,8 @@ public struct SessionAssembly: Sendable {
             webResearchHandler: webResearchHandler,
             completionVerifier: completionVerifier),
             configuration: .init(silentMode: silent, reopenListeningOnAsk: reopenListeningOnAsk,
-                                 answerShortcut: answerShortcut),
+                                 answerShortcut: answerShortcut,
+                                 disableDedicatedPipelines: disableDedicatedPipelines),
             applicationResolver: installedApplications.map(RoutingServices.resolver))
     }
 

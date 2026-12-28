@@ -553,10 +553,13 @@ public actor MiniCPMConnectionControl {
 public struct DedicatedTaskResult: Equatable, Sendable {
     public var outcome: SessionTurnOutcome
     public var message: String
+    /// 可选路由标识（例如 `"dedicated:webResearch"`），供时序统计记录实际路由。
+    public var routeTag: String?
 
-    public init(outcome: SessionTurnOutcome, message: String) {
+    public init(outcome: SessionTurnOutcome, message: String, routeTag: String? = nil) {
         self.outcome = outcome
         self.message = message
+        self.routeTag = routeTag
     }
 }
 
