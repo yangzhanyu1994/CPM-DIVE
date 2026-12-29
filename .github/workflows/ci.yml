@@ -43,7 +43,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          deadlines='SpokenApprovalTests|ShellTaskPipelineTests'
+          deadlines='SpokenApprovalTests|ShellTaskPipelineTests|FileTaskVerificationTests|MiniCPMDuplexD0Tests|MiniCPMDuplexD2Tests|MiniCPMDuplexD3Tests|MiniCPMDuplexD4AcceptanceTests'
           log="$RUNNER_TEMP/deadline-tests.log"
           ./scripts/test.sh --filter "$deadlines" 2>&1 | tee "$log"
           grep -F 'A spoken yes counts only from the person' "$log"
@@ -68,4 +68,9 @@ jobs:
           swift build --target CPMDiveTestSupport
           swift build --target cpmdive-mcp
       - name: Test portable targets
-        run: swift test
+        shell: bash
+        run: |
+          set -euo pipefail
+          deadlines='SpokenApprovalTests|FileTaskVerificationTests|MiniCPMDuplexD0Tests|MiniCPMDuplexD2Tests|MiniCPMDuplexD3Tests|MiniCPMDuplexD4AcceptanceTests'
+          swift test --filter "$deadlines"
+          swift test --skip-build --skip "$deadlines"

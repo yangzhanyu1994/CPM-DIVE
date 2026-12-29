@@ -148,6 +148,9 @@ struct PlannerWaitLoopTests {
 
         #expect(await errorMessages(harness).isEmpty)
         #expect(try Self.waitsOnTheRealClock() == [
+            // Polls local filesystem settle during post-copy file verification; never sleeps between ordinary steps.
+            "FileTaskVerification.swift: try? await Task.sleep(for: .milliseconds(120))",
+            "FileTaskVerification.swift: try? await Task.sleep(for: .milliseconds(60))",
             // Bounds how long the whole page is read; a reading that is done does not wait for it.
             "SessionCoordinator.swift: try? await Task.sleep(for: limit)",
             // Listens for sound while a question waits for its answer: beside the loop, never between two actions.

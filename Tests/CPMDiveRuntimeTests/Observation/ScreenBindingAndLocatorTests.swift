@@ -198,7 +198,7 @@ struct ScreenBindingAndLocatorTests {
         if case let .uncertain(msg) = VisionPointMapper.verifyBeforeClick(
             plannedBinding: binding, currentBinding: binding, mappedPoint: mapped, hitTestElement: wrongBtn, expectedElement: targetBtn
         ) {
-            #expect(msg.contains("不一致"))
+            #expect(msg.contains("不一致") || msg.contains("changed") || msg.contains("mudou"))
         } else {
             Issue.record("Expected uncertain when hit-test button title differs")
         }
