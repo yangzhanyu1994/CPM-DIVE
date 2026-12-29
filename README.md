@@ -1,8 +1,42 @@
 # CPM DIVE
 
-**CPM DIVE** 是一款基于 Swift 6 原生打造的 macOS 桌面级多模态 AI 助手（BYOK 自带密钥，零第三方依赖）。它深度融合面壁智能 **MiniCPM-o 5.5** 音视频全双工实时交互、多模型桌面规划、真实轨迹动态光标与原生 macOS 无障碍/终端执行能力，让你用语音或文字直接委托跨应用任务，并随时一键接管或打断。
+[![CI](https://github.com/yangzhanyu1994/CPM-DIVE/actions/workflows/ci.yml/badge.svg)](https://github.com/yangzhanyu1994/CPM-DIVE/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/yangzhanyu1994/CPM-DIVE?label=macOS%20DMG)](https://github.com/yangzhanyu1994/CPM-DIVE/releases/latest)
+[![Platform](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple)](https://github.com/yangzhanyu1994/CPM-DIVE/releases/latest)
+[![Swift](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)](Package.swift)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-> **English Summary:** CPM DIVE is a native Swift 6 macOS desktop AI assistant (zero third-party dependencies, BYOK). It combines **MiniCPM-o 5.5** full-duplex real-time vision & voice interaction, multi-model task planning and completion verification, a refresh-synced visual cursor showing real desktop trajectories, and strict local safety boundaries so you can delegate complex desktop workflows while staying in full control.
+> **English** | [中文说明](#中文说明)
+
+**CPM DIVE** is a native **Swift 6** macOS desktop AI agent (**zero third-party dependencies**, **BYOK**) powered by **MiniCPM-o 5.5** full-duplex real-time vision and voice. Instead of turn-based `ASR → LLM → TTS` walkie-talkie pipelines, it sees your live screen, talks naturally, executes real macOS Accessibility actions, stops the instant you speak over it, and yields control the moment you touch your mouse.
+
+### Download & Quick Start (macOS 14+)
+
+1. **Download the latest `.dmg`**: [**CPM-DIVE v0.2.0 (macOS Release)**](https://github.com/yangzhanyu1994/CPM-DIVE/releases/tag/v0.2.0) — drag `CPM DIVE.app` into `/Applications` (or `~/Applications`) and launch it.
+2. **Add your API key (BYOK)**: Open Settings from the menu bar and enter your **MiniCPM-o 5.5** API key (plus any optional planner provider such as Gemini, DeepSeek, OpenAI, Anthropic, or Ollama). All keys are stored exclusively in your local **macOS Keychain**.
+3. **Grant macOS permissions** when prompted (Accessibility & Input Monitoring; Screen Recording & Microphone for live omni vision/voice), then press **`Option + Shift + Space`** to start a full-duplex live desktop session.
+
+### Key Highlights
+
+- **Native Full-Duplex Vision + Voice (`MiniCPM-o 5.5`)**: Watches your live screen while talking and running desktop tools in parallel, with instant voice barge-in, reconnect recovery, and noise-adaptive 60s idle auto-hangup.
+- **120Hz Real Trajectory Cursor (`Session Comet`)**: Refresh-synced (`CADisplayLink`) click-through visual cursor that traces real Accessibility/screen coordinates with zero focus stealing and zero idle timers.
+- **Instant Hardware-Level Takeover & Safety Rails**: Touching your mouse or keyboard immediately increments the run generation, cancels in-flight/queued actions, and pauses until resumed. Hard local blocks guard password fields, payment pages, clipboard integrity, and destructive actions (delete/clear/pay require explicit confirmation).
+- **Pure Swift 6, Zero External Dependencies**: Clean portable core (`CPMDiveCore`, `CPMDivePlatform`, `CPMDiveProviders`, `CPMDiveRuntime`, `cpmdive-mcp` build & test on both macOS and Linux) with native macOS AppKit/AX execution.
+
+### Build from Source
+
+```sh
+git clone https://github.com/yangzhanyu1994/CPM-DIVE.git
+cd CPM-DIVE
+scripts/package-app.sh --install
+open "$HOME/Applications/CPM DIVE.app"
+```
+
+---
+
+## 中文说明
+
+**CPM DIVE** 是一款基于 Swift 6 原生打造的 macOS 桌面级多模态 AI 助手（BYOK 自带密钥，零第三方依赖）。它深度融合面壁智能 **MiniCPM-o 5.5** 音视频全双工实时交互、多模型桌面规划、真实轨迹动态光标与原生 macOS 无障碍/终端执行能力，让你用语音或文字直接委托跨应用任务，并随时一键接管或打断。
 
 ---
 

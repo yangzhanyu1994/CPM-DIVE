@@ -259,7 +259,7 @@ private actor RecordingTools: MiniCPMToolExecuting {
         try await waitUntil { output.counts().plays == 2 }
         let snap = output.counts()
         #expect(snap.stops >= 1)
-        let summary = await session.duplexSummary()
+        let summary = await session.ackDeliverySummary
         #expect(summary.audioBargeInStopCount == 0)
         await session.stop()
     }

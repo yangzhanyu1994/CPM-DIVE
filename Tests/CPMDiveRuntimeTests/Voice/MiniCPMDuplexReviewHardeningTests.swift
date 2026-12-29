@@ -350,20 +350,22 @@ private actor ReviewToolsRecorder: MiniCPMToolExecuting {
             func hide() async {}
         }
 
-        let socket = MockRealtimeSocket()
-        let tools = StubToolExecutor()
+        let socket = ReviewSocket()
+        socket.enqueue(#"{"type":"session.created","session_id":"sess_takeover_ui"}"#)
+        let tools = ReviewToolsRecorder()
         let overlay = BadgeOverlay()
         let session = MiniCPMRealtimeSession(
             settings: MiniCPMRealtimeSettings(enabled: true, mode: .audio, generateAudio: false, duplexFlags: .defaultProduction),
-            apiKey: "test-key",
+            apiKey: Secret("fixture-key"),
             dependencies: .init(
-                audioInput: SilentAudioInput(),
-                audioOutput: SilentAudioOutput(),
+                audioInput: FakeAudioInput(staysOpen: true),
+                audioOutput: FakeAudioOutput(),
                 screen: nil,
                 tools: tools,
                 overlay: overlay
             ),
             locale: "zh-CN",
+            paceUnits: false,
             open: { _ in socket }
         )
         try await session.start()
