@@ -458,7 +458,8 @@ private func nonLoopbackIPv4Addresses() -> [String] {
         defer { cursor = entry.pointee.ifa_next }
         guard let addr = entry.pointee.ifa_addr, addr.pointee.sa_family == sa_family_t(AF_INET) else { continue }
         let flags = Int32(entry.pointee.ifa_flags)
-        guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0 else { continue }
+        // 跳过点对点虚拟隧道网卡（如代理 TUN 198.18.x.x / VPN），避免透明代理虚拟网卡拦截未监听端口的 TCP 握手造成误报。
+        guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0, (flags & IFF_POINTOPOINT) == 0 else { continue }
         var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
         let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
         var sinCopy = sin
