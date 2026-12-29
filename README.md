@@ -3,153 +3,201 @@
 [![CI](https://github.com/yangzhanyu1994/CPM-DIVE/actions/workflows/ci.yml/badge.svg)](https://github.com/yangzhanyu1994/CPM-DIVE/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/yangzhanyu1994/CPM-DIVE?label=macOS%20DMG)](https://github.com/yangzhanyu1994/CPM-DIVE/releases/latest)
 [![Platform](https://img.shields.io/badge/macOS-14%2B-000000?logo=apple)](https://github.com/yangzhanyu1994/CPM-DIVE/releases/latest)
-[![Swift](https://img.shields.io/badge/Swift-6-F05138?logo=swift&logoColor=white)](Package.swift)
+[![Swift](https://img.shields.io/badge/Swift-6%20Strict%20Concurrency-F05138?logo=swift&logoColor=white)](Package.swift)
+[![Dependencies](https://img.shields.io/badge/External%20Dependencies-0-2ea44f)](Package.swift)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-> **English** | [中文说明](#中文说明)
+> **English** | [中文架构与工程说明](#中文架构与工程说明)
 
-**CPM DIVE** is a native **Swift 6** macOS desktop AI agent (**zero third-party dependencies**, **BYOK**) powered by **MiniCPM-o 5.5** full-duplex real-time vision and voice. Instead of turn-based `ASR → LLM → TTS` walkie-talkie pipelines, it sees your live screen, talks naturally, executes real macOS Accessibility actions, stops the instant you speak over it, and yields control the moment you touch your mouse.
+**CPM DIVE** is a native **Swift 6** macOS computer-use runtime (**zero third-party dependencies**, **BYOK**) engineered to unlock **MiniCPM-o 5.5**'s native full-duplex vision + voice capabilities at the OS level.
 
-### Download & Quick Start (macOS 14+)
+Most voice/vision desktop agents still wrap turn-based `ASR → LLM → TTS` pipelines around periodic screenshots. **CPM DIVE** treats **MiniCPM-o 5.5** as a **real-time sensory & scheduling cortex** wired directly into macOS Accessibility, backed by non-blocking background tool execution, proactive event injection (`input.standalone_event`), hardware-level human takeover, and deterministic post-action verification.
 
-1. **Download the latest `.dmg`**: [**CPM-DIVE v0.2.0 (macOS Release)**](https://github.com/yangzhanyu1994/CPM-DIVE/releases/tag/v0.2.0) — drag `CPM DIVE.app` into `/Applications` (or `~/Applications`) and launch it.
-2. **Add your API key (BYOK)**: Open Settings from the menu bar and enter your **MiniCPM-o 5.5** API key (plus any optional planner provider such as Gemini, DeepSeek, OpenAI, Anthropic, or Ollama). All keys are stored exclusively in your local **macOS Keychain**.
-3. **Grant macOS permissions** when prompted (Accessibility & Input Monitoring; Screen Recording & Microphone for live omni vision/voice), then press **`Option + Shift + Space`** to start a full-duplex live desktop session.
+---
 
-### Key Highlights
+## System Architecture
 
-- **Native Full-Duplex Vision + Voice (`MiniCPM-o 5.5`)**: Watches your live screen while talking and running desktop tools in parallel, with instant voice barge-in, reconnect recovery, and noise-adaptive 60s idle auto-hangup.
-- **120Hz Real Trajectory Cursor (`Session Comet`)**: Refresh-synced (`CADisplayLink`) click-through visual cursor that traces real Accessibility/screen coordinates with zero focus stealing and zero idle timers.
-- **Instant Hardware-Level Takeover & Safety Rails**: Touching your mouse or keyboard immediately increments the run generation, cancels in-flight/queued actions, and pauses until resumed. Hard local blocks guard password fields, payment pages, clipboard integrity, and destructive actions (delete/clear/pay require explicit confirmation).
-- **Pure Swift 6, Zero External Dependencies**: Clean portable core (`CPMDiveCore`, `CPMDivePlatform`, `CPMDiveProviders`, `CPMDiveRuntime`, `cpmdive-mcp` build & test on both macOS and Linux) with native macOS AppKit/AX execution.
+```mermaid
+flowchart LR
+    subgraph Input["Live Sensory Stream (Decoupled)"]
+        MIC["16kHz PCM Mic Stream"]
+        SCR["Single-Slot Async Screen Capture (JPEG + Seq + FrontApp)"]
+    end
 
-### Build from Source
+    subgraph Duplex["MiniCPM-o 5.5 Full-Duplex Core"]
+        WS["MiniCPMRealtimeClient (WebSocket)"]
+        SES["MiniCPMRealtimeSession (Noise Gate / Barge-in / 60s Idle Watchdog)"]
+    end
 
-```sh
-git clone https://github.com/yangzhanyu1994/CPM-DIVE.git
-cd CPM-DIVE
-scripts/package-app.sh --install
-open "$HOME/Applications/CPM DIVE.app"
+    subgraph Exec["Non-Blocking Execution & Verification"]
+        DISP["RealtimeToolDispatcher (Concurrent Tool Runtime)"]
+        PRO["ProactiveFeedbackCoordinator (input.standalone_event + Ack)"]
+        SAFE["SafetyStepGate + Dual-AX Identity + Clipboard Snapshot"]
+        VER["GoalCompletionVerifier + LocalFileTaskVerifier"]
+    end
+
+    subgraph OS["Native macOS Surface"]
+        AUD["EngineAudioOutput (Single-Track Anti-Overlap)"]
+        COMET["Session Comet (120Hz CADisplayLink Trajectory Cursor)"]
+        AX["AXUIElement / CGEvent / Sandboxed Pipelines"]
+        TAKE["Input Monitoring (Instant Run-Generation Takeover)"]
+    end
+
+    MIC --> SES
+    SCR -->|"Fail-closed freshness & app identity"| SES
+    SES <-->|"input.append / tool_call / audio delta"| WS
+    SES -->|"Hard-stop on barge-in"| AUD
+    SES -->|"Non-blocking dispatch"| DISP
+    DISP --> SAFE --> AX
+    AX --> COMET
+    AX --> VER --> PRO -->|"input.standalone_event"| WS
+    TAKE -->|"Increment runGeneration & pause across reconnect"| SES
+    TAKE -->|"Atomic cancel in-flight/queued actions"| DISP
 ```
 
 ---
 
-## 中文说明
+## Why This Is Not Another Stitched Wrapper
 
-**CPM DIVE** 是一款基于 Swift 6 原生打造的 macOS 桌面级多模态 AI 助手（BYOK 自带密钥，零第三方依赖）。它深度融合面壁智能 **MiniCPM-o 5.5** 音视频全双工实时交互、多模型桌面规划、真实轨迹动态光标与原生 macOS 无障碍/终端执行能力，让你用语音或文字直接委托跨应用任务，并随时一键接管或打断。
-
----
-
-## 核心能力
-
-### 1. 双模式快捷唤醒与全双工实时对话
-- **单次任务唤醒（主快捷键）**：按下主快捷键说话或输入文字，完成当前任务后自动收起结束，不长驻录音。
-- **MiniCPM-o 5.5 实时对话（独立快捷键，默认 `Option+Shift+Space`）**：全双工边听、边看屏幕、边执行桌面动作；内置自适应环境底噪识别，连续 **60 秒** 无真实用户语音时自动挂断省电，同时保护长耗时工具执行不被误挂断。
-- **实时播报与任务防复读**：实时语音播报与桌面执行并行不冲突；支持断流无感续连、连续工具链无闪断衔接，以及同一语音轮次内已完成工具的串行防复读护栏（避免模型重复写入或反复点击）。
-
-### 2. 真实轨迹动态光标（Session Comet）
-- **全局唯一、点击穿透**：整个任务周期复用同一支非激活浮层光标，绝不抢夺焦点、绝不弹出双光标或遗留空窗。
-- **屏幕刷新率同步**：基于 macOS 原生 `CADisplayLink`（适配 60 Hz / 120 Hz ProMotion 与 Retina 屏），空闲、暂停与纯监听状态下零动画定时器、零额外功耗。
-- **忠实呈现真实操作轨迹**：
-  - 点击、拖拽、滚屏、网页阅读与光标输入均跟随真实 AX/屏幕坐标，移动时划出蓝紫色 320 ms 发光拖尾，点击时绽放扩散波纹，输入态显示闪烁插入点竖条并自动避让正文与屏幕边缘。
-  - 思考等待时稳停于真实操作点并展示克制的呼吸微光，不做无意义的原地转圈或假轨迹。
-  - 切换前台应用后先停靠顶部状态条等待新目标；正常完成时平滑飞回顶部淡出，用户停止、人工接管或切回纯监听时立即消失。
-  - 完整适配多显示器（含左侧副屏零坐标边界）与 macOS「减少动态效果」辅助功能设置。
-
-### 3. 完整任务闭环与跨应用流水线
-- **网页调研与 Apple 备忘录直写**：支持在前台可见浏览器中自动同源滚动采集长网页并做安全公开正文补采，整理后自动唤起 Apple 备忘录（含主窗口重建、三栏正文区精准定位、空白新笔记智能复用、多策略 AX 正文读取）、无损保护原剪贴板完成一次性粘贴，并通过回读全文核验写入结果。
-- **多步任务进度清单与完成验收**：内置任务进度清单与确定性/视觉双层完成验收器（`GoalCompletionVerifier`），防止任务未做完提前误报完成，同时避免在已打开的浏览器内重复多开标签页。
-- **原子工具与本地能力**：提供选中文本/页面全文读取、光标处安全直写、前台应用安全菜单直调、受控本地终端命令执行，以及高频中文口令的本地 `FastPath` 毫秒级响应。
-
-### 4. 极简确认与不可绕过的本地安全边界
-- **极简确认策略**：默认仅在**删除、清空、付款**等高风险操作前弹出物理确认框，日常打开应用、浏览网页、整理资料流式完成。
-- **用户接管即时生效**：鼠标/键盘人工接管或点击停止后，任务代次立即递增，中断进行中与排队中的操作、即时停止滚轮分片与备忘录粘贴，并在显式恢复前保持暂停。
-- **防误写与剪贴板保护**：写入前基于双 AX 句柄（前台进程、窗口句柄、聚焦输入框句柄与选区位置）原子复核，同一应用内切换输入框立即中止绝不误写；写入前无损快照并校验剪贴板版本，拒绝覆盖不可完整备份的剪贴板格式。
-- **敏感区域硬拦截**：对密码输入框、密码管理器、支付敏感页与疑似网页提示注入保持本地硬性拦截。
-
-### 5. 多模型自由搭配（BYOK）
-所有 API 密钥仅加密保存于本机 macOS 钥匙串（`com.cpmdive.secrets`），支持自由组合：
-- **实时多模态**：面壁智能 MiniCPM-o 5.5（Omni 音视频 / Audio 语音）
-- **决策规划与整理**：Google Gemini、DeepSeek、OpenAI、Anthropic、OpenRouter、Ollama / LM Studio 及兼容端点
-- **语音转写**：豆包实时 ASR、Apple 本地语音识别
+| Dimension | Typical Stitched Voice Agent (`ASR → LLM → TTS`) | CPM DIVE on MiniCPM-o 5.5 |
+| :--- | :--- | :--- |
+| **Interaction Loop** | Turn-based walkie-talkie: speak → wait → transcribe → think → synthesize | Native **1s full-duplex WebSocket stream** (`16kHz PCM` + screen JPEG in, native voice out) |
+| **Audio / Vision Coupling** | Slow screen capture blocks the whole turn | **Single-slot async frame refresh** decoupled from 1s audio cadence, with fail-closed freshness & frontmost-app identity checks |
+| **Barge-In Semantics** | Audio overlaps or stale queued actions still fire | Adaptive noise-floor barge-in, **single-track audio hard-stop**, stale chunk drop, and **`suspectedBargeIn` write deferral** |
+| **Long-Running Tasks** | Voice session freezes until tool finishes | **Non-blocking `RealtimeToolDispatcher`** runs desktop workflows concurrently while you keep talking; progress/conflicts flow back via **`input.standalone_event`** |
+| **Human Takeover** | Fighting the mouse against the agent | Hardware Input Monitoring increments **`runGeneration`**, atomically cancels in-flight/queued steps, and **persists pause across WebSocket reconnects** until explicit `control_task(resume)` |
+| **Completion Trust** | Trusts model saying "Done" after opening an app | Independent **`GoalCompletionVerifier`** & **`LocalFileTaskVerifier`** verify real UI/file state before reporting completion |
+| **Runtime Footprint** | Electron + Python + heavy SDK dependency trees | **Pure Swift 6**, **0 external dependencies**, `-warnings-as-errors`, portable core tested on **macOS (6,202 tests)** and **Linux (3,280+ tests)** |
 
 ---
 
-## 模块架构
+## Engineering Deep Dive
 
-项目采用纯 Swift Package Manager 组织，核心可移植逻辑与 macOS 平台实现严格分层：
+### 1. Decoupled Full-Duplex Wire & Fail-Closed Frame Freshness
+- **Protocol & Transport** ([`MiniCPMRealtimeClient.swift`](Sources/CPMDiveProviders/Speech/MiniCPMRealtimeClient.swift), [`MiniCPMRealtimeProtocol.swift`](Sources/CPMDiveProviders/Speech/MiniCPMRealtimeProtocol.swift)): Direct WebSocket integration for `session.init`, `input.append` (audio + JPEG), `tool_result`, `input.standalone_event`, capability inspection, and consumed-ack tracking.
+- **Audio/Vision Decoupling** ([`MiniCPMRealtimeSession.swift`](Sources/CPMDiveRuntime/Voice/MiniCPMRealtimeSession.swift)): Screen capture runs in a single-slot background refresh task so slow captures never stall the 1-second audio cadence. Every frame is stamped with a monotonic sequence number (`seq`), capture timestamp, and frontmost app/window identity — freshly captured frames pass immediately (including desktop/no-window state), while fallback cache reuse enforces strict TTL and foreground identity checks (fail-closed).
 
-| 模块 | 职责 | 跨平台构建 |
-| :--- | :--- | :---: |
-| `Sources/CPMDiveCore` | 共享领域模型、`FastPath` 本地语法、安全策略与事件总线 | ✅ |
-| `Sources/CPMDivePlatform` | 屏幕、输入、应用、音频、浮层、元素身份校验与密钥存储协议 | ✅ |
-| `Sources/CPMDiveProviders` | 决策、文本生成、实时多模态与语音模型提供方适配 | ✅ |
-| `Sources/CPMDiveRuntime` | Agent 执行循环、多步规划器、完成验收器、实时语音会话与设置 | ✅ |
-| `Sources/CPMDiveMac` | macOS Accessibility 读屏/页内采集、安全文本写入、动态光标与浮层、更新 | macOS |
-| `Sources/CPMDiveApp` | 菜单栏入口、全局快捷键、窗口装配与任务流水线编排 | macOS |
-| `Sources/cpmdive-mcp` | MCP 服务入口 | ✅ |
+### 2. True Voice Barge-In, Single-Track Audio & Anti-Repeat Guard
+- **Single-Track Playback** ([`EngineAudioOutput.swift`](Sources/CPMDiveMac/Audio/EngineAudioOutput.swift)): Every new playback turn hard-stops and drains previous `AVAudioPlayerNode` buffers before scheduling audio, eliminating dual-track voice overlap during rapid turns or interruptions.
+- **Adaptive Barge-In & Write Deferral** ([`MiniCPMRealtimeSession.swift`](Sources/CPMDiveRuntime/Voice/MiniCPMRealtimeSession.swift)): Tracks ambient noise floor dynamically; when user speech crosses the barge-in threshold, playback cuts immediately, stale audio chunks drop by generation, and mutating tool calls enter `suspectedBargeIn` deferral instead of firing blindly.
+- **Same-Turn Deduplication**: Completed desktop tool calls within the same spoken turn are guarded against serial duplicate invocation when the model wraps up speech.
+
+### 3. Non-Blocking Execution & Proactive `input.standalone_event`
+- **Concurrent Tool Runtime** ([`RealtimeToolDispatcher.swift`](Sources/CPMDiveRuntime/Voice/RealtimeToolDispatcher.swift)): Heavy desktop actions execute off the WebSocket receive loop, so users can ask status questions, amend constraints mid-flight, or interrupt at any time.
+- **Proactive Model Injection** ([`ProactiveFeedbackCoordinator.swift`](Sources/CPMDiveRuntime/Voice/ProactiveFeedbackCoordinator.swift)): Stage completions, conflicts, and verification findings are deduplicated/coalesced and pushed back into the live session via `input.standalone_event` with server `consumed` ack tracking — letting o5.5 speak up proactively with grounded facts.
+
+### 4. Deterministic Local Safety Rails & Independent Verification
+- **Generation-Stamped Takeover**: Touching the mouse or keyboard increments the task generation immediately, cancelling queued writes, menu actions, scroll chunks, and notes paste operations. Takeover pause survives server disconnect/reconnect and only lifts on explicit `control_task(resume)`.
+- **Dual-AX Target Identity & Clipboard Preservation** ([`ElementIdentity.swift`](Sources/CPMDivePlatform/ElementIdentity.swift), [`AXTextInserter.swift`](Sources/CPMDiveMac/Input/AXTextInserter.swift)): Before typing or pasting, CPM DIVE re-verifies foreground PID, window handle, focused AX element, and selection range atomically; if focus drifted inside the same app, writing aborts. Clipboards are snapshotted with change-count validation and restored losslessly (refusing to overwrite unbackupable pasteboard types).
+- **Hard Local Blocks** ([`Sources/CPMDiveCore/Safety`](Sources/CPMDiveCore/Safety)): Password fields (`AXSecureTextField`), password managers, payment/identity data, and suspected web prompt injection are blocked locally; destructive actions (`delete`, `clear`, `pay`) require explicit physical confirmation.
+- **Independent Completion Verification** ([`GoalCompletionVerifier.swift`](Sources/CPMDiveRuntime/Loop/GoalCompletionVerifier.swift), [`FileTaskVerification.swift`](Sources/CPMDiveRuntime/Loop/FileTaskVerification.swift)): File copies, browser-to-Notes writes, and multi-step goals are checked against actual filesystem/UI state rather than trusting a model's premature `done`.
+
+### 5. 120Hz `CADisplayLink` Real Trajectory Cursor (`Session Comet`)
+- Single global click-through overlay cursor synchronized with `CADisplayLink` (60Hz / 120Hz ProMotion + Retina + multi-display negative origin coordinates).
+- Traces real Accessibility/screen action coordinates (320ms comet trail, click ripples, caret indicator) with **zero focus stealing** and **zero timers while idle/listening**, respecting macOS Reduce Motion.
+
+### 6. Pure Swift 6 & Cross-Platform Portable Core
+The codebase enforces strict platform separation checked in CI by [`scripts/check-portable.sh`](scripts/check-portable.sh) (zero Apple-only imports or unallowlisted traps in portable modules):
+
+| Module | Responsibility | macOS CI | Linux (`swift:6.4`) CI |
+| :--- | :--- | :---: | :---: |
+| `Sources/CPMDiveCore` | Domain models, `FastPath` local grammar, safety rules, event bus | ✅ | ✅ |
+| `Sources/CPMDivePlatform` | Screen, input, app, audio, overlay, `ElementIdentity` & secret store protocols | ✅ | ✅ |
+| `Sources/CPMDiveProviders` | MiniCPM-o 5.5 realtime client, planners (Gemini/DeepSeek/OpenAI/Anthropic/Ollama), ASR | ✅ | ✅ |
+| `Sources/CPMDiveRuntime` | Agent loop, multi-step planner, completion/file verifiers, duplex session & settings | ✅ | ✅ |
+| `Sources/cpmdive-mcp` | MCP server entrypoint | ✅ | ✅ |
+| `Sources/CPMDiveMac` | macOS Accessibility reader/inserter, single-track audio, `Session Comet`, pipelines | ✅ | macOS only |
+| `Sources/CPMDiveApp` | Menu bar shell, global hotkeys, composition root | ✅ | macOS only |
 
 ---
 
-## 环境要求与源码构建
+## Quick Start (macOS 14+)
 
-- **系统**：macOS 14 或更高版本（推荐 Apple Silicon）
-- **工具链**：Swift 6.4+（完整 Xcode）
+### Option 1: Install Signed `.dmg`
+1. Download [**CPM-DIVE v0.2.0 (`CPM-DIVE-0.2.0.dmg`)**](https://github.com/yangzhanyu1994/CPM-DIVE/releases/tag/v0.2.0) and drag `CPM DIVE.app` to `/Applications` (or `~/Applications`).
+2. Open **Settings** from the menu bar and add your **MiniCPM-o 5.5** API key (plus any optional planner provider: Gemini, DeepSeek, OpenAI, Anthropic, OpenRouter, Ollama / LM Studio). All secrets live solely in local **macOS Keychain** (`com.cpmdive.secrets`).
+3. Grant macOS permissions when prompted (**Accessibility** & **Input Monitoring**; **Screen Recording** & **Microphone** for live omni vision/voice), then press **`Option + Shift + Space`** to start a full-duplex session.
+
+### Option 2: Build & Test from Source
+Requires **macOS 14+** (Apple Silicon recommended) and **Swift 6.4+ / Xcode**.
 
 ```sh
 git clone https://github.com/yangzhanyu1994/CPM-DIVE.git
 cd CPM-DIVE
 
-# 1. 检查可移植模块边界
+# 1. Verify portable module boundaries
 scripts/check-portable.sh
 
-# 2. 编译、签名并安装到 ~/Applications/CPM DIVE.app
+# 2. Build, sign, and install to ~/Applications/CPM DIVE.app
 scripts/package-app.sh --install
-
-# 3. 启动应用（请通过 .app 启动，避免将系统权限授予终端）
 open "$HOME/Applications/CPM DIVE.app"
+
+# 3. Strict zero-warning build & CI-equivalent test suite
+swift build --build-tests -Xswiftc -warnings-as-errors
+scripts/test.sh
 ```
 
-构建产物与缓存默认放在仓库外（`~/.cpmdive-build/`），并使用稳定的本机签名标识，重建覆盖安装后自动交接钥匙串密钥并保留系统授权。
+> Build artifacts and caches live outside the repo (`~/.cpmdive-build/`) with a stable local signing identity so reinstalls preserve Keychain secrets and macOS permissions.
 
-### 运行测试
+---
+
+## 中文架构与工程说明
+
+**CPM DIVE** 是一款基于 **Swift 6** 原生开发的 macOS 桌面级全双工多模态 AI 助手（**零第三方依赖**、**BYOK 本地钥匙串**）。
+
+它不是把大模型包在 `ASR → LLM → TTS` 串行对讲壳子里的聊天软件，而是把面壁智能 **MiniCPM-o 5.5** 作为 macOS 的**全双工实时视听前脑与调度中枢**，外接原生 Accessibility 执行、硬件级人工接管与确定性结果验收器：
+
+### 核心工程设计
+1. **原生 1 秒音视解耦全双工流**（[`MiniCPMRealtimeClient.swift`](Sources/CPMDiveProviders/Speech/MiniCPMRealtimeClient.swift) / [`MiniCPMRealtimeSession.swift`](Sources/CPMDiveRuntime/Voice/MiniCPMRealtimeSession.swift)）：
+   - 通过官方 WebSocket 协议以 `16kHz PCM` 音频单元 + 实时屏幕 JPEG 帧持续推流，并直接播放原生语音流；
+   - 独立单槽位异步抓屏与音频节拍彻底解耦，慢截图不卡语音；帧缓存严格校验单调序号 `seq`、TTL 与前台窗口身份（fail-closed），避免对着旧画面误操作；内置自适应底噪识别与 **60 秒空闲自动挂断**（长耗时工具执行期间保护不断连）。
+2. **真·实时打断（Barge-in）与单轨抗叠音**（[`EngineAudioOutput.swift`](Sources/CPMDiveMac/Audio/EngineAudioOutput.swift)）：
+   - 端侧实时追踪环境底噪，用户随时开口即可毫秒级硬停当前播报轨道、清空旧回合音频分片，并对疑似打断期的写类工具自动延迟拦截；同时对同一语音轮次内已完成的工具做串行防复读去重。
+3. **非阻塞并发控机 + `input.standalone_event` 主动开口汇报**（[`RealtimeToolDispatcher.swift`](Sources/CPMDiveRuntime/Voice/RealtimeToolDispatcher.swift) / [`ProactiveFeedbackCoordinator.swift`](Sources/CPMDiveRuntime/Voice/ProactiveFeedbackCoordinator.swift)）：
+   - 耗时桌面任务在后台并发运行，完全不阻塞全双工语音流；阶段完成、冲突或验收结果经去重合并后通过 `input.standalone_event` 回灌并校验服务端 `consumed` 回执，由模型用自然口语主动播报。
+4. **硬件级人工接管与不可绕过的本地安全边界**（[`Sources/CPMDiveCore/Safety`](Sources/CPMDiveCore/Safety) / [`ElementIdentity.swift`](Sources/CPMDivePlatform/ElementIdentity.swift)）：
+   - **碰鼠标即接管**：Input Monitoring 捕获用户鼠键操作后瞬间递增 `runGeneration`，原子取消在途与排队动作，并在断线重连后继续保持暂停，直到显式 `control_task(resume)`；
+   - **写入前双 AX 复核 + 剪贴板无损保护**：写入前原子核对前台 PID、窗口句柄、聚焦输入框与选区，焦点漂移立即中止；粘贴前做剪贴板版本快照并无损恢复；
+   - **独立完成验收**：[`GoalCompletionVerifier.swift`](Sources/CPMDiveRuntime/Loop/GoalCompletionVerifier.swift) 与 [`FileTaskVerification.swift`](Sources/CPMDiveRuntime/Loop/FileTaskVerification.swift) 核验真实文件/备忘录/页面结果，拒绝模型口头提前报 `done`；密码框、支付页、网页提示注入本地硬拦截，删除/清空/付款须物理确认。
+5. **120Hz `CADisplayLink` 真实轨迹动态光标（Session Comet）**：
+   - 全局唯一、点击穿透、绝不抢焦点；紧随真实 AX/屏幕坐标绘制 320ms 发光拖尾与点击波纹，空闲与纯监听时零定时器、零额外功耗，完整适配多屏负坐标与「减少动态效果」。
+6. **跨应用流水线与多模型自由搭配（BYOK）**：
+   - 支持长网页同源滚动采集直写 Apple 备忘录并全文回读核验、受控本地终端命令执行与高频本地 `FastPath`；
+   - 密钥仅存本机 macOS 钥匙串（`com.cpmdive.secrets`）：实时多模态接入 **MiniCPM-o 5.5**（Omni 音视频 / Audio 语音），规划与整理支持 **Gemini、DeepSeek、OpenAI、Anthropic、OpenRouter、Ollama / LM Studio**，语音转写支持豆包实时 ASR 与 Apple 本地语音识别。
+
+### 常用定向测试命令
 
 ```sh
 # 完整严格编译（零警告）
-swift build -Xswiftc -warnings-as-errors
+swift build --build-tests -Xswiftc -warnings-as-errors
 
-# 运行常规自动化测试（CI 同款）
+# 运行 CI 同款测试集
 scripts/test.sh
 
-# 运行核心模块 / 光标轨迹 / 实时会话 / 网页写备忘录定向测试
-scripts/test.sh --filter "CometPathTests|WebResearchToNotesPipelineTests|MiniCPMRealtimeSessionTests|GoalCompletionVerifierTests"
+# 运行全双工会话 / 轨迹光标 / 网页写备忘录 / 完成验收定向测试
+scripts/test.sh --filter "MiniCPMRealtimeSessionTests|CometPathTests|WebResearchToNotesPipelineTests|GoalCompletionVerifierTests"
 
-# 在 macOS 图形桌面（Aqua 会话）单独验证真实浮层与动态光标窗口测试
+# 在 macOS 图形桌面（Aqua 会话）单独验证真实浮层与动态光标窗口
 swift test -Xswiftc -warnings-as-errors --filter DobraPanelTests
 ```
 
----
+### 系统权限与隐私原则
 
-## 系统权限说明
-
-所有权限均由用户在「系统设置 → 隐私与安全性」中自主授予，应用绝不修改系统 TCC 数据库：
+所有权限均由用户在「系统设置 → 隐私与安全性」自主授予，应用绝不修改系统 TCC 数据库：
 
 | 权限 | 用途 | 必需 |
 | :--- | :--- | :--- |
 | 辅助功能（Accessibility） | 读取控件树、定位真实光标位置与执行桌面操作 | 是 |
-| 屏幕与系统音频录制 | 屏幕视觉理解与消除扬声器回声 | 推荐 |
-| 输入监控（Input Monitoring） | 感知用户接管鼠键并立即停止自动操作 | 是 |
+| 输入监控（Input Monitoring） | 感知用户鼠键接管并立即递增代次停止自动操作 | 是 |
+| 屏幕与系统音频录制 | 实时屏幕视觉理解与消除扬声器回声 | 推荐 |
 | 麦克风 / 语音识别 | 语音唤醒与全双工实时对话 | 仅语音模式 |
 
-## 隐私与安全原则
+- **零遥测**：默认不上传任何统计或日志；本地日志位于 `~/Library/Logs/CPM DIVE`，默认关闭。
+- **凭据与日志脱敏**：密钥仅存本地钥匙串，统一日志与诊断报告严格脱敏，绝不记录用户原话、敏感屏幕内容或密钥。
 
-- **零遥测**：默认不自动上传任何使用统计或日志；本地错误日志位于 `~/Library/Logs/CPM DIVE`，默认关闭。
-- **凭据隔离**：API 密钥仅保存在本机 macOS 钥匙串，统一日志与诊断报告严格脱敏，绝不记录用户原话、屏幕敏感内容或密钥。
-- **可审计**：所有安全门规则集中于 `Sources/CPMDiveCore/Safety` 与 `Sources/CPMDivePlatform/ElementIdentity.swift`。
+## Feedback & Contact
 
-## 问题反馈
-
-可在菜单栏点击 **报告问题…** 生成脱敏诊断报告并一键复制跳转，或直接通过 X 联系作者：**[@Yangzhanyucfoz](https://x.com/Yangzhanyucfoz)**。
+Open **Report Issue…** from the menu bar to generate a redacted diagnostic report, or reach the author on X: **[@Yangzhanyucfoz](https://x.com/Yangzhanyucfoz)**.
 
 ## License
 
