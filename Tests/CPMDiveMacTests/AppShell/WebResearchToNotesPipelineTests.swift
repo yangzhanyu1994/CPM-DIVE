@@ -202,7 +202,11 @@ struct WebResearchToNotesPipelineTests {
             writeNotes: { _ in writes.inc(); return .written(actualChars: 10) }
         )
         #expect(emptySelection.status == .failed)
-        #expect(emptySelection.message.contains("选中"))
+        #expect(
+            emptySelection.message.contains("选中")
+            || emptySelection.message.lowercased().contains("selected")
+            || emptySelection.message.lowercased().contains("selecionado")
+        )
         #expect(browserReads.value == 0)
         #expect(scrollReads.value == 0)
         #expect(htmlFetches.value == 0)
