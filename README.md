@@ -124,7 +124,7 @@ The codebase enforces strict platform separation checked in CI by [`scripts/chec
 ## Quick Start (macOS 14+)
 
 ### Option 1: Install Signed `.dmg`
-1. Download [**CPM-DIVE v0.2.0 (`CPM-DIVE-0.2.0.dmg`)**](https://github.com/yangzhanyu1994/CPM-DIVE/releases/tag/v0.2.0) and drag `CPM DIVE.app` to `/Applications` (or `~/Applications`).
+1. Download [**CPM-DIVE v0.2.1 (`CPM-DIVE-0.2.1.dmg`)**](https://github.com/yangzhanyu1994/CPM-DIVE/releases/tag/v0.2.1) and drag `CPM DIVE.app` to `/Applications` (or `~/Applications`).
 2. Open **Settings** from the menu bar and add your **MiniCPM-o 5.5** API key (plus any optional planner provider: Gemini, DeepSeek, OpenAI, Anthropic, OpenRouter, Ollama / LM Studio). All secrets live solely in local **macOS Keychain** (`com.cpmdive.secrets`).
 3. Grant macOS permissions when prompted (**Accessibility** & **Input Monitoring**; **Screen Recording** & **Microphone** for live omni vision/voice), then press **`Option + Shift + Space`** to start a full-duplex session.
 
