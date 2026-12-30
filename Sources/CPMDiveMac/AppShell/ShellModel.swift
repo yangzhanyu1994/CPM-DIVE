@@ -39,6 +39,7 @@ public final class ShellModel {
     private var appleModelVerified = false
     /// The language the recognizer is asked for (the same one `prewarmVoice` and the invocation use).
     private var voiceLanguage: String { speechLanguage.locale() }
+    var currentVoiceLanguage: String { voiceLanguage }
     private(set) var speechLanguage: SpeechLanguage
     var minicpmSettings = MiniCPMRealtimeSettings()
     var minicpmHasKey = false
@@ -158,7 +159,7 @@ public final class ShellModel {
             connectionErrors.removeAll()
             modelListErrors.removeAll()
             await refreshConnectionStatuses()
-            recommendation = await flow.evaluateSpeechRecommendation()
+            recommendation = await flow.evaluateSpeechRecommendation(speechLocale: voiceLanguage)
             await refreshMiniCPM()
             await refreshPermissions()
             shortcutDraft = state.globalShortcut
@@ -357,7 +358,7 @@ public final class ShellModel {
     }
 
     public func refreshSpeechRecommendation() async {
-        recommendation = await flow.evaluateSpeechRecommendation()
+        recommendation = await flow.evaluateSpeechRecommendation(speechLocale: voiceLanguage)
     }
 
     func choose(_ option: SpeechEngineOption) async throws {
@@ -378,7 +379,11 @@ public final class ShellModel {
         appleModelVerified = false
         await refreshSpeechRecommendation()
         await update()
-        if option == .appleSpeech { await prepareAppleModel() }
+        if option == .appleSpeech {
+            await prepareAppleModel()
+        } else if option == .parakeetLocal, !SpeechRecommendation.parakeetSupports(locale: voiceLanguage) {
+            notice = VoiceProblem.parakeetLanguageUnsupported(voiceLanguage).message()
+        }
     }
 
     /// The person just picked the Apple voice: if the model for the language is not installed, asks the system
@@ -416,7 +421,13 @@ public final class ShellModel {
         defaults.set(language.rawValue, forKey: SpeechLanguage.defaultsKey)
         guard voiceLanguage != before else { return }
         appleModelVerified = false
-        if state.selectedSpeechEngine == .appleSpeech, !state.skippedSteps.contains(.voice) { await prepareAppleModel() }
+        await refreshSpeechRecommendation()
+        if state.selectedSpeechEngine == .appleSpeech, !state.skippedSteps.contains(.voice) {
+            await prepareAppleModel()
+        } else if state.selectedSpeechEngine == .parakeetLocal, !state.skippedSteps.contains(.voice),
+                  !SpeechRecommendation.parakeetSupports(locale: voiceLanguage) {
+            notice = VoiceProblem.parakeetLanguageUnsupported(voiceLanguage).message()
+        }
         wake.speechLanguageChanged()
     }
 
@@ -785,10 +796,17 @@ public final class ShellModel {
             guard let provider = await parakeet.service.readyProvider() else {
                 throw VoiceProblem.parakeetNotReady
             }
+            let language = voiceLanguage
+            guard SpeechRecommendation.parakeetSupports(locale: language) else {
+                throw VoiceProblem.parakeetLanguageUnsupported(language)
+            }
             await registry.register(provider, priority: 100)
         }
         guard let speech = await registry.speechToTextProvider() else {
             throw cloudProblem(for: selected, entries: entries, build: build)
+        }
+        if selected == .appleSpeech, let apple = speech as? AppleSpeechProvider, !apple.supportsLocale(voiceLanguage) {
+            throw VoiceProblem.appleLanguageUnsupported(voiceLanguage)
         }
         return (speech, await registry.textToSpeechProvider())
     }

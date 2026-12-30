@@ -150,15 +150,36 @@ public struct SpeechRecommendation: Hashable, Codable, Sendable {
         return "\(whole)\(separator)\(fraction) GB"
     }
 
+    /// Locales supported by the local Parakeet Ultra CoreML model (25 English/European languages; no Chinese).
+    public static let parakeetSupportedLocales: [String] = [
+        "pt-BR", "en-US", "de-DE", "fr-FR", "es-ES", "it-IT", "ru-RU", "uk-UA",
+        "hr-HR", "sl-SI", "lv-LV", "lt-LT", "et-EE", "fi-FI", "sv-SE", "da-DK",
+        "nl-NL", "pl-PL", "cs-CZ", "sk-SK", "hu-HU", "ro-RO", "bg-BG", "el-GR", "mt-MT",
+    ]
+
+    /// Whether the local Parakeet Ultra model supports recognizing `speechLocale` (BCP-47 or underscore identifier).
+    public static func parakeetSupports(locale speechLocale: String) -> Bool {
+        let normalized = speechLocale.replacingOccurrences(of: "_", with: "-").lowercased()
+        guard let primary = normalized.split(separator: "-").first.map(String.init), !primary.isEmpty else {
+            return false
+        }
+        return parakeetSupportedLocales.contains { candidate in
+            let lower = candidate.lowercased()
+            return lower == normalized || lower.split(separator: "-").first.map(String.init) == primary
+        }
+    }
+
     /// Convenience overload that measures the Parakeet model directory inside `modelsDirectory`.
     public static func recommend(
         for hardware: HardwareInfo,
         locale: OnboardingLocale = .ptBR,
+        speechLocale: String? = nil,
         modelsDirectory: URL
     ) -> SpeechRecommendation {
         recommend(
             for: hardware,
             locale: locale,
+            speechLocale: speechLocale,
             installedParakeetBytes: measureParakeetModelBytes(in: modelsDirectory)
         )
     }
@@ -174,16 +195,18 @@ public struct SpeechRecommendation: Hashable, Codable, Sendable {
     /// Rules:
     /// - Apple Speech is available on macOS 26+ (built-in SpeechAnalyzer, no key or download).
     /// - Parakeet local is available on Apple Silicon (arm64) with a Neural Engine and ≥7.5 GiB
-    ///   RAM (rounded 8 GB Macs). Selecting it still requires the verified downloaded model
-    ///   (see `ParakeetModelAvailabilityProvider`).
+    ///   RAM (rounded 8 GB Macs), and only recommended when it supports the active speech language
+    ///   (its 25 trained languages are English and European languages; Chinese is not supported).
+    ///   Selecting it still requires the verified downloaded model (see `ParakeetModelAvailabilityProvider`).
     /// - Recommendation:
-    ///   1. Apple Silicon + ANE + ≥16 GiB RAM -> Parakeet local (comfortable memory headroom).
-    ///   2. Otherwise, if macOS 26+ -> Apple Speech (built-in, lighter on 8 GB / Intel / <8 GB Macs).
-    ///   3. Otherwise, if Parakeet is supported (Apple Silicon + ANE + ≥7.5 GiB) -> Parakeet local.
+    ///   1. Apple Silicon + ANE + ≥16 GiB RAM + Parakeet supports language -> Parakeet local (comfortable memory headroom).
+    ///   2. Otherwise, if macOS 26+ -> Apple Speech (built-in, lighter on 8 GB / Intel / <8 GB Macs, or when Parakeet does not support the language).
+    ///   3. Otherwise, if Parakeet is supported on this hardware and supports language -> Parakeet local.
     ///   4. Otherwise -> Cloud BYOK.
     public static func recommend(
         for hardware: HardwareInfo,
         locale: OnboardingLocale = .ptBR,
+        speechLocale: String? = nil,
         installedParakeetBytes: Int64? = nil
     ) -> SpeechRecommendation {
         let memoryGB = Double(hardware.physicalMemoryBytes) / 1_073_741_824.0
@@ -195,16 +218,18 @@ public struct SpeechRecommendation: Hashable, Codable, Sendable {
         let hasSufficientMemoryForParakeet = memoryGB >= parakeetMinimumMemoryGiB
         let hasComfortableMemoryForParakeet = memoryGB >= parakeetRecommendedMemoryGiB
         let supportsParakeet = isAppleSiliconWithANE && hasSufficientMemoryForParakeet
+        let resolvedSpeechLocale = speechLocale ?? locale.defaultSpeechLocale
+        let parakeetSupportsLanguage = Self.parakeetSupports(locale: resolvedSpeechLocale)
 
         let normalizedInstalledBytes = installedParakeetBytes.flatMap { $0 > 0 ? $0 : nil }
         let formattedInstalledSize = normalizedInstalledBytes.map { formatByteSize($0, locale: locale) }
 
         let recommended: SpeechEngineOption
-        if supportsParakeet && hasComfortableMemoryForParakeet {
+        if supportsParakeet && parakeetSupportsLanguage && hasComfortableMemoryForParakeet {
             recommended = .parakeetLocal
         } else if supportsAppleSpeech {
             recommended = .appleSpeech
-        } else if supportsParakeet {
+        } else if supportsParakeet && parakeetSupportsLanguage {
             recommended = .parakeetLocal
         } else {
             recommended = .cloudBYOK
@@ -217,6 +242,7 @@ public struct SpeechRecommendation: Hashable, Codable, Sendable {
             supportsAppleSpeech: supportsAppleSpeech,
             isAppleSiliconWithANE: isAppleSiliconWithANE,
             supportsParakeet: supportsParakeet,
+            parakeetSupportsLanguage: parakeetSupportsLanguage,
             roundedGB: roundedGB,
             formattedInstalledSize: formattedInstalledSize,
             locale: locale
@@ -226,6 +252,7 @@ public struct SpeechRecommendation: Hashable, Codable, Sendable {
             isAppleSiliconWithANE: isAppleSiliconWithANE,
             hasSufficientMemory: hasSufficientMemoryForParakeet,
             hasComfortableMemory: hasComfortableMemoryForParakeet,
+            supportsLanguage: parakeetSupportsLanguage,
             chip: hardware.chip,
             roundedGB: roundedGB,
             formattedInstalledSize: formattedInstalledSize,

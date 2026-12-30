@@ -72,7 +72,7 @@ struct ParakeetCard: View {
         let others = ParakeetSpeechToTextProvider.locales.count - 2
         return appText("Transcrição no Mac · português, inglês e mais \(others) idiomas",
                        "Transcription on your Mac · English, Portuguese, and \(others) more languages",
-                       chinese: "在这台 Mac 上转写 · 中文、英语、葡萄牙语等共 \(others + 2) 种语言")
+                       chinese: "在这台 Mac 上转写 · 英语、葡萄牙语等 \(others + 2) 种欧美语言（不含中文）")
     }
 
     private var firstLoad: some View {

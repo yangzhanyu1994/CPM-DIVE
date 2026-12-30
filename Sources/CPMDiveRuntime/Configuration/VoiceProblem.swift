@@ -22,6 +22,8 @@ public enum VoiceProblem: Error, Hashable, Sendable {
     case appleModelDownloadFailed(String)
     /// The local Parakeet model is not downloaded or not ready.
     case parakeetNotReady
+    /// The local Parakeet model does not support this speech language (BCP-47, for example `zh-CN`).
+    case parakeetLanguageUnsupported(String)
     /// The chosen cloud provider has no key (or it could not be read). The provider's display name.
     case providerKeyMissing(String)
     /// The chosen cloud provider is switched off in Provedores. The provider's display name.
@@ -44,6 +46,7 @@ public enum VoiceProblem: Error, Hashable, Sendable {
         case let .appleModelNotDownloaded(locale): "apple-model-not-downloaded:\(locale)"
         case let .appleModelDownloadFailed(locale): "apple-model-download-failed:\(locale)"
         case .parakeetNotReady: "parakeet-not-ready"
+        case let .parakeetLanguageUnsupported(locale): "parakeet-language-unsupported:\(locale)"
         case .providerKeyMissing: "provider-key-missing"
         case .providerDisabled: "provider-disabled"
         case .preparationFailed: "preparation-failed"
@@ -98,6 +101,11 @@ public enum VoiceProblem: Error, Hashable, Sendable {
             return portuguese
                 ? "O modelo Parakeet não está pronto neste Mac. Baixe-o em Ajustes ou escolha outra voz."
                 : "The Parakeet model is not ready on this Mac. Download it in Settings or pick another voice."
+        case let .parakeetLanguageUnsupported(language):
+            if locale == .zhHans { return "Parakeet 暂不支持 \(language)，请在设置中选择 Apple 语音或更换语音语言。" }
+            return portuguese
+                ? "O Parakeet não oferece \(language). Escolha a voz da Apple ou outro idioma em Ajustes."
+                : "Parakeet does not support \(language). Pick the Apple voice or another language in Settings."
         case let .providerKeyMissing(provider):
             if locale == .zhHans { return "缺少 \(provider) 的密钥，请在“设置”中的“服务商”里添加。" }
             return portuguese

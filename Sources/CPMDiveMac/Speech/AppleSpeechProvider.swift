@@ -38,10 +38,15 @@ public final class AppleSpeechProvider: SpeechToTextProvider, SpeechPrewarming, 
         supportedLocaleIdentifiers
     }
 
+    /// Whether this provider allows recognition for `locale` (BCP-47 or Speech identifier).
+    public func supportsLocale(_ locale: String) -> Bool {
+        supportedLocaleIdentifiers.contains(AppleSpeechLocales.normalized(locale))
+    }
+
     /// Creates a recognition session for a locale and input format.
     public func makeSession(locale: String, format: AudioFormat) async throws -> any SpeechToTextSession {
         let normalized = AppleSpeechLocales.normalized(locale)
-        guard supportedLocaleIdentifiers.contains(normalized) else {
+        guard supportsLocale(normalized) else {
             throw CPMDiveError.unsupported("Locale \(locale) is not supported by AppleSpeechProvider; supported: \(supportedLocaleIdentifiers.joined(separator: ", "))")
         }
         guard #available(macOS 26, *) else {
@@ -56,7 +61,7 @@ public final class AppleSpeechProvider: SpeechToTextProvider, SpeechPrewarming, 
     public func prepareForListening(locale: String) async {
         guard #available(macOS 26, *) else { return }
         let normalized = AppleSpeechLocales.normalized(locale)
-        guard supportedLocaleIdentifiers.contains(normalized) else { return }
+        guard supportsLocale(normalized) else { return }
         await Self.prewarm(locale: Locale(identifier: AppleSpeechLocales.speechIdentifier(forBCP47: normalized)))
     }
 
@@ -148,6 +153,7 @@ extension AppleSpeechProvider {
     /// Language and model state of the system recognizer for a locale.
     public static func readiness(forBCP47 locale: String) async -> AppleSpeechReadiness {
         guard #available(macOS 26, *) else { return .requiresNewerMacOS }
+        guard AppleSpeechLocales.isSupported(locale) else { return .languageUnsupported }
         switch await assetStatus(forBCP47: locale) {
         case .installed: return .ready
         case .needsDownload: return .needsDownload

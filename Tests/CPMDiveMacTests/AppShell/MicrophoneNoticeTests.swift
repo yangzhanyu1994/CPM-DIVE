@@ -112,6 +112,34 @@ struct MicrophoneNoticeTests {
         #expect(f.model.announcement == appText("O microfone não respondeu. Tente de novo.", "The microphone didn't respond. Try again."))
         f.controller.cancel()
     }
+
+    @Test func unsupportedLanguageErrorIsNotMisreportedAsMicrophoneFailure() async {
+        let model = InvocationPanelModel()
+        let voice = OpeningMicrophone(hanging: 0, startError: CPMDiveError.unsupported("Locale zh-CN is not supported"))
+        let controller = InvocationPanelController(
+            model: model, voice: voice, coordinator: IdleCoordinator(),
+            idleTimeout: UnexercisedClocks.idleTimeout, failureHold: .seconds(30),
+            present: {}, dismiss: {}, announce: { _ in })
+        controller.open(hold: true)
+        await waitWhile { model.phase != .failed }
+        #expect(model.announcement == InvocationPanelController.unsupportedSpeechMessage())
+        #expect(model.announcement != MicrophoneCircumstances.genericFailure)
+        controller.cancel()
+    }
+
+    @Test func voiceProblemErrorIsSurfacedDirectlyWithoutMicrophoneCircumstances() async {
+        let problem = VoiceProblem.parakeetLanguageUnsupported("zh-CN")
+        let model = InvocationPanelModel()
+        let voice = OpeningMicrophone(hanging: 0, startError: problem)
+        let controller = InvocationPanelController(
+            model: model, voice: voice, coordinator: IdleCoordinator(),
+            idleTimeout: UnexercisedClocks.idleTimeout, failureHold: .seconds(30),
+            present: {}, dismiss: {}, announce: { _ in })
+        controller.open(hold: true)
+        await waitWhile { model.phase != .failed }
+        #expect(model.announcement == problem.message())
+        controller.cancel()
+    }
 }
 
 /// The limits pass when the test says so, cancelled or not: a cancelled wait that still ends must do no harm.
@@ -136,14 +164,19 @@ private actor OpeningMicrophone: InvocationVoiceControlling {
     private(set) var starts = 0
     private(set) var stops = 0
     private let hanging: Int
+    private let startError: (any Error)?
     private var opening: [CheckedContinuation<Void, Never>] = []
     private var checkIsHeld = false
     private var check: CheckedContinuation<Bool, Never>?
 
-    init(hanging: Int) { self.hanging = hanging }
+    init(hanging: Int, startError: (any Error)? = nil) {
+        self.hanging = hanging
+        self.startError = startError
+    }
 
     func startListening(locale: String, format: AudioFormat) async throws {
         starts += 1
+        if let startError { throw startError }
         if starts <= hanging { await withCheckedContinuation { opening.append($0) } }
     }
 

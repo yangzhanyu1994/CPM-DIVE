@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import CPMDiveCore
 import CPMDiveProviders
+import CPMDiveRuntime
 
 /// What a press that did not become speech left of the voice model (logged as `voice model not needed … action=`).
 public enum ParakeetListeningRelease: String, Sendable {
@@ -49,7 +50,7 @@ public final class ParakeetSpeechToTextProvider: SpeechToTextProvider, SpeechPre
     }
 
     /// The languages the model was trained on; it tells them apart by itself.
-    static let locales = ["pt-BR", "en-US", "de-DE", "fr-FR", "es-ES", "it-IT", "ru-RU", "uk-UA", "hr-HR", "sl-SI", "lv-LV", "lt-LT", "et-EE", "fi-FI", "sv-SE", "da-DK", "nl-NL", "pl-PL", "cs-CZ", "sk-SK", "hu-HU", "ro-RO", "bg-BG", "el-GR", "mt-MT"]
+    static let locales = SpeechRecommendation.parakeetSupportedLocales
 
     public func supportedLocales() async -> [String] { Self.locales }
 
@@ -110,8 +111,7 @@ public final class ParakeetSpeechToTextProvider: SpeechToTextProvider, SpeechPre
         guard await modelManager.state == .ready else {
             throw CPMDiveError.providerUnavailable("Download Parakeet Ultra explicitly before using it")
         }
-        let supported = await supportedLocales()
-        guard supported.contains(locale) || supported.contains(where: { $0.prefix(2) == locale.prefix(2) }) else {
+        guard SpeechRecommendation.parakeetSupports(locale: locale) else {
             throw CPMDiveError.unsupported("Locale \(locale) is not supported by Parakeet Ultra")
         }
         return ParakeetSpeechSession(locale: locale, format: format, providerID: rawID, inference: inference,

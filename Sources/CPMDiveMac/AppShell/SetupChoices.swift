@@ -82,7 +82,11 @@ struct VoiceChoices: View {
                                  use: { model.perform { try await model.choose(.parakeetLocal) } }, remove: control.remove)
                         .disabled(!option.isAvailableNow || control.pendingRemoval)
                         .task { await control.observe() }
-                    if !option.isAvailableNow { Text(appText("Requer um Mac com Apple Silicon e Neural Engine.", "Requires a Mac with Apple silicon and the Neural Engine.", chinese: "需要配备神经网络引擎的 Apple 芯片 Mac。")).font(.caption) }
+                    if !option.isAvailableNow {
+                        Text(option.note ?? appText("Requer um Mac com Apple Silicon e Neural Engine.", "Requires a Mac with Apple silicon and the Neural Engine.", chinese: "需要配备神经网络引擎的 Apple 芯片 Mac。")).font(.caption)
+                    } else if !SpeechRecommendation.parakeetSupports(locale: model.currentVoiceLanguage), let note = option.note {
+                        Text(note).font(.caption).foregroundStyle(Color.setupSecondary)
+                    }
                     if VoiceAlwaysReadyRow.isVisible(
                         onboarding: onboarding,
                         selectedEngine: model.state.selectedSpeechEngine,
