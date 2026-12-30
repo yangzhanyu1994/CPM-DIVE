@@ -384,8 +384,12 @@ struct ParakeetOnboardingTests {
         #expect(parakeet?.isRecommended == false)
         #expect(parakeet?.badge == nil)
         #expect(parakeet?.note?.contains("Parakeet") == true)
+        #expect(parakeet?.note?.contains("630 MB") == true)
+        #expect(parakeet?.note?.contains("不支持中文") == true)
         #expect(rec.reason.contains("Apple"))
         #expect(rec.reason.contains("Parakeet"))
+        #expect(rec.reason.contains("630 MB"))
+        #expect(rec.reason.contains("不支持中文"))
     }
 
     @Test func chineseMacOS15With16GBRecommendsCloudOverParakeet() {
@@ -397,6 +401,8 @@ struct ParakeetOnboardingTests {
         #expect(rec.options.first { $0.option == .appleSpeech }?.isAvailableNow == false)
         #expect(rec.options.first { $0.option == .parakeetLocal }?.isRecommended == false)
         #expect(rec.reason.contains("Parakeet"))
+        #expect(rec.reason.contains("630 MB"))
+        #expect(rec.reason.contains("不支持中文"))
     }
 
     @Test func explicitSpeechLocaleControlsParakeetRecommendation() {

@@ -21,6 +21,8 @@ struct ParakeetCard: View {
     let preparing: Bool
     let settings: Bool
     let selected: Bool
+    /// Shown inside the card when Parakeet does not support the active speech language (e.g. Chinese).
+    var languageNote: String? = nil
     let download: () -> Void
     let cancel: () -> Void
     let use: () -> Void
@@ -34,7 +36,10 @@ struct ParakeetCard: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).font(.headline).accessibilityLabel([title, badge].compactMap { $0 }.joined(separator: ", "))
-                if appleVoice, !preparing {
+                if let languageNote, !preparing {
+                    Text(languageNote).font(.callout.weight(.medium)).foregroundStyle(Color.setupAccent)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if appleVoice, !preparing {
                     Text(OnboardingStrings.bothVoicesBenefit(locale: locale)).font(.callout).foregroundStyle(Color.setupSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }

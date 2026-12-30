@@ -323,9 +323,9 @@ public enum OnboardingStrings: Sendable {
                 : "The Apple voice requires macOS 26+. Your \(chip) (\(roundedGB) GB) runs Parakeet locally on the Neural Engine, with no API key."
         case .appleSpeech:
             if supportsParakeet && !parakeetSupportsLanguage {
-                return locale == .zhHans ? "macOS \(osVersion.major).\(osVersion.minor) 内置 Apple 语音，支持当前语言且无需密钥。Parakeet 暂不支持当前语言。" : locale == .ptBR
-                    ? "Seu macOS \(osVersion.major).\(osVersion.minor) já traz a voz da Apple para o idioma atual, sem chave. O Parakeet ainda não oferece esse idioma."
-                    : "macOS \(osVersion.major).\(osVersion.minor) includes the Apple voice for the current language, with no key. Parakeet does not support this language yet."
+                return locale == .zhHans ? "macOS \(osVersion.major).\(osVersion.minor) 内置 Apple 语音，支持当前语言且无需密钥。Parakeet 本地模型（约 630 MB）不支持中文，不首推。" : locale == .ptBR
+                    ? "Seu macOS \(osVersion.major).\(osVersion.minor) já traz a voz da Apple para o idioma atual, sem chave. O Parakeet (~630 MB) não oferece esse idioma."
+                    : "macOS \(osVersion.major).\(osVersion.minor) includes the Apple voice for the current language, with no key. Parakeet (~630 MB) does not support this language."
             }
             if supportsParakeet {
                 return locale == .zhHans ? "这台 Mac 运行 macOS \(osVersion.major).\(osVersion.minor)，内存为 \(roundedGB) GB。内置的 Apple 语音占用内存较少。" : locale == .ptBR
@@ -342,9 +342,9 @@ public enum OnboardingStrings: Sendable {
                 : "macOS \(osVersion.major).\(osVersion.minor) includes the Apple voice, with no key. Parakeet requires at least 8 GB of memory."
         case .cloudBYOK:
             if supportsParakeet && !parakeetSupportsLanguage {
-                return locale == .zhHans ? "Apple 语音需要 macOS 26 或更高版本，Parakeet 暂不支持当前语言。建议使用自备密钥的云端服务。" : locale == .ptBR
-                    ? "A voz da Apple exige macOS 26+ e o Parakeet ainda não oferece o idioma atual. Por enquanto, recomendamos nuvem com sua própria chave."
-                    : "The Apple voice requires macOS 26+ and Parakeet does not support the current language yet. For now, cloud with your own key is recommended."
+                return locale == .zhHans ? "Apple 语音需要 macOS 26 或更高版本，Parakeet 本地模型（约 630 MB）不支持中文。建议首选自备密钥的云端服务。" : locale == .ptBR
+                    ? "A voz da Apple exige macOS 26+ e o Parakeet (~630 MB) não oferece o idioma atual. Recomendamos nuvem com sua própria chave."
+                    : "The Apple voice requires macOS 26+ and Parakeet (~630 MB) does not support the current language. Cloud with your own key is recommended."
             }
             if !isAppleSiliconWithANE {
                 return locale == .zhHans ? "Apple 语音需要 macOS 26 或更高版本，Parakeet 需要配备神经网络引擎的 Apple 芯片。建议使用自备密钥的云端服务。" : locale == .ptBR
@@ -378,9 +378,9 @@ public enum OnboardingStrings: Sendable {
                 : "Requires at least 8 GB of memory (this Mac has \(roundedGB) GB)."
         }
         guard supportsLanguage else {
-            return locale == .zhHans ? "Parakeet 仅支持英语和欧洲语言，暂不支持当前语言。如需中文语音识别，请使用 Apple 语音或云端服务。" : locale == .ptBR
-                ? "O Parakeet reconhece inglês e idiomas europeus e ainda não oferece o idioma atual."
-                : "Parakeet recognizes English and European languages and does not support the current language yet."
+            return locale == .zhHans ? "Parakeet 本地模型（约 630 MB）仅支持英语和欧洲语言，不支持中文。中文请优先使用 Apple 语音或云端（自备密钥）。" : locale == .ptBR
+                ? "O modelo Parakeet (~630 MB) reconhece apenas inglês e idiomas europeus e não oferece o idioma atual. Prefira a voz da Apple ou nuvem."
+                : "The Parakeet model (~630 MB) supports English and European languages only and does not support the current language. Prefer Apple voice or Cloud."
         }
         let sizeSuffix: String
         if let formattedInstalledSize {

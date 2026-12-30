@@ -69,23 +69,30 @@ struct VoiceChoices: View {
             if onboarding {
                 MicrophonePreview(active: active && !model.busy, granted: model.state.permissionStatuses[.microphone] == .granted)
             }
-            if !onboarding { Text(recommendation.hardwareSummary).font(.callout).foregroundStyle(Color.setupSecondary) }
+            if !onboarding {
+                Text(recommendation.hardwareSummary).font(.callout).foregroundStyle(Color.setupSecondary)
+                if !SpeechRecommendation.parakeetSupports(locale: model.currentVoiceLanguage) {
+                    Text(recommendation.reason).font(.callout).foregroundStyle(Color.setupSecondary)
+                }
+            }
             ForEach(recommendation.options, id: \.option) { option in
                 let selected = model.state.selectedSpeechEngine == option.option && !model.state.skippedSteps.contains(.voice)
                 if option.option == .parakeetLocal {
                     let control = model.parakeet
                     let appleVoice = recommendation.options.contains { $0.option == .appleSpeech && $0.isAvailableNow }
+                    let parakeetLanguageNote = option.isAvailableNow && !SpeechRecommendation.parakeetSupports(locale: model.currentVoiceLanguage)
+                        ? option.note
+                        : nil
                     ParakeetCard(title: option.title, badge: option.badge, appleVoice: appleVoice, locale: model.state.locale,
                                  status: control.status, attribution: control.service.attribution, size: control.service.size,
                                  preparing: control.preparing, settings: !onboarding, selected: selected,
+                                 languageNote: parakeetLanguageNote,
                                  download: control.download, cancel: control.preparing ? control.cancelPreparation : control.cancel,
                                  use: { model.perform { try await model.choose(.parakeetLocal) } }, remove: control.remove)
                         .disabled(!option.isAvailableNow || control.pendingRemoval)
                         .task { await control.observe() }
                     if !option.isAvailableNow {
                         Text(option.note ?? appText("Requer um Mac com Apple Silicon e Neural Engine.", "Requires a Mac with Apple silicon and the Neural Engine.", chinese: "需要配备神经网络引擎的 Apple 芯片 Mac。")).font(.caption)
-                    } else if !SpeechRecommendation.parakeetSupports(locale: model.currentVoiceLanguage), let note = option.note {
-                        Text(note).font(.caption).foregroundStyle(Color.setupSecondary)
                     }
                     if VoiceAlwaysReadyRow.isVisible(
                         onboarding: onboarding,
