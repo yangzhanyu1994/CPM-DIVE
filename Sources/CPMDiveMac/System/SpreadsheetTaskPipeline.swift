@@ -118,22 +118,31 @@ public enum SpreadsheetTaskPipeline: Sendable {
         guard currentSession(now: now) != nil else { return false }
         let unrelatedApps = [
             "打开浏览器", "打开chrome", "打开safari", "打开访达", "打开计算器", "打开微信", "打开备忘录",
+            "打开设置", "系统设置", "发微信", "发消息", "发邮件", "写邮件", "记到备忘录", "存到备忘录",
             "查一下天气", "查天气", "搜一下", "搜索", "显示桌面", "桌面有什么",
+            "调高音量", "调低音量", "静音", "音量", "亮度", "截图", "截屏", "锁屏", "关机", "重启",
+            "播放", "暂停音乐", "下一首", "上一首",
         ]
         if unrelatedApps.contains(where: { lower.contains($0) }) { return false }
 
         let editSignals = [
             "框线", "边框", "外框", "内框", "表头", "单元格", "合并", "居中", "左对齐", "右对齐",
-            "加粗", "斜体", "底色", "背景色", "标红", "标黄", "标绿", "标蓝", "改颜色", "字体", "字号",
+            "加粗", "斜体", "底色", "背景色", "背景", "标红", "标黄", "标绿", "标蓝", "高亮", "突出",
+            "改颜色", "颜色", "配色", "字体", "字号", "美化", "排版",
             "列宽", "行高", "公式", "合计", "汇总", "求和", "总计", "平均", "筛选", "冻结",
             "工作表", "sheet", "加一列", "加一行", "添一列", "添一行", "增加一列", "增加一行",
+            "加两列", "加两行", "加几列", "加几行", "一列", "一行", "两列", "两行",
             "删一列", "删一行", "去掉一列", "去掉一行", "表格", "这列", "这行", "第一列", "第二列", "第三列",
             "第一行", "第二行", "第三行", "最后一行", "最后一列", "千分位", "百分比", "货币", "人民币",
+            "周六", "周日", "周末", "星期六", "星期日", "星期", "班次", "排班", "休息",
+            "人名", "姓名", "名字", "备注", "序号", "数据", "内容", "刚才", "这张表", "这个表", "当前表", "原表",
             "border", "header", "formula", "merge", "bold", "column", "row", "sheet",
         ]
         let editVerbs = [
             "加", "改", "换", "设", "调", "删", "去", "补", "填", "合并", "居中", "加粗", "冻结", "筛选",
-            "标", "变", "更新", "修改", "加上", "添加", "增加", "设置", "调整", "add", "set", "change", "update", "bold", "merge",
+            "标", "变", "更新", "修改", "加上", "添加", "增加", "补充", "补上", "再加", "多加",
+            "设置", "调整", "美化", "优化", "高亮", "突出", "涂", "放进", "写进", "把",
+            "add", "set", "change", "update", "bold", "merge", "highlight", "rename",
         ]
         if editSignals.contains(where: { lower.contains($0) }),
            editVerbs.contains(where: { lower.contains($0) }) {
@@ -264,25 +273,44 @@ public enum SpreadsheetTaskPipeline: Sendable {
 
     /// 区分“在现有活跃表上继续改”还是“另起一张全新表格”。
     static func shouldTreatAsIncrementalEdit(request: String, active: ActiveSession?) -> Bool {
-        guard active != nil else { return false }
+        guard let active else { return false }
         let lower = request.lowercased()
-        let freshNewCues = ["新建一个", "重新做一个", "另建一个", "再做一个新", "新做一张", "建一张新", "create a new", "make a new"]
+        let freshNewCues = [
+            "新建一个", "重新做一个", "另建一个", "另做一张", "再做一个新", "新做一张", "建一张新",
+            "做个新的", "做一张新的", "重开一个", "create a new", "make a new", "brand new",
+        ]
         if freshNewCues.contains(where: { lower.contains($0) }) {
             return false
         }
-        let editSignals = [
-            "框线", "边框", "外框", "表头", "单元格", "合并", "居中", "对齐", "加粗", "底色", "背景色",
-            "标红", "标黄", "颜色", "字体", "字号", "列宽", "行高", "公式", "合计", "汇总", "求和",
-            "筛选", "冻结", "工作表", "sheet", "加一列", "加一行", "删一列", "删一行", "改成", "改为",
-            "加上", "调整", "修改", "这列", "这行", "刚才那个表", "这个表", "当前表",
-        ]
-        if editSignals.contains(where: { lower.contains($0) }) {
-            // 若用户明确说“打开WPS做一个XX表”（而非“给表格加上框线”），优先视为新表。
-            let explicitBrandNew = (lower.contains("打开wps") || lower.contains("用wps"))
-                && (lower.contains("做一个") || lower.contains("做个") || lower.contains("建一个") || lower.contains("新建"))
-            return !explicitBrandNew
+        // 若用户明确说“打开WPS做一个XX表”（且不包含“把/原表/刚才/加上/添加/修改”等增量语境），优先视为新表。
+        let explicitCreateBrandNew =
+            (lower.contains("打开wps") || lower.contains("用wps") || lower.contains("帮我做个") || lower.contains("帮我做一个"))
+            && (lower.contains("做一个") || lower.contains("做个") || lower.contains("建一个") || lower.contains("新建"))
+            && !["刚才", "原表", "这个表", "这张表", "当前表", "基础上", "加上", "添加", "补充", "改成", "改为", "修改"].contains(where: { lower.contains($0) })
+        if explicitCreateBrandNew {
+            // 若新表主题明显不同于当前活跃表标题（如从排班表切到销售表），视为全新表格。
+            let currentTitle = active.baseName.lowercased()
+            let themeKeywords = ["排班", "销售", "预算", "工资", "考勤", "财务", "成本", "成绩", "报价", "日程", "对账", "支出", "收入", "进度", "花名册"]
+            let currentThemes = themeKeywords.filter { currentTitle.contains($0) }
+            let requestThemes = themeKeywords.filter { lower.contains($0) }
+            if !requestThemes.isEmpty, currentThemes.isEmpty || requestThemes.allSatisfy({ !currentThemes.contains($0) }) {
+                return false
+            }
+            if requestThemes.isEmpty {
+                return false
+            }
         }
-        return false
+        let editSignals = [
+            "框线", "边框", "外框", "表头", "单元格", "合并", "居中", "对齐", "加粗", "底色", "背景色", "背景",
+            "标红", "标黄", "标绿", "标蓝", "高亮", "突出", "颜色", "配色", "字体", "字号", "美化", "排版",
+            "列宽", "行高", "公式", "合计", "汇总", "求和", "筛选", "冻结", "工作表", "sheet",
+            "加一列", "加一行", "加两列", "加两行", "添一列", "添一行", "增加一列", "增加一行",
+            "删一列", "删一行", "去掉一列", "去掉一行",
+            "改成", "改为", "换成", "改回", "加上", "添加", "增加", "补充", "补上", "再加", "多加",
+            "调整", "修改", "更新", "这列", "这行", "刚才", "这个表", "这张表", "当前表", "原表",
+            "周六", "周日", "周末", "星期六", "星期日", "备注", "序号", "人名", "姓名", "名字", "休息",
+        ]
+        return editSignals.contains(where: { lower.contains($0) })
     }
 
     private static func resolvePreferredAppBundleID(request: String, previous: String?) -> String? {
@@ -377,6 +405,8 @@ public enum SpreadsheetTaskPipeline: Sendable {
         }
 
         Rules:
+        - Output COMPACT single-line minified JSON (no indentation/pretty-printing) so large edits never truncate.
+        - Keep styleRules compact: MERGE cells into rectangular ranges (e.g. "A2:H2", "G3:H10"), MAX 10 styleRules per sheet, NEVER emit one styleRule per cell, and OMIT null/default fields.
         - Always produce real usable data & formulas (English uppercase Excel formulas starting with "=", e.g. "=SUM(B2:B6)", "=AVERAGE(C2:C6)", "=B2*C2"). Never write pseudo-formulas.
         - Unless the user explicitly asks for no borders, always set "defaultGridBorder": "thin" so every cell has crisp visible grid borders in WPS/Excel; use "outerBorderStyle": "medium" for clean report framing when appropriate.
         - If row 1 is a merged title banner (e.g. merges ["A1:E1"]), put column headers on row 2 and set "headerRowIndex": 2, and style row 1 with larger bold font (14–16pt).
@@ -384,7 +414,7 @@ public enum SpreadsheetTaskPipeline: Sendable {
         - For money/amount columns use numberFormat "#,##0.00" or "¥#,##0.00"; for percentages use "0.0%".
         - Valid border styles: "none", "thin", "medium", "thick", "dashed", "dotted", "double".
         - Valid alignments: horizontalAlign ("left"|"center"|"right"), verticalAlign ("top"|"center"|"bottom").
-        - When EXISTING_WORKBOOK_JSON is provided, preserve all untouched sheets, rows, formulas, and styles, and apply ONLY the user's requested edits cleanly.
+        - When EXISTING_WORKBOOK_JSON is provided, PRESERVE all existing names, rows, formulas, and untouched sheets verbatim — apply ONLY the user's requested incremental edits cleanly.
         """
 
         let userPrompt: String
@@ -429,10 +459,43 @@ public enum SpreadsheetTaskPipeline: Sendable {
                 return parsed
             }
             let parseDiag = diagnoseJSONFailure(attempt.text)
+            let reason = attempt.failureReason ?? parseDiag
             ShortcutTrace.log(
-                "spreadsheet-pipeline plan retry provider=\(candidate.id.rawValue) attempt=\(idx + 1)/\(candidates.count) reason=\(attempt.failureReason ?? parseDiag) rawChars=\(attempt.text.count)",
+                "spreadsheet-pipeline plan retry provider=\(candidate.id.rawValue) attempt=\(idx + 1)/\(candidates.count) reason=\(reason) rawChars=\(attempt.text.count)",
                 level: .warning
             )
+            // 若模型因样式展开过长导致 JSON 截断，立即以极简合并规则向同一模型补跑 1 次，避免跌回低效 GUI 盲点。
+            if reason == "json_truncated", !Task.isCancelled {
+                let compactRetryPrompt = """
+                \(userPrompt)
+
+                CRITICAL: Your previous JSON output was truncated because it was too verbose.
+                Regenerate STRICT MINIFIED single-line JSON with NO whitespace indentation, at most 6 merged-range styleRules per sheet (never per-cell rules), and omit all null/default fields.
+                """
+                let retryReq = GenerationRequest(
+                    messages: [
+                        ChatMessage(role: .system, content: [.text(system)]),
+                        ChatMessage(role: .user, content: [.text(compactRetryPrompt)]),
+                    ],
+                    maxOutputTokens: 8_192,
+                    temperature: 0.1,
+                    reasoningEffort: isDeepSeek ? "none" : nil
+                )
+                let retryAttempt = await collectTextWithFirstByteTimeout(
+                    generator: candidate,
+                    request: retryReq,
+                    firstTextTimeout: .seconds(12),
+                    totalTimeout: .seconds(30)
+                )
+                if let parsed = parseWorkbookSpec(retryAttempt.text), !parsed.sheets.isEmpty {
+                    ShortcutTrace.log("spreadsheet-pipeline plan ok-compact-retry provider=\(candidate.id.rawValue) rawChars=\(retryAttempt.text.count) sheets=\(parsed.sheets.count)")
+                    return parsed
+                }
+                ShortcutTrace.log(
+                    "spreadsheet-pipeline plan compact-retry failed provider=\(candidate.id.rawValue) reason=\(retryAttempt.failureReason ?? diagnoseJSONFailure(retryAttempt.text)) rawChars=\(retryAttempt.text.count)",
+                    level: .warning
+                )
+            }
         }
         return nil
     }

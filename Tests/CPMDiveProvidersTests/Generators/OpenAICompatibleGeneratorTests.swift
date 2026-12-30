@@ -568,3 +568,23 @@ func deepSeekImageAndEffortWireFormat(effort: String) throws {
         _ = try OpenAICompatibleGenerator.makeHTTPRequest(for: request, configuration: config)
     }
 }
+
+@Test func deepSeekTurnsThinkingOffWhenRequestSetsThinkingOff() throws {
+    let config = OpenAICompatibleGenerator.Configuration(
+        baseURL: try #require(URL(string: "https://api.deepseek.com")),
+        model: DeepSeekModels.flash,
+        reasoningEffort: "low"
+    )
+    let generator = OpenAICompatibleGenerator(configuration: config)
+    #expect(generator.canTurnThinkingOff == true)
+
+    let request = RichGenerationRequest(base: GenerationRequest(
+        messages: [ChatMessage(role: .user, content: [.text("click @e1")])],
+        thinking: .off
+    ))
+    let wire = try OpenAICompatibleGenerator.makeHTTPRequest(for: request, configuration: config)
+    let data = try #require(wire.body)
+    let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    #expect((json["thinking"] as? [String: String])?["type"] == "disabled")
+    #expect(json["reasoning_effort"] == nil)
+}

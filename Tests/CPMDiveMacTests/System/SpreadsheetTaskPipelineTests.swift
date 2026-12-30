@@ -364,4 +364,96 @@ struct SpreadsheetTaskPipelineTests {
         #expect(sentReq?.reasoningEffort == nil)
         #expect((sentReq?.maxOutputTokens ?? 0) >= 8_192)
     }
+
+    @Test func retriesCompactJSONOnTruncationAndPreservesActiveRosterAcrossNaturalFollowUpEdits() async throws {
+        SpreadsheetTaskPipeline.resetSessionForTesting()
+        defer { SpreadsheetTaskPipeline.resetSessionForTesting() }
+
+        let activeSpec = SpreadsheetWorkbookSpec(
+            title: "五人三班排班表",
+            summary: "5人周一至周五排班",
+            sheets: [
+                SpreadsheetSheetSpec(
+                    name: "排班表",
+                    rows: [
+                        [.string("姓名"), .string("周一"), .string("周二")],
+                        [.string("张三"), .string("早班"), .string("中班")],
+                    ]
+                )
+            ]
+        )
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cpmdive-sheet-retry-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let v1URL = tempDir.appendingPathComponent("五人三班排班表.xlsx")
+        SpreadsheetTaskPipeline.setActiveSessionForTesting(
+            SpreadsheetTaskPipeline.ActiveSession(
+                baseName: "五人三班排班表",
+                fileURL: v1URL,
+                spec: activeSpec,
+                revision: 1,
+                updatedAt: Date(),
+                preferredAppBundleID: nil
+            )
+        )
+
+        // 自然口语增量改表必须命中且走增量修改，绝不另起新表；日常非表格指令绝不误拦。
+        #expect(SpreadsheetTaskPipeline.matches("给排班表添加周六日"))
+        #expect(SpreadsheetTaskPipeline.matches("把张三名字改成王小明"))
+        #expect(SpreadsheetTaskPipeline.matches("把休息两个字标红"))
+        #expect(!SpreadsheetTaskPipeline.matches("调高音量"))
+        #expect(!SpreadsheetTaskPipeline.matches("帮我发微信给张三"))
+
+        let active = SpreadsheetTaskPipeline.currentSession()
+        #expect(SpreadsheetTaskPipeline.shouldTreatAsIncrementalEdit(request: "给排班表添加周六日", active: active))
+        #expect(SpreadsheetTaskPipeline.shouldTreatAsIncrementalEdit(request: "把张三名字改成王小明", active: active))
+        #expect(!SpreadsheetTaskPipeline.shouldTreatAsIncrementalEdit(request: "帮我做个一周水果销售表", active: active))
+
+        // 首次输出被截断（json_truncated），管线应向同一模型自动发起紧凑重试并成功产出 _v2.xlsx。
+        struct TruncateThenSucceedGenerator: GeneratorProvider {
+            let id = ProviderID(rawValue: "deepseek")
+            let kind = ProviderKind.generator
+            let displayName = "DeepSeek"
+            let capabilities: Set<Capability> = []
+            let calls = OSAllocatedUnfairLock<Int>(initialState: 0)
+            func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                let n = calls.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                let text: String = if n == 1 {
+                    #"{"title":"五人三班排班表","sheets":[{"name":"排班表","rows":[["姓名","周一","周六"]"#
+                } else {
+                    #"{"title":"五人三班排班表","summary":"已补周六日","sheets":[{"name":"排班表","rows":[["姓名","周一","周六","周日"],["张三","早班","早班","休息"]],"defaultGridBorder":"thin"}]}"#
+                }
+                return AsyncThrowingStream { continuation in
+                    continuation.yield(.textDelta(text))
+                    continuation.finish()
+                }
+            }
+        }
+        actor SilentOverlay: Overlay {
+            func show(state: AgentState, detail: String?) async {}
+            func highlight(_ rect: Rect, style: HighlightStyle) async {}
+            func showPointerIntent(at point: Point) async {}
+            func requestConfirmation(_ request: ConfirmationRequest) async -> Bool { true }
+            func hide() async {}
+        }
+
+        let gen = TruncateThenSucceedGenerator()
+        let outcome = await SpreadsheetTaskPipeline.run(
+            request: "给排班表添加周六日",
+            generator: gen,
+            overlay: SilentOverlay(),
+            locale: "zh-CN",
+            outputDirectory: tempDir,
+            openFile: { _, _ in true }
+        )
+        #expect(outcome.status == .succeeded)
+        #expect(outcome.revision == 2)
+        #expect(outcome.fileURL?.lastPathComponent == "五人三班排班表_v2.xlsx")
+        #expect(gen.calls.withLock { $0 } == 2)
+    }
 }

@@ -149,6 +149,11 @@ public struct OpenAICompatibleGenerator: GeneratorProvider, Sendable {
     public let kind = ProviderKind.generator
     public var displayName: String { configuration.displayName }
     public var capabilities: Set<Capability> { configuration.capabilities }
+    /// DeepSeek 官方端点支持按请求关闭思考链（`thinking: { type: "disabled" }`），
+    /// 避免普通桌面规划回合吐出上千思考 token 触发首字超时。
+    public var canTurnThinkingOff: Bool {
+        configuration.baseURL.host?.lowercased() == "api.deepseek.com"
+    }
 
     public let configuration: Configuration
     private let transport: any HTTPTransport
@@ -175,7 +180,7 @@ public struct OpenAICompatibleGenerator: GeneratorProvider, Sendable {
                 buildRequest: { try Self.makeHTTPRequest(for: richRequest, configuration: config) },
                 transport: transport,
                 initialModel: request.modelOverride ?? config.model,
-                reasoningEffort: request.reasoningEffort ?? config.reasoningEffort,
+                reasoningEffort: Self.effectiveReasoningEffort(for: request, configuration: config),
                 processEvent: { sseEvent, state in
                     try Self.processSSEEvent(sseEvent, state: &state, includeToolCalls: false)
                         .mapToGenerationEvents()
@@ -198,7 +203,7 @@ public struct OpenAICompatibleGenerator: GeneratorProvider, Sendable {
                 buildRequest: { try Self.makeHTTPRequest(for: request, configuration: config) },
                 transport: transport,
                 initialModel: request.base.modelOverride ?? config.model,
-                reasoningEffort: request.base.reasoningEffort ?? config.reasoningEffort,
+                reasoningEffort: Self.effectiveReasoningEffort(for: request.base, configuration: config),
                 processEvent: { sseEvent, state in
                     try Self.processSSEEvent(sseEvent, state: &state, includeToolCalls: true)
                 },
@@ -242,6 +247,16 @@ public struct OpenAICompatibleGenerator: GeneratorProvider, Sendable {
             if request.base.reasoningEffort == nil { attempt.reasoningEffort = effort }
             return stream(attempt)
         }
+    }
+
+    private static func effectiveReasoningEffort(
+        for base: GenerationRequest,
+        configuration: Configuration
+    ) -> String? {
+        if base.thinking == .off, configuration.baseURL.host?.lowercased() == "api.deepseek.com" {
+            return "none"
+        }
+        return base.reasoningEffort ?? configuration.reasoningEffort
     }
 
     /// Builds the portable `HTTPRequest` for Chat Completions streaming.
@@ -296,8 +311,8 @@ public struct OpenAICompatibleGenerator: GeneratorProvider, Sendable {
         if let temperature = base.temperature {
             payload["temperature"] = temperature
         }
-        if let reasoningEffort = base.reasoningEffort ?? configuration.reasoningEffort, !reasoningEffort.isEmpty {
-            if configuration.baseURL.host == "api.deepseek.com" {
+        if let reasoningEffort = Self.effectiveReasoningEffort(for: base, configuration: configuration), !reasoningEffort.isEmpty {
+            if configuration.baseURL.host?.lowercased() == "api.deepseek.com" {
                 payload["thinking"] = ["type": reasoningEffort == "none" ? "disabled" : "enabled"]
                 if reasoningEffort != "none" { payload["reasoning_effort"] = reasoningEffort }
             } else {
