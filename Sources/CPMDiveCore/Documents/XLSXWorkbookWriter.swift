@@ -643,18 +643,12 @@ public enum XLSXWorkbookWriter: Sendable {
         return SimpleZipArchive.encode(entries: entries)
     }
 
-    /// 将工作簿原子写入目标路径（先写同目录临时文件再原子替换，避免半写损坏）。
+    /// 将工作簿原子写入目标路径（跨 macOS / Linux 便携原子落盘，避免半写损坏）。
     public static func write(_ spec: SpreadsheetWorkbookSpec, to url: URL) throws {
         let data = try encode(spec)
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
-        try data.write(to: tmp, options: .atomic)
-        if FileManager.default.fileExists(atPath: url.path) {
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
-        } else {
-            try FileManager.default.moveItem(at: tmp, to: url)
-        }
+        try data.write(to: url, options: .atomic)
     }
 
     private static func renderWorksheetXML(_ sheet: SpreadsheetSheetSpec, styles: StyleRegistry) -> String {
