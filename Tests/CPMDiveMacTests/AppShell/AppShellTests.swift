@@ -1610,6 +1610,33 @@ struct AppShellTests {
         #expect(fixture.microphone.recordedConfigurations().isEmpty)
     }
 
+    @Test func parakeetRejectsChineseSpeechLanguageBeforeOpeningMicrophone() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = Data("fixture".utf8)
+        let file = ParakeetModelFile(path: "model.bin", size: Int64(data.count),
+                                     sha256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
+        try data.write(to: directory.appendingPathComponent(file.path))
+        let manager = ParakeetModelManager(modelDirectory: directory, files: [file])
+        let fixture = try Fixture(parakeetManager: manager)
+        defer { fixture.clean() }
+        await fixture.model.load()
+        try await fixture.model.next()
+        try await fixture.model.next()
+        try await fixture.model.flow.selectSpeechEngine(.parakeetLocal)
+        try await fixture.model.flow.persist()
+        await fixture.model.load()
+
+        await fixture.model.setSpeechLanguage(.simplifiedChinese)
+        #expect(fixture.model.recommendation?.recommended == .appleSpeech)
+        #expect(fixture.model.notice == VoiceProblem.parakeetLanguageUnsupported("zh-CN").message())
+        await #expect(throws: VoiceProblem.parakeetLanguageUnsupported("zh-CN")) {
+            _ = try await fixture.model.voiceProviders()
+        }
+        #expect(fixture.microphone.recordedConfigurations().isEmpty)
+    }
+
     @Test func choosingAppleSpeechUsesItEvenWhenProvidersFileHasItSwitchedOff() async throws {
         // Seen on 20/12/2026: the person's providers.json had `apple-speech` with `enabled: false`, so choosing the
         // Apple voice built an empty registry and every invocation failed with missingCapability.

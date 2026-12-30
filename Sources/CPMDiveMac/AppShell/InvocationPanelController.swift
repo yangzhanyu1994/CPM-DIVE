@@ -854,6 +854,16 @@ public final class InvocationPanelController {
                 return
             } catch {
                 ShortcutTrace.log("microphone start failed: \(ShortcutTrace.describe(error))", level: .error)
+                if let problem = error as? VoiceProblem {
+                    guard !Task.isCancelled else { return }
+                    self?.failWithoutMicrophone(problem.message())
+                    return
+                }
+                if let diveError = error as? CPMDiveError, case .unsupported = diveError {
+                    guard !Task.isCancelled else { return }
+                    self?.failWithoutMicrophone(Self.unsupportedSpeechMessage())
+                    return
+                }
                 // Only here, after the failure: whether the Mac can say why, off the main thread.
                 let circumstances = await Task.detached { microphoneCircumstances() }.value
                 ShortcutTrace.log(circumstances.logLine, level: .warning)
@@ -962,9 +972,23 @@ public final class InvocationPanelController {
                 guard !Task.isCancelled else { break }
                 ShortcutTrace.log("listening error: \(ShortcutTrace.describe(error))", level: .error)
                 guard self?.isTyping != true else { continue }
-                self?.fail(appText("A escuta foi interrompida por um erro.", "An error interrupted listening.", chinese: "语音监听因错误中断。"))
+                if case .unsupported = error {
+                    self?.fail(Self.unsupportedSpeechMessage())
+                } else {
+                    self?.fail(appText("A escuta foi interrompida por um erro.", "An error interrupted listening.", chinese: "语音监听因错误中断。"))
+                }
             }
         }
+    }
+
+    /// Shown when the speech engine rejects the active language instead of misreporting a microphone failure.
+    static func unsupportedSpeechMessage(preferredLanguages: [String] = Locale.preferredLanguages) -> String {
+        appText(
+            "O idioma atual não é compatível com o reconhecimento local. Troque a voz ou o idioma em Ajustes.",
+            "The current language isn't supported for local recognition. Change the voice or language in Settings.",
+            chinese: "当前语言不支持本地识别，请在设置中切换语音引擎或语言。",
+            preferredLanguages: preferredLanguages
+        )
     }
 
     /// Called by name, the first to speak was this Mac: its sentence and the end of it are nobody's, and the pill goes on

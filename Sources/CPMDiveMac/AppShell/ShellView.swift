@@ -253,6 +253,9 @@ struct ShellView: View {
             }
             if step == .voice, let recommendation = model.recommendation {
                 Text(recommendation.hardwareSummary).font(.callout).foregroundStyle(Color.setupSecondary)
+                if !SpeechRecommendation.parakeetSupports(locale: model.currentVoiceLanguage) {
+                    Text(recommendation.reason).font(.callout).foregroundStyle(Color.setupSecondary)
+                }
             }
             if step == .providers {
                 Text(appText("Provedores de decisão e geração podem receber seu comando, textos e imagens da tela.", "Decision and text providers may receive your command, text, and screen images.", chinese: "决策和文本服务商可能会收到你的指令、文字和屏幕截图。"))

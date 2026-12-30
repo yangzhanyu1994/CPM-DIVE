@@ -157,7 +157,13 @@ public final class HeldAnswer {
     private func fail(_ error: any Error) {
         guard !isOver else { return }
         ShortcutTrace.log("answer: microphone failed: \(ShortcutTrace.describe(error))", level: .error)
-        show(SpokenMessages.answerUnheard())
+        if let problem = error as? VoiceProblem {
+            show(problem.message())
+        } else if let diveError = error as? CPMDiveError, case .unsupported = diveError {
+            show(InvocationPanelController.unsupportedSpeechMessage())
+        } else {
+            show(SpokenMessages.answerUnheard())
+        }
         finish(.taken)
     }
 

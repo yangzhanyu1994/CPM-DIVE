@@ -11,6 +11,8 @@ struct AppleSpeechLocalesTests {
         #expect(AppleSpeechLocales.bcp47Identifier(forSpeech: "pt_BR") == "pt-BR")
         #expect(AppleSpeechLocales.speechIdentifier(forBCP47: "en-US") == "en_US")
         #expect(AppleSpeechLocales.bcp47Identifier(forSpeech: "en_US") == "en-US")
+        #expect(AppleSpeechLocales.speechIdentifier(forBCP47: "zh-CN") == "zh_CN")
+        #expect(AppleSpeechLocales.bcp47Identifier(forSpeech: "zh_CN") == "zh-CN")
     }
 
     @Test("Normalization canonicalizes case")
@@ -18,12 +20,16 @@ struct AppleSpeechLocalesTests {
         #expect(AppleSpeechLocales.normalized("PT_br") == "pt-BR")
         #expect(AppleSpeechLocales.normalized("pt-BR") == "pt-BR")
         #expect(AppleSpeechLocales.normalized("EN-us") == "en-US")
+        #expect(AppleSpeechLocales.normalized("ZH_cn") == "zh-CN")
         #expect(AppleSpeechLocales.normalized("pt") == "pt")
     }
 
-    @Test("Defaults ship pt-BR and en-US")
+    @Test("Defaults include pt-BR, en-US, and CJK locales including zh-CN")
     func defaults() {
-        #expect(AppleSpeechLocales.supported == ["pt-BR", "en-US"])
+        #expect(AppleSpeechLocales.supported == ["pt-BR", "en-US", "zh-CN", "zh-HK", "zh-TW", "ja-JP", "ko-KR"])
+        #expect(AppleSpeechLocales.isSupported("zh-CN"))
+        #expect(AppleSpeechLocales.isSupported("zh_cn"))
+        #expect(!AppleSpeechLocales.isSupported("fr-FR"))
     }
 }
 
@@ -89,11 +95,15 @@ struct PCMDecodingTests {
 
 @Suite("Apple providers without TCC")
 struct AppleSpeechNoTCCTests {
-    @Test("Supported locales are pt-BR and en-US; others are rejected eagerly")
+    @Test("Supported locales match AppleSpeechLocales and others are rejected by both readiness and makeSession")
     @available(macOS 26, *)
     func localeGate() async throws {
         let provider = AppleSpeechProvider()
-        #expect(await provider.supportedLocales() == ["pt-BR", "en-US"])
+        #expect(await provider.supportedLocales() == AppleSpeechLocales.supported)
+        #expect(provider.supportsLocale("zh-CN"))
+        #expect(provider.supportsLocale("zh_cn"))
+        #expect(!provider.supportsLocale("fr-FR"))
+        #expect(await AppleSpeechProvider.readiness(forBCP47: "fr-FR") == .languageUnsupported)
         do {
             _ = try await provider.makeSession(locale: "fr-FR", format: AudioFormat(sampleRate: 16_000, channelCount: 1, encoding: .pcmInt16))
             Issue.record("Expected unsupported locale to throw")

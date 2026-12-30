@@ -21,6 +21,8 @@ struct ParakeetCard: View {
     let preparing: Bool
     let settings: Bool
     let selected: Bool
+    /// Shown inside the card when Parakeet does not support the active speech language (e.g. Chinese).
+    var languageNote: String? = nil
     let download: () -> Void
     let cancel: () -> Void
     let use: () -> Void
@@ -34,7 +36,10 @@ struct ParakeetCard: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).font(.headline).accessibilityLabel([title, badge].compactMap { $0 }.joined(separator: ", "))
-                if appleVoice, !preparing {
+                if let languageNote, !preparing {
+                    Text(languageNote).font(.callout.weight(.medium)).foregroundStyle(Color.setupAccent)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if appleVoice, !preparing {
                     Text(OnboardingStrings.bothVoicesBenefit(locale: locale)).font(.callout).foregroundStyle(Color.setupSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -72,7 +77,7 @@ struct ParakeetCard: View {
         let others = ParakeetSpeechToTextProvider.locales.count - 2
         return appText("Transcrição no Mac · português, inglês e mais \(others) idiomas",
                        "Transcription on your Mac · English, Portuguese, and \(others) more languages",
-                       chinese: "在这台 Mac 上转写 · 中文、英语、葡萄牙语等共 \(others + 2) 种语言")
+                       chinese: "在这台 Mac 上转写 · 英语、葡萄牙语等 \(others + 2) 种欧美语言（不含中文）")
     }
 
     private var firstLoad: some View {

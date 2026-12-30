@@ -8,12 +8,13 @@ struct VoiceProblemTests {
         .permissionMissing(.microphone), .permissionMissing(.speechRecognition), .permissionMissing(.inputMonitoring),
         .appleRequiresNewerMacOS, .appleLanguageUnsupported("pt-BR"),
         .appleModelNotDownloaded("pt-BR"), .appleModelDownloadFailed("pt-BR"),
-        .parakeetNotReady, .providerKeyMissing("OpenAI Speech-to-Text"), .providerDisabled("OpenAI Speech-to-Text"),
+        .parakeetNotReady, .parakeetLanguageUnsupported("zh-CN"),
+        .providerKeyMissing("OpenAI Speech-to-Text"), .providerDisabled("OpenAI Speech-to-Text"),
         .preparationFailed,
     ]
 
     @Test func everyProblemHasItsOwnShortSentenceInBothLanguages() {
-        for languages in [["pt-BR"], ["en-US"]] {
+        for languages in [["pt-BR"], ["en-US"], ["zh-Hans"]] {
             let messages = Self.all.map { $0.message(preferredLanguages: languages) }
             #expect(Set(messages).count == messages.count)
             for message in messages {
@@ -55,6 +56,7 @@ struct VoiceProblemTests {
     @Test func otherErrorsBecomeTheNeutralProblemAndLogReasonsAreFixedTokens() {
         #expect(VoiceProblem.describing(CPMDiveError.timeout) == .preparationFailed)
         #expect(VoiceProblem.describing(VoiceProblem.parakeetNotReady) == .parakeetNotReady)
+        #expect(VoiceProblem.parakeetLanguageUnsupported("zh-CN").logReason == "parakeet-language-unsupported:zh-CN")
         // The log never carries a provider's name or text, only a fixed token.
         #expect(VoiceProblem.providerKeyMissing("Minha chave secreta").logReason == "provider-key-missing")
         #expect(VoiceProblem.permissionMissing(.inputMonitoring).logReason == "permission-missing:inputMonitoring")

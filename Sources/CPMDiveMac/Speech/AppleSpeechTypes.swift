@@ -14,7 +14,16 @@ import CPMDiveCore
 /// `AppleConformanceRegressionTests` pins the conformances.
 public enum AppleSpeechLocales {
     /// Locales shipped by the default Apple providers (BCP-47).
-    public static let supported: [String] = ["pt-BR", "en-US"]
+    public static let supported: [String] = [
+        "pt-BR", "en-US",
+        "zh-CN", "zh-HK", "zh-TW",
+        "ja-JP", "ko-KR",
+    ]
+
+    /// Whether a BCP-47 or Speech locale identifier is in the default Apple provider allowlist.
+    public static func isSupported(_ locale: String) -> Bool {
+        supported.contains(normalized(locale))
+    }
 
     /// Converts a BCP-47 locale (`pt-BR`) to a Speech locale identifier (`pt_BR`).
     public static func speechIdentifier(forBCP47 locale: String) -> String {

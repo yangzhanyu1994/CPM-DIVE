@@ -369,4 +369,69 @@ struct ParakeetOnboardingTests {
         _ = try await second.restoreIfPresent()
         #expect(await second.currentState().selectedSpeechEngine == .parakeetLocal)
     }
+
+    @Test func chineseMacOS26With16GBRecommendsAppleSpeechOverParakeet() {
+        let rec = SpeechRecommendation.recommend(
+            for: hardware(chip: "Apple M5", memoryGB: 16, major: 26, minor: 5),
+            locale: .zhHans
+        )
+        #expect(rec.recommended == .appleSpeech)
+        let apple = rec.options.first { $0.option == .appleSpeech }
+        let parakeet = rec.options.first { $0.option == .parakeetLocal }
+        #expect(apple?.isRecommended == true)
+        #expect(apple?.badge == OnboardingStrings.recommendedBadge(locale: .zhHans))
+        #expect(parakeet?.isAvailableNow == true)
+        #expect(parakeet?.isRecommended == false)
+        #expect(parakeet?.badge == nil)
+        #expect(parakeet?.note?.contains("Parakeet") == true)
+        #expect(parakeet?.note?.contains("630 MB") == true)
+        #expect(parakeet?.note?.contains("不支持中文") == true)
+        #expect(rec.reason.contains("Apple"))
+        #expect(rec.reason.contains("Parakeet"))
+        #expect(rec.reason.contains("630 MB"))
+        #expect(rec.reason.contains("不支持中文"))
+    }
+
+    @Test func chineseMacOS15With16GBRecommendsCloudOverParakeet() {
+        let rec = SpeechRecommendation.recommend(
+            for: hardware(chip: "Apple M2", memoryGB: 16, major: 15, minor: 4),
+            locale: .zhHans
+        )
+        #expect(rec.recommended == .cloudBYOK)
+        #expect(rec.options.first { $0.option == .appleSpeech }?.isAvailableNow == false)
+        #expect(rec.options.first { $0.option == .parakeetLocal }?.isRecommended == false)
+        #expect(rec.reason.contains("Parakeet"))
+        #expect(rec.reason.contains("630 MB"))
+        #expect(rec.reason.contains("不支持中文"))
+    }
+
+    @Test func explicitSpeechLocaleControlsParakeetRecommendation() {
+        let zhUIEnglishSpeech = SpeechRecommendation.recommend(
+            for: hardware(memoryGB: 16, major: 26, minor: 5),
+            locale: .zhHans,
+            speechLocale: "en-US"
+        )
+        #expect(zhUIEnglishSpeech.recommended == .parakeetLocal)
+
+        let enUIChineseSpeech = SpeechRecommendation.recommend(
+            for: hardware(memoryGB: 16, major: 26, minor: 5),
+            locale: .en,
+            speechLocale: "zh-CN"
+        )
+        #expect(enUIChineseSpeech.recommended == .appleSpeech)
+        #expect(enUIChineseSpeech.reason.contains("Parakeet"))
+    }
+
+    @Test func parakeetSupportsMatchesEuropeanAndRejectsCJKLocales() {
+        #expect(SpeechRecommendation.parakeetSupports(locale: "pt-BR"))
+        #expect(SpeechRecommendation.parakeetSupports(locale: "en-US"))
+        #expect(SpeechRecommendation.parakeetSupports(locale: "en-GB"))
+        #expect(SpeechRecommendation.parakeetSupports(locale: "de_DE"))
+        #expect(!SpeechRecommendation.parakeetSupports(locale: "zh-CN"))
+        #expect(!SpeechRecommendation.parakeetSupports(locale: "zh_CN"))
+        #expect(!SpeechRecommendation.parakeetSupports(locale: "zh-Hans"))
+        #expect(!SpeechRecommendation.parakeetSupports(locale: "ja-JP"))
+        #expect(!SpeechRecommendation.parakeetSupports(locale: "ko-KR"))
+        #expect(!SpeechRecommendation.parakeetSupports(locale: ""))
+    }
 }

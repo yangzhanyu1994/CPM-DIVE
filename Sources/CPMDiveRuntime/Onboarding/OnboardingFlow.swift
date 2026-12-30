@@ -747,7 +747,7 @@ public actor OnboardingFlow {
 
     /// Evaluates Soto-style STT recommendations using `HardwareProfileProvider` and the
     /// measured on-disk size of `parakeetModelDirectory` (without blocking the actor).
-    public func evaluateSpeechRecommendation() async -> SpeechRecommendation {
+    public func evaluateSpeechRecommendation(speechLocale: String? = nil) async -> SpeechRecommendation {
         let info = await hardware.current()
         let modelDirectory = parakeetModelDirectory
         let installedBytes = await Task.detached(priority: .utility) {
@@ -756,6 +756,7 @@ public actor OnboardingFlow {
         return SpeechRecommendation.recommend(
             for: info,
             locale: state.locale,
+            speechLocale: speechLocale,
             installedParakeetBytes: installedBytes
         )
     }

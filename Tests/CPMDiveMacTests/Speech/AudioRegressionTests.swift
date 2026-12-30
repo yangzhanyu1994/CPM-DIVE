@@ -267,7 +267,7 @@ struct AppleConformanceRegressionTests {
         let tts: any TextToSpeechProvider = AppleTextToSpeechProvider()
         #expect(stt.kind == .speechToText)
         #expect(tts.kind == .textToSpeech)
-        #expect(await stt.supportedLocales() == ["pt-BR", "en-US"])
+        #expect(await stt.supportedLocales() == AppleSpeechLocales.supported)
         // Synthesize empty text through the protocol: finishes immediately.
         var count = 0
         for try await _ in tts.synthesize("   ", voice: nil, locale: "pt-BR") { count += 1 }
