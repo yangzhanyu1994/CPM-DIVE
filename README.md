@@ -15,6 +15,16 @@ Most voice/vision desktop agents still wrap turn-based `ASR → LLM → TTS` pip
 
 ---
 
+## Demo
+
+Two voice commands open Calculator on macOS and compute **1,550 × 300 = 465,000**.
+
+“帮我打开计算器。” “帮我算一下，1,550 乘以 300。”
+
+https://github.com/user-attachments/assets/359900c3-9c1f-45ce-8e78-45a2910bd5c3
+
+[Open MP4 · 打开原声视频](https://github.com/user-attachments/assets/359900c3-9c1f-45ce-8e78-45a2910bd5c3) · 18 s · Mandarin audio · 中英双语字幕
+
 ## System Architecture
 
 ```mermaid
@@ -142,6 +152,8 @@ scripts/test.sh
 ---
 
 ## 中文架构与工程说明
+
+[观看 18 秒语音操作演示](#demo)
 
 **CPM DIVE** 是一款基于 **Swift 6** 原生开发的 macOS 桌面级全双工多模态 AI 助手（**零第三方依赖**、**BYOK 本地钥匙串**）。
 
