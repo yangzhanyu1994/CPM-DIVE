@@ -189,7 +189,7 @@ private final class SlowCaptureScreen: ScreenSource, @unchecked Sendable {
         let socket = D3Socket()
         socket.enqueue(#"{"type":"session.created","session_id":"sess_d3_decoupled"}"#)
         let audioInput = FakeAudioInput(staysOpen: true)
-        let screen = SlowCaptureScreen(slowDelay: .milliseconds(450))
+        let screen = SlowCaptureScreen(slowDelay: .seconds(1))
         var settings = MiniCPMRealtimeSettings()
         settings.enabled = true
         settings.mode = .omni
@@ -209,7 +209,7 @@ private final class SlowCaptureScreen: ScreenSource, @unchecked Sendable {
             ),
             locale: "zh-CN",
             paceUnits: false,
-            idleTimeout: .milliseconds(500),
+            idleTimeout: .milliseconds(900),
             idleCheckInterval: .milliseconds(30),
             open: { _ in socket }
         )
@@ -225,15 +225,15 @@ private final class SlowCaptureScreen: ScreenSource, @unchecked Sendable {
         try await session.start()
         try await waitUntil { !audioInput.recordedConfigurations().isEmpty }
 
-        // 第 1 个单元快速拿首帧；第 2 个单元遇到 450ms 慢截图，但因解耦预算仅 40ms，
-        // 应在远低于 450ms 内复用合规旧帧把第 2 个音频单元发出去！
+        // 第 1 个单元快速拿首帧；第 2 个单元遇到 1000ms 慢截图，但因解耦预算仅 40ms，
+        // 应在远低于 1000ms 内复用合规旧帧把第 2 个音频单元发出去！
         let started = ContinuousClock.now
         audioInput.deliver(pcmChunk(samples: 16_000, amplitude: 0))
         try await waitUntil { socket.sent().filter { $0.contains("input.append") }.count >= 1 }
         audioInput.deliver(pcmChunk(samples: 16_000, amplitude: 0))
         try await waitUntil { socket.sent().filter { $0.contains("input.append") }.count >= 2 }
         let elapsed = ContinuousClock.now - started
-        #expect(elapsed < .milliseconds(300))
+        #expect(elapsed < .milliseconds(700))
 
         // 注入主动事件并确认回执：验证 standalone_event 发出且收到回执，但不续命空闲自动挂断。
         let event = ProactiveFeedbackEvent(

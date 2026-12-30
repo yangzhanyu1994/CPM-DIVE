@@ -215,6 +215,7 @@ private actor D2SlowTools: MiniCPMToolExecuting {
             open: { _ in socket }
         )
         try await session.start()
+        try await waitUntil { !audioInput.recordedConfigurations().isEmpty }
 
         // 触发持续人声 -> 进入疑似插话态（暂缓新写入，允许只读查询继续）。
         for _ in 0..<4 {
