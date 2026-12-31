@@ -388,6 +388,36 @@ private actor ReviewToolsRecorder: MiniCPMToolExecuting {
         }
         await session.stop()
     }
+
+    @Test func barePauseWithoutActiveCPMDiveTaskGuidesModelToClickInAppStopInsteadOfLockingTakeover() async throws {
+        let socket = ReviewSocket()
+        socket.enqueue(#"{"type":"session.created","session_id":"sess_inapp_pause"}"#)
+        let tools = ReviewToolsRecorder()
+        let session = MiniCPMRealtimeSession(
+            settings: MiniCPMRealtimeSettings(enabled: true, mode: .audio, generateAudio: false, duplexFlags: .allEnabled),
+            apiKey: Secret("fixture-key"),
+            dependencies: .init(
+                audioInput: FakeAudioInput(staysOpen: true),
+                audioOutput: FakeAudioOutput(),
+                screen: nil,
+                tools: tools,
+                overlay: nil
+            ),
+            locale: "zh-CN",
+            paceUnits: false,
+            open: { _ in socket }
+        )
+        try await session.start()
+
+        socket.enqueue(#"{"type":"response.tool_call.done","tool_call_id":"tc_bare_pause","call":{"name":"control_task","arguments":"{\"action\":\"pause\"}"}}"#)
+        try await waitUntil { socket.toolResultJSON(for: "tc_bare_pause") != nil }
+        let reply = try #require(socket.toolResultJSON(for: "tc_bare_pause"))
+        #expect(reply["status"] as? String == "no_active_cpmdive_task")
+        #expect((reply["hint"] as? String)?.contains("perform_desktop_request") == true)
+        #expect(await session.isDesktopPausedByTakeover == false)
+
+        await session.stop()
+    }
 }
 
 private func waitUntil(

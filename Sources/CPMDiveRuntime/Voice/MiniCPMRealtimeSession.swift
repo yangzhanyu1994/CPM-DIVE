@@ -1710,14 +1710,34 @@ public actor MiniCPMRealtimeSession {
             try? await sendRecordedToolResult(id: call.id, content: payload, timelineStatus: "append_constraint")
 
         case .pause:
+            let hadActiveDesktopTask = (activeToolTask != nil)
+            let hasExplicitTaskID = !(request.taskID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if !hadActiveDesktopTask && !hasExplicitTaskID {
+                // CPM DIVE 自己此刻无在途桌面操作：用户多半是想暂停屏幕中第三方应用正在运行的任务（如 ChatGPT/Codex 停止生成、视频/下载暂停）。
+                // 绝不把 CPM DIVE 自己锁进接管暂停，直接引导模型改调 perform_desktop_request 去点屏幕里的停止/暂停按钮。
+                let payload = MiniCPMDesktopTools.encodeJSON([
+                    "status": "no_active_cpmdive_task",
+                    "action": "pause",
+                    "active_cpmdive_task": false,
+                    "revision": activeGoalRevision,
+                    "hint": "CPM DIVE has no running background task right now. If the user wants to pause or stop a task running inside an on-screen app (such as ChatGPT/Codex generating a reply, a video, or a terminal job), call perform_desktop_request to click that app's Stop/Pause button on screen.",
+                ])
+                try? await sendRecordedToolResult(id: call.id, content: payload, timelineStatus: "pause")
+                return
+            }
             await recordUserTakeover(exceptCallID: call.id)
             _ = await dependencies.tools.execute(call)
-            let payload = MiniCPMDesktopTools.encodeJSON([
+            var pausePayload: [String: Any] = [
                 "status": "paused",
                 "action": "pause",
+                "active_cpmdive_task": hadActiveDesktopTask,
                 "revision": activeGoalRevision,
                 "checkpoint_preserved": true,
-            ])
+            ]
+            if !hadActiveDesktopTask {
+                pausePayload["hint"] = "CPM DIVE had no actively running step; if you meant to pause/stop a task running inside an on-screen app (like ChatGPT/Codex generating a reply), call control_task(action=\"resume\") and then perform_desktop_request to click that app's Stop/Pause button."
+            }
+            let payload = MiniCPMDesktopTools.encodeJSON(pausePayload)
             try? await sendRecordedToolResult(id: call.id, content: payload, timelineStatus: "pause")
 
         case .resume:
@@ -2024,7 +2044,7 @@ public actor MiniCPMRealtimeSession {
             let earlyClause = duplexFlags.earlyPrepareEnabled
                 ? "听到可以独立成立的准备请求时，只调用一次 prepare_desktop；后面补充的条件归到原任务，用户提问时先回答；犹豫或否定语句绝不提前调用。"
                 : "提前准备已关闭，不要提前操作应用；等用户完整表达明确的操作意愿后再调用 perform_desktop_request。"
-            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)\(earlyClause)规则：(0) 当用户只想问问题、解释概念（如区别/原理），或说了“先别打开/不要操作/可能要用/还没想好”时，严禁调用任何工具（包括 read_selected_text、prepare_desktop 与 perform_desktop_request），直接口头回答或追问需求；若用户明确说“别开A，改开B”，则只执行B。(1) 明确完整的桌面任务直接把用户完整原话传给 perform_desktop_request，不要拆成多个零碎工具。(2) 正在执行任务时用户问进度，只调用 get_task_status，绝不调用 read_selected_text 读取前台选区。(3) 要保存、提交或覆盖时，按客户端给出的权限和当前目标处理；若返回 status=blocked、needs_input 或 no_action_needed，如实转达问题或结果给用户，不强行重试；若返回 user_interrupted（已人工接管暂停），提醒用户已暂停，待用户明确说“继续”或发出新操作指令时先调用 control_task(action=\"resume\") 解锁再执行。(4) 未收到 status=done 前绝不声称完成；收到 status=done 或 already_completed 后简短汇报并停止；删除/付款由本地确认框处理。"
+            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)\(earlyClause)规则：(0) 当用户只想问问题、解释概念（如区别/原理），或说了“先别打开/不要操作/可能要用/还没想好”时，严禁调用任何工具（包括 read_selected_text、prepare_desktop 与 perform_desktop_request），直接口头回答或追问需求；若用户明确说“别开A，改开B”，则只执行B。(1) 明确完整的桌面任务直接把用户完整原话传给 perform_desktop_request，不要拆成多个零碎工具。(2) 正在执行任务时用户问进度，只调用 get_task_status，绝不调用 read_selected_text 读取前台选区。(3) 要保存、提交或覆盖时，按客户端给出的权限和当前目标处理；若返回 status=blocked、needs_input 或 no_action_needed，如实转达问题或结果给用户，不强行重试；若返回 user_interrupted（已人工接管暂停），提醒用户已暂停，待用户明确说“继续”或发出新操作指令时先调用 control_task(action=\"resume\") 解锁再执行。(4) 未收到 status=done 前绝不声称完成；收到 status=done 或 already_completed 后简短汇报并停止；删除/付款由本地确认框处理。(5) 区分“暂停你自己的操作”与“暂停屏幕里应用的任务”：只有 CPM DIVE 自己正在后台操作鼠键时才用 control_task(pause/cancel)；若用户要暂停或停止 ChatGPT、Codex、网页、终端或播放器等屏幕内应用正在运行的任务（例如“暂停 GPT 任务”“停止生成”），必须调用 perform_desktop_request 去点击该应用界面中的停止/暂停按钮。"
         }
         if locale.lowercased().hasPrefix("pt") {
             return "Você é o assistente do CPM DIVE. Para tarefas complexas (pesquisar num site, organizar e escrever em Notas), abra a página com perform_desktop_request, leia o texto completo com read_selected_text(scope=\"page\"), organize bem o conteúdo, abra o app de destino e escreva tudo de uma vez com insert_text_at_cursor. Nunca diga que concluiu antes de receber status=done."

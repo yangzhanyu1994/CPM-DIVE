@@ -222,7 +222,7 @@ public enum MiniCPMDesktopTools: Sendable {
         [
             MiniCPMToolDeclaration(
                 name: performDesktopRequest,
-                description: "Carry out any desktop action on this Mac via CPM DIVE (open/switch apps, show desktop, web search, click, scroll, delete/payment with confirmation). Pass task_id only when resuming a paused in_progress task.",
+                description: "Carry out any desktop action on this Mac via CPM DIVE (open/switch apps, show desktop, web search, click, scroll, pause/stop an in-app task such as clicking ChatGPT/Codex's Stop button, delete/payment with confirmation). Pass task_id only when resuming a paused in_progress task.",
                 parametersJSON: #"{"type":"object","properties":{"request":{"type":"string","description":"Concise desktop command in the person's language."},"task_id":{"type":"string","description":"Optional task_id returned by a previous in_progress response when resuming that exact task."}},"required":["request"]}"#
             ),
             MiniCPMToolDeclaration(
@@ -266,7 +266,7 @@ public enum MiniCPMDesktopTools: Sendable {
             list.append(
                 MiniCPMToolDeclaration(
                     name: controlTask,
-                    description: "Control the active desktop task ahead of normal desktop tool queuing: mute_speech (stop talking, keep working), amend (change goal & bump revision), append_constraint (add constraint & re-verify), pause, resume, or cancel.",
+                    description: "Control ONLY CPM DIVE's own currently executing background desktop automation ahead of normal tool queuing: mute_speech (stop talking, keep working), amend (change goal & bump revision), append_constraint (add constraint & re-verify), pause, resume, or cancel. NEVER use this to pause or stop a task running inside an on-screen app (such as ChatGPT/Codex generating a reply, a browser download, a terminal build, or a video player) — call perform_desktop_request to click that app's Stop/Pause button instead.",
                     parametersJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["mute_speech","amend","append_constraint","pause","resume","cancel"]},"task_id":{"type":"string"},"expected_revision":{"type":"integer"},"detail":{"type":"string"}},"required":["action"]}"#
                 )
             )
