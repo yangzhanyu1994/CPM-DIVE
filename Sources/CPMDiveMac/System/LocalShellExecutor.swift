@@ -259,7 +259,7 @@ public enum ShellTaskPipeline: Sendable {
         ]
         if !wantsGuiSpreadsheetApp, localFileCreate.contains(where: { lower.contains($0) }) { return true }
 
-        // 3. 本机文件目录查询、搜索与批量整理。
+        // 3. 本机文件目录查询、搜索、批量整理与本地无覆盖移动（不抢占显式要求操作访达/Finder 或复制的任务）。
         let localFileOps = [
             "桌面有什么文件", "桌面上有什么", "桌面上有哪些", "桌面有哪些文件", "看看桌面有什么",
             "下载目录有什么", "下载文件夹有什么", "文稿里有什么",
@@ -267,6 +267,19 @@ public enum ShellTaskPipeline: Sendable {
             "整理桌面文件", "按类型整理桌面", "归档桌面", "归类桌面",
         ]
         if localFileOps.contains(where: { lower.contains($0) }) { return true }
+
+        let explicitFinderOrCopy = lower.contains("访达") || lower.contains("finder")
+            || lower.contains("复制") || lower.contains("拷贝") || lower.contains("copy")
+        if !explicitFinderOrCopy {
+            let localDirCues = ["桌面", "下载", "文稿", "desktop", "downloads", "documents"]
+            let moveVerbs = ["移动", "移到", "移进", "移入", "挪到", "放进", "放到", "放进", "归类到", "移至", "move "]
+            let folderTargets = ["文件夹", "目录", "folder", "directory"]
+            if localDirCues.contains(where: { lower.contains($0) }),
+               moveVerbs.contains(where: { lower.contains($0) }),
+               folderTargets.contains(where: { lower.contains($0) }) {
+                return true
+            }
+        }
 
         // 4. 本机系统状态/硬件/进程查询（组合语义匹配，避免绕去开“活动监视器”）。
         let systemTargets = [
@@ -405,25 +418,66 @@ public enum ShellTaskPipeline: Sendable {
         Convert the user's request into ONE safe, self-contained macOS zsh command (no sudo, no reading ~/.ssh or Keychains or env secrets).
         Guidelines:
         - Use $HOME/Desktop, $HOME/Downloads, $HOME/Documents for user folders.
+        - When moving files into a folder, ALWAYS use `mv -n` (never overwrite existing files) and move ALL matching files requested by the user in ONE single command (create the target folder with `mkdir -p` first if needed). Quote every filename containing spaces or non-ASCII characters. Prefer exact filenames from LOCAL_DIRECTORY_LISTING when provided, and print moved filenames so the user gets clear confirmation.
         - To create an Excel/spreadsheet file without opening slow login dialogs: use python3 to write a clean .xlsx (with openpyxl if installed, or pure stdlib zipfile OOXML with thin cell borders when borders/formatting are requested, else UTF-8-BOM .csv) on $HOME/Desktop and run `open "<filepath>"` so the user sees it immediately.
         - Keep commands concise, deterministic, and single-shot.
         Output STRICT JSON only (no markdown fences):
         {"summary":"10字以内中文简述","command":"exact zsh command"}
         """
+        let listing = localDirectoryListingContext(for: request)
+        let userContent = listing.isEmpty ? request : "\(listing)\n\nUSER_REQUEST:\n\(request)"
+        let isDeepSeek = generator.id.rawValue.lowercased().contains("deepseek")
         let req = GenerationRequest(
             messages: [
                 ChatMessage(role: .system, content: [.text(system)]),
-                ChatMessage(role: .user, content: [.text(request)]),
+                ChatMessage(role: .user, content: [.text(userContent)]),
             ],
-            maxOutputTokens: 450,
+            maxOutputTokens: 600,
             temperature: 0.1,
-            reasoningEffort: "low"
+            reasoningEffort: isDeepSeek ? "none" : "low"
         )
         var raw = ""
         for try await event in generator.generate(req) {
             if case let .textDelta(delta) = event { raw += delta }
         }
         return parsePlannedCommand(raw)
+    }
+
+    /// 采集用户提及的桌面/下载/文稿目录当前真实文件与文件夹清单（不读文件内容、不碰隐藏文件），供命令生成精准引用全部目标文件。
+    private static func localDirectoryListingContext(for request: String) -> String {
+        let lower = request.lowercased()
+        var targets: [(label: String, url: URL)] = []
+        let home = URL.homeDirectory
+        if lower.contains("桌面") || lower.contains("desktop") {
+            targets.append(("$HOME/Desktop", home.appendingPathComponent("Desktop", isDirectory: true)))
+        }
+        if lower.contains("下载") || lower.contains("downloads") {
+            targets.append(("$HOME/Downloads", home.appendingPathComponent("Downloads", isDirectory: true)))
+        }
+        if lower.contains("文稿") || lower.contains("documents") {
+            targets.append(("$HOME/Documents", home.appendingPathComponent("Documents", isDirectory: true)))
+        }
+        guard !targets.isEmpty else { return "" }
+        let fm = FileManager.default
+        var lines: [String] = ["LOCAL_DIRECTORY_LISTING (exact names on disk):"]
+        for (label, dir) in targets {
+            guard let items = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            let sorted = items.sorted { lhs, rhs in
+                let d1 = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let d2 = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return d1 > d2
+            }
+            lines.append("\(label):")
+            for item in sorted.prefix(60) {
+                let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                lines.append("  \(isDir ? "[DIR]" : "[FILE]") \(item.lastPathComponent)")
+            }
+        }
+        return lines.count > 1 ? lines.joined(separator: "\n") : ""
     }
 
     /// 解析模型返回的 JSON 命令计划（兼容偶发 Markdown 围栏）。

@@ -108,6 +108,19 @@ public enum ShellCommandPolicy: Sendable {
                 continue
             }
 
+            if executable == "mv" {
+                // 仅放行带 `-n`（绝不覆盖同名文件）、不带 `-f`、无重定向且不触碰系统目录或废纸篓的安全移动。
+                let hasNoClobber = lower.range(of: #"\bmv\s+-[a-z]*n"#, options: .regularExpression) != nil
+                let hasForce = lower.range(of: #"\bmv\s+-[a-z]*f"#, options: .regularExpression) != nil
+                if hasNoClobber, !hasForce,
+                   !containsUnsafeRedirection(lower),
+                   !targetsProtectedSystemPath(lower),
+                   !lower.contains(".trash") {
+                    continue
+                }
+                return false
+            }
+
             if executable == "open" {
                 if lower.contains("-a terminal") || lower.contains("-a iterm") { return false }
                 continue

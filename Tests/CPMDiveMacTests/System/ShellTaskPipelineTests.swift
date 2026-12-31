@@ -16,6 +16,8 @@ struct ShellTaskPipelineTests {
         #expect(ShellTaskPipeline.matches("硬盘还剩多少空间"))
         #expect(ShellTaskPipeline.matches("用终端帮我建个文件夹"))
         #expect(ShellTaskPipeline.matches("运行快捷指令早安模式"))
+        #expect(ShellTaskPipeline.matches("把桌面上两份文件移动到文件夹"))
+        #expect(ShellTaskPipeline.matches("把桌面的两个表格放进归档文件夹"))
 
         #expect(!ShellTaskPipeline.matches("去Aqara官网产品里看下都有什么产品整理到备忘录"))
         #expect(!ShellTaskPipeline.matches("关闭浏览器"))
@@ -23,6 +25,25 @@ struct ShellTaskPipelineTests {
         #expect(!ShellTaskPipeline.matches("帮我一直玩2048"))
         #expect(!ShellTaskPipeline.matches("打开WPS做一个表格"))
         #expect(!ShellTaskPipeline.matches("在WPS里新建表格并加上框线"))
+        #expect(!ShellTaskPipeline.matches("打开访达把资料夹里X7说明书复制到桌面"))
+
+        // 安全策略验证：mv -n 不覆盖移动放行；不带 -n、带 -f 或移入废纸篓必须确认/拦截。
+        #expect(ShellCommandPolicy.evaluate(#"mkdir -p "$HOME/Desktop/归档" && mv -n "$HOME/Desktop/a.xlsx" "$HOME/Desktop/b.xlsx" "$HOME/Desktop/归档/""#) == .allow)
+        if case .confirm = ShellCommandPolicy.evaluate(#"mv "$HOME/Desktop/a.xlsx" "$HOME/Desktop/归档/""#) {
+            // expected
+        } else {
+            Issue.record("mv without -n must require confirmation")
+        }
+        if case .confirm = ShellCommandPolicy.evaluate(#"mv -nf "$HOME/Desktop/a.xlsx" "$HOME/Desktop/归档/""#) {
+            // expected
+        } else {
+            Issue.record("mv -f must require confirmation")
+        }
+        if case .confirm = ShellCommandPolicy.evaluate(#"mv -n "$HOME/Desktop/a.xlsx" "$HOME/.Trash/""#) {
+            // expected
+        } else {
+            Issue.record("mv to .Trash must require confirmation")
+        }
     }
 
     @Test func parsesPlannedCommandWithOrWithoutCodeFence() {
