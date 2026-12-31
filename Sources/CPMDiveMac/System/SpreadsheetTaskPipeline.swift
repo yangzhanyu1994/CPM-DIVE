@@ -90,6 +90,18 @@ public enum SpreadsheetTaskPipeline: Sendable {
         if forbiddenCues.contains(where: { lower.contains($0) }) { return false }
         if WebResearchToNotesPipeline.matches(trimmed) { return false }
 
+        // 若用户要求“先去打开/操作/问 ChatGPT/AI/网页完成某任务，再把结果整理成表格”，前置动作尚未执行、尚无结果，
+        // 绝不抢跑凭空造表，应先放行给桌面循环去操作目标应用。
+        let prerequisiteAppActionCues = [
+            "打开gpt", "打开chatgpt", "打开 codex", "打开codex", "操作gpt", "操作chatgpt",
+            "让gpt", "让chatgpt", "问gpt", "问chatgpt", "问一下gpt", "问一下chatgpt",
+            "给gpt发", "给chatgpt发", "新建一个聊天", "新建聊天", "发给gpt", "发给chatgpt",
+            "open chatgpt", "ask chatgpt", "ask gpt",
+        ]
+        if prerequisiteAppActionCues.contains(where: { lower.contains($0) }) {
+            return false
+        }
+
         // 1. 新建/制作任意电子表格。
         let tableNouns = [
             "表格", "excel", "xlsx", "电子表", "工作表", "排班表", "预算表", "统计表", "明细表",
@@ -159,6 +171,7 @@ public enum SpreadsheetTaskPipeline: Sendable {
         locale: String,
         outputDirectory: URL? = nil,
         isExecutionStillAuthorized: (@Sendable () async -> Bool)? = nil,
+        readSourceContext: (@Sendable (String) async -> String?)? = nil,
         openFile: (@Sendable (URL, String?) async -> Bool)? = nil
     ) async -> Outcome {
         let zh = locale.lowercased().hasPrefix("zh")
@@ -175,16 +188,42 @@ public enum SpreadsheetTaskPipeline: Sendable {
 
         let active = currentSession()
         let isIncrementalEdit = shouldTreatAsIncrementalEdit(request: request, active: active)
+        let requiresSourceContext = needsForegroundSourceContext(request)
+
+        var sourceContent: String?
+        if requiresSourceContext {
+            await overlay.show(
+                state: .thinking,
+                detail: zh ? "CPM DIVE · 正在读取页面/对话中的真实内容…" : "Reading source content from screen…"
+            )
+            let reader = readSourceContext ?? { req in
+                await collectLiveSourceContext(for: req)
+            }
+            let rawSource = await reader(request)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard rawSource.count >= 10 else {
+                let msg = zh
+                    ? "未能读取到当前窗口或 ChatGPT 返回的真实内容，请先切换到结果页面或选中要整理的文本后再试（未凭空生成表格）。"
+                    : "Could not read real content from the active window or ChatGPT. Switch to the result or select the text first."
+                ShortcutTrace.log("spreadsheet-pipeline source missing; refused fabricated table", level: .warning)
+                await overlay.showAnswer(msg, isComplete: true)
+                return Outcome(status: .failed, message: msg)
+            }
+            // 对话窗口最新结果通常位于末尾，超长时优先保留后半段最新回复内容。
+            sourceContent = rawSource.count > 10_000 ? String(rawSource.suffix(10_000)) : rawSource
+        }
+
         await overlay.show(
             state: .thinking,
             detail: zh
-                ? (isIncrementalEdit ? "CPM DIVE · 正在按你的要求修改表格与样式…" : "CPM DIVE · 正在设计表格结构与样式…")
+                ? (isIncrementalEdit ? "CPM DIVE · 正在按你的要求修改表格与样式…" : "CPM DIVE · 正在整理内容并设计表格样式…")
                 : (isIncrementalEdit ? "Updating spreadsheet…" : "Designing spreadsheet…")
         )
 
         guard let planned = try? await planWorkbook(
             request: request,
             existing: isIncrementalEdit ? active?.spec : nil,
+            sourceContent: sourceContent,
             generator: generator
         ), !planned.sheets.isEmpty else {
             guard await isStillAuthorized() else {
@@ -269,6 +308,58 @@ public enum SpreadsheetTaskPipeline: Sendable {
             sheetCount: planned.sheets.count,
             message: message
         )
+    }
+
+    /// 判断请求是否要求基于屏幕/ChatGPT/网页/选区中的已有真实内容来整理表格（此类请求严禁凭空编造数据）。
+    static func needsForegroundSourceContext(_ request: String) -> Bool {
+        let lower = request.lowercased()
+        let cues = [
+            "gpt", "chatgpt", "codex", "claude", "gemini", "deepseek",
+            "返回", "回复", "回答", "结果", "输出", "上面", "页面", "网页", "屏幕",
+            "选中", "选区", "这段", "这些内容", "聊天", "对话", "窗口", "文章", "资料",
+            "它说", "它给", "刚才说", "刚生成", "把内容", "里的内容", "里面的内容",
+            "from screen", "from page", "from chatgpt", "selected", "response", "reply", "result",
+        ]
+        return cues.contains(where: { lower.contains($0) })
+    }
+
+    /// 采集当前真实源文本：选区优先；提及 GPT/ChatGPT 时优先读 ChatGPT/Codex 窗口（兼容前台已切走）；否则读前台或浏览器正文。
+    private static func collectLiveSourceContext(for request: String) async -> String? {
+        if let selected = AXTextInserter.readSelectedTextInFrontApp()?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           selected.count >= 10 {
+            ShortcutTrace.log("spreadsheet-pipeline source=selection chars=\(selected.count)")
+            return selected
+        }
+        let lower = request.lowercased()
+        let mentionsGPT = lower.contains("gpt") || lower.contains("codex")
+        if mentionsGPT {
+            if let snap = AXPageContentReader.readPage(
+                forBundleIdentifiers: ["com.openai.codex", "com.openai.chat"],
+                maxCharacters: 14_000,
+                timeoutSeconds: 1.5
+            ), !snap.text.isEmpty {
+                ShortcutTrace.log("spreadsheet-pipeline source=chatgpt-window chars=\(snap.text.count)")
+                return snap.text
+            }
+        }
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased()
+        let isSpreadsheetFront = frontBundle == "com.kingsoft.wpsoffice.mac.global"
+            || frontBundle == "com.kingsoft.wpsoffice.mac"
+            || frontBundle == "com.microsoft.excel"
+            || frontBundle == "com.apple.iwork.numbers"
+        if !isSpreadsheetFront,
+           let frontSnap = AXPageContentReader.readFrontPage(maxCharacters: 14_000, timeoutSeconds: 1.4),
+           frontSnap.text.count >= 20 {
+            ShortcutTrace.log("spreadsheet-pipeline source=front-page chars=\(frontSnap.text.count)")
+            return frontSnap.text
+        }
+        if let browserSnap = AXPageContentReader.readActiveBrowserPage(maxCharacters: 14_000, timeoutSeconds: 1.4),
+           browserSnap.text.count >= 20 {
+            ShortcutTrace.log("spreadsheet-pipeline source=browser-page chars=\(browserSnap.text.count)")
+            return browserSnap.text
+        }
+        return nil
     }
 
     /// 区分“在现有活跃表上继续改”还是“另起一张全新表格”。
@@ -356,10 +447,11 @@ public enum SpreadsheetTaskPipeline: Sendable {
         }
     }
 
-    /// 让强文本模型将客户口述（或增量修改请求 + 当前工作簿 JSON）编译为完整 `SpreadsheetWorkbookSpec`。
+    /// 让强文本模型将客户口述（或增量修改请求 + 当前工作簿 JSON / 真实页面源文本）编译为完整 `SpreadsheetWorkbookSpec`。
     static func planWorkbook(
         request: String,
         existing: SpreadsheetWorkbookSpec?,
+        sourceContent: String? = nil,
         generator: any GeneratorProvider
     ) async throws -> SpreadsheetWorkbookSpec? {
         let system = """
@@ -415,22 +507,24 @@ public enum SpreadsheetTaskPipeline: Sendable {
         - Valid border styles: "none", "thin", "medium", "thick", "dashed", "dotted", "double".
         - Valid alignments: horizontalAlign ("left"|"center"|"right"), verticalAlign ("top"|"center"|"bottom").
         - When EXISTING_WORKBOOK_JSON is provided, PRESERVE all existing names, rows, formulas, and untouched sheets verbatim — apply ONLY the user's requested incremental edits cleanly.
+        - When SOURCE_CONTENT is provided, extract ONLY real facts, items, names, and numbers strictly from SOURCE_CONTENT (focusing on the latest assistant reply if it is a chat transcript). NEVER invent fictional rows or unrelated placeholder data.
         """
 
-        let userPrompt: String
+        var promptSections: [String] = []
         if let existing,
            let encoded = try? JSONEncoder().encode(existing),
            let jsonText = String(data: encoded, encoding: .utf8) {
-            userPrompt = """
-            EXISTING_WORKBOOK_JSON:
-            \(jsonText)
-
-            USER_EDIT_REQUEST:
-            \(request)
-            """
-        } else {
-            userPrompt = request
+            promptSections.append("EXISTING_WORKBOOK_JSON:\n\(jsonText)")
         }
+        if let sourceContent, !sourceContent.isEmpty {
+            promptSections.append("SOURCE_CONTENT:\n\(sourceContent)")
+        }
+        if promptSections.isEmpty {
+            promptSections.append(request)
+        } else {
+            promptSections.append("USER_REQUEST:\n\(request)")
+        }
+        let userPrompt = promptSections.joined(separator: "\n\n")
 
         // GeneratorFallback 在首字超时时不自动切换备选模型；这里显式按优先级逐个尝试（带 12s 首字超时守护）。
         // 对 DeepSeek 显式传 reasoningEffort="none" 关闭耗时思考链，1-3 秒直出完整 JSON 且不挤占输出 token；

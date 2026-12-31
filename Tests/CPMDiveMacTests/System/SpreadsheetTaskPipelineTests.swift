@@ -456,4 +456,78 @@ struct SpreadsheetTaskPipelineTests {
         #expect(outcome.fileURL?.lastPathComponent == "五人三班排班表_v2.xlsx")
         #expect(gen.calls.withLock { $0 } == 2)
     }
+
+    @Test func groundsSpreadsheetInForegroundGPTContentAndRefusesFabricationWhenSourceMissing() async throws {
+        SpreadsheetTaskPipeline.resetSessionForTesting()
+        defer { SpreadsheetTaskPipeline.resetSessionForTesting() }
+
+        // 1. 含前置“打开/操作/问 GPT”动作的复合指令必须放行，绝不抢跑造假表。
+        #expect(!SpreadsheetTaskPipeline.matches("操作GPT完成任务并把结果整理成表格"))
+        #expect(!SpreadsheetTaskPipeline.matches("打开ChatGPT问一下各型号价格然后做成表格"))
+        // 已有结果、明确要求整理 GPT 返回内容成表 -> 命中且标记必须读取真实源文本。
+        #expect(SpreadsheetTaskPipeline.matches("把GPT返回的结果整理成表格"))
+        #expect(SpreadsheetTaskPipeline.needsForegroundSourceContext("把GPT返回的结果整理成表格"))
+
+        struct CapturingGenerator: GeneratorProvider {
+            let id = ProviderID(rawValue: "gemini")
+            let kind = ProviderKind.generator
+            let displayName = "Gemini"
+            let capabilities: Set<Capability> = []
+            let prompts = OSAllocatedUnfairLock<[String]>(initialState: [])
+            func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                let userText = request.messages.last?.content.compactMap { part -> String? in
+                    if case let .text(t) = part { return t }
+                    return nil
+                }.joined() ?? ""
+                prompts.withLock { $0.append(userText) }
+                let reply = #"{"title":"GPT竞品对比","summary":"来自GPT真实回复","sheets":[{"name":"对比","rows":[["型号","价格"],["H1",299],["M200",499]],"defaultGridBorder":"thin"}]}"#
+                return AsyncThrowingStream { continuation in
+                    continuation.yield(.textDelta(reply))
+                    continuation.finish()
+                }
+            }
+        }
+        actor SilentOverlay: Overlay {
+            func show(state: AgentState, detail: String?) async {}
+            func highlight(_ rect: Rect, style: HighlightStyle) async {}
+            func showPointerIntent(at point: Point) async {}
+            func requestConfirmation(_ request: ConfirmationRequest) async -> Bool { true }
+            func hide() async {}
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cpmdive-sheet-gpt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 2. 读不到真实源文本时坚决拒绝凭空造表（0 次模型调用、0 文件写入）。
+        let genEmpty = CapturingGenerator()
+        let refused = await SpreadsheetTaskPipeline.run(
+            request: "把GPT返回的结果整理成表格",
+            generator: genEmpty,
+            overlay: SilentOverlay(),
+            locale: "zh-CN",
+            outputDirectory: tempDir,
+            readSourceContext: { _ in nil },
+            openFile: { _, _ in true }
+        )
+        #expect(refused.status == .failed)
+        #expect(genEmpty.prompts.withLock { $0.isEmpty })
+
+        // 3. 读到 ChatGPT 真实回复后，将 SOURCE_CONTENT 喂给模型并生成基于真实数据的表格。
+        let genReal = CapturingGenerator()
+        let ok = await SpreadsheetTaskPipeline.run(
+            request: "把GPT返回的结果整理成表格",
+            generator: genReal,
+            overlay: SilentOverlay(),
+            locale: "zh-CN",
+            outputDirectory: tempDir,
+            readSourceContext: { _ in "ChatGPT 回复：智能家居核心型号 H1 价格 299 元，网关 M200 价格 499 元。" },
+            openFile: { _, _ in true }
+        )
+        #expect(ok.status == .succeeded)
+        #expect(ok.fileURL?.lastPathComponent == "GPT竞品对比.xlsx")
+        let captured = try #require(genReal.prompts.withLock { $0.first })
+        #expect(captured.contains("SOURCE_CONTENT"))
+        #expect(captured.contains("网关 M200 价格 499 元"))
+    }
 }

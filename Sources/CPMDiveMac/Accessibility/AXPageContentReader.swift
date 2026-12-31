@@ -93,6 +93,36 @@ public enum AXPageContentReader: Sendable {
         return nil
     }
 
+    /// 读取指定 Bundle ID 集合对应的前台或后台运行应用窗口正文（如直接回读 ChatGPT/Codex 对话结果）。
+    public static func readPage(
+        forBundleIdentifiers bundleIDs: Set<String>,
+        maxCharacters: Int = 14_000,
+        timeoutSeconds: Double = 1.4
+    ) -> PageContentSnapshot? {
+        guard AXIsProcessTrusted(), !bundleIDs.isEmpty else { return nil }
+        let normalized = Set(bundleIDs.map { $0.lowercased() })
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != ownPID,
+           let id = front.bundleIdentifier?.lowercased(),
+           normalized.contains(id),
+           let snap = readPage(from: front, maxCharacters: maxCharacters, timeoutSeconds: timeoutSeconds) {
+            return snap
+        }
+        let matching = NSWorkspace.shared.runningApplications.filter { app in
+            guard app.processIdentifier != ownPID, !app.isTerminated, !app.isHidden,
+                  let id = app.bundleIdentifier?.lowercased() else { return false }
+            return normalized.contains(id)
+        }
+        for app in matching {
+            if let snap = readPage(from: app, maxCharacters: maxCharacters, timeoutSeconds: timeoutSeconds),
+               snap.text.count >= 20 {
+                return snap
+            }
+        }
+        return nil
+    }
+
     /// 规范化 URL（去掉 fragment 与尾部斜杠差异、小写 scheme/host），用于比对同一页面与来源一致性。
     public static func normalizedURLString(_ raw: String?) -> String? {
         guard let raw else { return nil }
