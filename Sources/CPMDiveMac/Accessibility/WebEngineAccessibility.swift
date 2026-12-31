@@ -352,7 +352,11 @@ final class WebEngineAccessibility: @unchecked Sendable {
     static func isChromiumMarker(_ name: String) -> Bool {
         name == "Electron Framework.framework"
             || name == "Chromium Embedded Framework.framework"
-            || (name.hasSuffix(" Helper (Renderer).app"))
+            || name.hasSuffix(" Helper (Renderer).app")
+            // 兼容省略 "Helper" 字样的 Chromium 封装应用（如新版 ChatGPT / Codex 的 `Codex (Renderer).app` 与 `browser_crashpad_handler`）。
+            || name.hasSuffix(" (Renderer).app")
+            || name == "browser_crashpad_handler"
+            || name == "chrome_crashpad_handler"
     }
 
     /// The start time of `pid` from the kernel (`sysctl` `KERN_PROC_PID`), in microseconds since 1970.

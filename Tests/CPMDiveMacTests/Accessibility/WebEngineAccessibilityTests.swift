@@ -367,6 +367,13 @@ struct WebEngineAccessibilityTests {
         #expect(WebEngineAccessibility.engine(ofBundleAt: url) == .chromium)
     }
 
+    @Test func aChromiumAppWithoutHelperWordInRendererIsRecognised() throws {
+        let url = try bundle(["Codex Framework.framework/Versions/A/Helpers/Codex (Renderer).app"])
+        let current = url.appendingPathComponent("Contents/Frameworks/Codex Framework.framework/Versions/Current")
+        try FileManager.default.createSymbolicLink(atPath: current.path, withDestinationPath: "A")
+        #expect(WebEngineAccessibility.engine(ofBundleAt: url) == .chromium)
+    }
+
     @Test func aNativeAppWithFrameworksIsNot() throws {
         let url = try bundle(["Sparkle.framework/Versions/A/Resources", "Chart.framework"])
         #expect(WebEngineAccessibility.engine(ofBundleAt: url) == .other)
