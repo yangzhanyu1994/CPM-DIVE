@@ -508,9 +508,22 @@ final class AppComposition {
         overlay.dismissed = { [weak self] in
             self?.openMicrophone.pillDismissed()
             self?.invocation?.answerLeft()
-            // 断线自动重连或会话准备阶段由程序切换/收起旧浮窗，绝不能误判为用户主动停止实时会话。
-            if let self, self.minicpmLive, !self.minicpmReconnecting, !self.invocationPreparing {
-                Task { await self.stopMiniCPM() }
+            // 回答卡片/提示条阅读计时到期自动淡出也会触发 dismissed，绝不能因此误杀运行中的实时会话；
+            // 用户主动结束已由停止按钮、快捷键与 60 秒空闲挂断显式处理。若实时会话仍在线，自动恢复常驻监听胶囊。
+            if let self, self.minicpmLive, !self.minicpmUserStopped, !self.minicpmReconnecting,
+               !self.invocationPreparing, self.minicpmSession != nil {
+                let paused = self.isMiniCPMPausedByTakeover
+                let badge = paused
+                    ? appText("MiniCPM-o 5.5 · Pausado (você assumiu o controle)",
+                              "MiniCPM-o 5.5 · Paused (user takeover)",
+                              chinese: "MiniCPM-o 5.5 · 已接管暂停")
+                    : appText("MiniCPM-o 5.5 · Ouvindo ao vivo",
+                              "MiniCPM-o 5.5 · Live listening",
+                              chinese: "MiniCPM-o 5.5 · 实时聆听中")
+                Task { @MainActor [weak self] in
+                    guard let self, self.minicpmLive, !self.minicpmUserStopped, !self.minicpmReconnecting else { return }
+                    await self.assembly.overlay.show(state: .listening, detail: badge)
+                }
             }
             self?.settled()
         }
@@ -2482,7 +2495,24 @@ final class AppComposition {
                         }
                     }
                 }
-                try await realtime.start()
+                // 建连瞬间偶遇代理/TLS 瞬断（NSURLError）时，在用户未停止前提下静默重试 1 次，避免 0.1 秒闪退。
+                do {
+                    try await realtime.start()
+                } catch {
+                    let isTransientNetwork = (error as NSError).domain == NSURLErrorDomain
+                        || { if case CPMDiveError.network = error { return true }; return false }()
+                    if isTransientNetwork, !minicpmUserStopped, !Task.isCancelled {
+                        ShortcutTrace.log("minicpm start transient network error=\(ShortcutTrace.describe(error)); retrying once", level: .warning)
+                        try? await Task.sleep(for: .milliseconds(350))
+                        guard !minicpmUserStopped, !Task.isCancelled else {
+                            await stopMiniCPM(userInitiated: true)
+                            return
+                        }
+                        try await realtime.start()
+                    } else {
+                        throw error
+                    }
+                }
                 if minicpmUserStopped || Task.isCancelled {
                     ShortcutTrace.log("minicpm start aborted after connect (user stopped)")
                     await stopMiniCPM(userInitiated: true)

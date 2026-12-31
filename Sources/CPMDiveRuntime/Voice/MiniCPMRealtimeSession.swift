@@ -351,7 +351,29 @@ public actor MiniCPMRealtimeSession {
         )
         let client = MiniCPMRealtimeClient(configuration: configuration, open: open)
         self.client = client
-        let stream = try await client.connect()
+        // 并行启动 WebSocket 建连与麦克风（含硬件回声消除），消除冷启动 ~2.5s 串行叠加延迟，
+        // 并确保浮窗显示“实时聆听中”时麦克风已真正开始采集，不再吞掉首轮开口前半句话。
+        let micFormat = AudioFormat(sampleRate: 16_000, channelCount: 1, encoding: .pcmInt16)
+        let wantVoiceProcessing = settings.generateAudio && !muted
+        let audioInput = dependencies.audioInput
+        async let connectStream = client.connect()
+        async let micStartup: Result<AsyncThrowingStream<AudioChunk, Error>, Error> = {
+            let config = AudioInputConfiguration(format: micFormat, voiceProcessing: wantVoiceProcessing)
+            do {
+                return .success(try await audioInput.start(config))
+            } catch {
+                return .failure(error)
+            }
+        }()
+        let stream: AsyncThrowingStream<MiniCPMRealtimeEvent, Error>
+        do {
+            stream = try await connectStream
+        } catch {
+            _ = await micStartup
+            await audioInput.stop()
+            throw error
+        }
+        let prestartedMic = await micStartup
         running = true
         let sid = await client.sessionID ?? ""
         negotiatedCapabilities = await client.sessionCapabilities
@@ -401,7 +423,7 @@ public actor MiniCPMRealtimeSession {
             }
         }
         captureTask = Task { [weak self] in
-            await self?.captureLoop()
+            await self?.captureLoop(initialMicResult: prestartedMic)
         }
         lastActivityAt = ContinuousClock.now
         ambientNoiseFloor = nil
@@ -870,15 +892,22 @@ public actor MiniCPMRealtimeSession {
         MiniCPMSpeechPolicy.localTTSAllowed(generateAudio: settings.generateAudio)
     }
 
-    private func captureLoop() async {
+    private func captureLoop(initialMicResult: Result<AsyncThrowingStream<AudioChunk, Error>, Error>? = nil) async {
         let format = AudioFormat(sampleRate: 16_000, channelCount: 1, encoding: .pcmInt16)
         // 静音模式下无需回声消除，直接关闭 voiceProcessing 以免触发蓝牙/外置声卡通道反复重配。
         var useVoiceProcessing = settings.generateAudio && !muted
         var didFallbackPlainMic = false
+        var pendingInitial = initialMicResult
         while running && !Task.isCancelled {
             let config = AudioInputConfiguration(format: format, voiceProcessing: useVoiceProcessing)
             do {
-                let stream = try await dependencies.audioInput.start(config)
+                let stream: AsyncThrowingStream<AudioChunk, Error>
+                if let initial = pendingInitial {
+                    pendingInitial = nil
+                    stream = try initial.get()
+                } else {
+                    stream = try await dependencies.audioInput.start(config)
+                }
                 var nextSendAt = ContinuousClock.now
                 let maxBufferedSamples = MiniCPMPCM.samplesPerUnit * 2
                 for try await chunk in stream {
