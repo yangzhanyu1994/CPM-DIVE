@@ -13,6 +13,16 @@
 
 Most voice/vision desktop agents still wrap turn-based `ASR → LLM → TTS` pipelines around periodic screenshots. **CPM DIVE** treats **MiniCPM-o 5.5** as a **real-time sensory & scheduling cortex** wired directly into macOS Accessibility, backed by non-blocking background tool execution, proactive event injection (`input.standalone_event`), hardware-level human takeover, and deterministic post-action verification.
 
+## Try It in 30 Seconds
+
+**[⬇ Download CPM-DIVE v0.2.1 (.dmg)](https://github.com/yangzhanyu1994/CPM-DIVE/releases/tag/v0.2.1)** — macOS 14+, signed, zero third-party dependencies, BYOK.
+
+1. Drag `CPM DIVE.app` to `/Applications` and open it.
+2. In **Settings**, add your **MiniCPM-o 5.5** API key (stored only in local macOS Keychain).
+3. Grant Accessibility & Input Monitoring (plus Screen Recording & Microphone for live vision/voice), then press **`Option + Shift + Space`** and just talk — you can interrupt it mid-sentence, and touching your mouse instantly takes control back.
+
+Prefer building from source? See [Quick Start](#quick-start-macos-14) below.
+
 ---
 
 ## Demo
