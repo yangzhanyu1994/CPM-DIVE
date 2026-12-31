@@ -109,7 +109,7 @@ public enum ShellCommandPolicy: Sendable {
             }
 
             if executable == "mv" {
-                // 仅放行带 `-n`（绝不覆盖同名文件）、不带 `-f`、无重定向且不触碰系统目录或废纸篓的安全移动。
+                // 仅放行带 `-n`（绝不覆盖同名文件）、不带 `-f`、无重定向且不触碰系统目录或废纸篓的安全移动/重命名。
                 let hasNoClobber = lower.range(of: #"\bmv\s+-[a-z]*n"#, options: .regularExpression) != nil
                 let hasForce = lower.range(of: #"\bmv\s+-[a-z]*f"#, options: .regularExpression) != nil
                 if hasNoClobber, !hasForce,
@@ -119,6 +119,29 @@ public enum ShellCommandPolicy: Sendable {
                     continue
                 }
                 return false
+            }
+
+            if executable == "cp" {
+                // 仅放行带 `-n`（绝不覆盖同名文件）、不带 `-f`、无重定向且不触碰系统目录的安全复制。
+                let hasNoClobber = lower.range(of: #"\bcp\s+-[a-z]*n"#, options: .regularExpression) != nil
+                let hasForce = lower.range(of: #"\bcp\s+-[a-z]*f"#, options: .regularExpression) != nil
+                if hasNoClobber, !hasForce,
+                   !containsUnsafeRedirection(lower),
+                   !targetsProtectedSystemPath(lower),
+                   !lower.contains(".trash") {
+                    continue
+                }
+                return false
+            }
+
+            if executable == "zip" || executable == "unzip" {
+                // zip 打包与 unzip -n（不覆盖已有文件）在用户目录内属于安全可逆操作；禁止覆盖或触碰系统目录。
+                if containsUnsafeRedirection(lower) || targetsProtectedSystemPath(lower) { return false }
+                if executable == "unzip",
+                   lower.range(of: #"\bunzip\s+-[a-z]*n"#, options: .regularExpression) == nil {
+                    return false
+                }
+                continue
             }
 
             if executable == "open" {

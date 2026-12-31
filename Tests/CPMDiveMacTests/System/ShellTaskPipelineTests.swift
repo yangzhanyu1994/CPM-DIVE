@@ -18,6 +18,12 @@ struct ShellTaskPipelineTests {
         #expect(ShellTaskPipeline.matches("运行快捷指令早安模式"))
         #expect(ShellTaskPipeline.matches("把桌面上两份文件移动到文件夹"))
         #expect(ShellTaskPipeline.matches("把桌面的两个表格放进归档文件夹"))
+        #expect(ShellTaskPipeline.matches("打开桌面上名为智能的文件夹，把里面的文件拖到桌面"))
+        #expect(ShellTaskPipeline.matches("把智能文件夹里的文件全部移出来放到桌面"))
+        #expect(ShellTaskPipeline.matches("打开下载文件夹"))
+        #expect(ShellTaskPipeline.matches("把桌面上的旧报告重命名为2026年报"))
+        #expect(ShellTaskPipeline.matches("把桌面上的智能文件夹打包压缩"))
+        #expect(ShellTaskPipeline.matches("把桌面上的文件复制到备份文件夹"))
 
         #expect(!ShellTaskPipeline.matches("去Aqara官网产品里看下都有什么产品整理到备忘录"))
         #expect(!ShellTaskPipeline.matches("关闭浏览器"))
@@ -26,13 +32,28 @@ struct ShellTaskPipelineTests {
         #expect(!ShellTaskPipeline.matches("打开WPS做一个表格"))
         #expect(!ShellTaskPipeline.matches("在WPS里新建表格并加上框线"))
         #expect(!ShellTaskPipeline.matches("打开访达把资料夹里X7说明书复制到桌面"))
+        #expect(!ShellTaskPipeline.matches("把GPT返回的结果整理成表格"))
 
-        // 安全策略验证：mv -n 不覆盖移动放行；不带 -n、带 -f 或移入废纸篓必须确认/拦截。
+        // 安全策略验证：mv -n / cp -Rn / zip / unzip -n 放行；不带 -n、带 -f 或移入废纸篓必须确认。
         #expect(ShellCommandPolicy.evaluate(#"mkdir -p "$HOME/Desktop/归档" && mv -n "$HOME/Desktop/a.xlsx" "$HOME/Desktop/b.xlsx" "$HOME/Desktop/归档/""#) == .allow)
+        #expect(ShellCommandPolicy.evaluate(#"mv -n "$HOME/Desktop/智能/a.xlsx" "$HOME/Desktop/" && open "$HOME/Desktop/智能""#) == .allow)
+        #expect(ShellCommandPolicy.evaluate(#"cp -Rn "$HOME/Desktop/智能" "$HOME/Desktop/智能_备份""#) == .allow)
+        #expect(ShellCommandPolicy.evaluate(#"zip -r "$HOME/Desktop/智能.zip" "$HOME/Desktop/智能""#) == .allow)
+        #expect(ShellCommandPolicy.evaluate(#"unzip -n "$HOME/Desktop/智能.zip" -d "$HOME/Desktop/解压""#) == .allow)
         if case .confirm = ShellCommandPolicy.evaluate(#"mv "$HOME/Desktop/a.xlsx" "$HOME/Desktop/归档/""#) {
             // expected
         } else {
             Issue.record("mv without -n must require confirmation")
+        }
+        if case .confirm = ShellCommandPolicy.evaluate(#"cp "$HOME/Desktop/a.xlsx" "$HOME/Desktop/归档/""#) {
+            // expected
+        } else {
+            Issue.record("cp without -n must require confirmation")
+        }
+        if case .confirm = ShellCommandPolicy.evaluate(#"unzip "$HOME/Desktop/智能.zip" -d "$HOME/Desktop/解压""#) {
+            // expected
+        } else {
+            Issue.record("unzip without -n must require confirmation")
         }
         if case .confirm = ShellCommandPolicy.evaluate(#"mv -nf "$HOME/Desktop/a.xlsx" "$HOME/Desktop/归档/""#) {
             // expected

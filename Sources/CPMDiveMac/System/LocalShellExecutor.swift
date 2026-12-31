@@ -259,25 +259,45 @@ public enum ShellTaskPipeline: Sendable {
         ]
         if !wantsGuiSpreadsheetApp, localFileCreate.contains(where: { lower.contains($0) }) { return true }
 
-        // 3. 本机文件目录查询、搜索、批量整理与本地无覆盖移动（不抢占显式要求操作访达/Finder 或复制的任务）。
+        // 3. 通用本机文件与文件夹操作引擎（查询、搜索、打开文件夹、全向移动/拖出/移入、安全复制、重命名、压缩解压、批量整理）。
+        // 显式排除要求操作访达 GUI、办公软件、浏览器、聊天软件或游戏等跨应用交互请求。
         let localFileOps = [
             "桌面有什么文件", "桌面上有什么", "桌面上有哪些", "桌面有哪些文件", "看看桌面有什么",
-            "下载目录有什么", "下载文件夹有什么", "文稿里有什么",
+            "下载目录有什么", "下载文件夹有什么", "文稿里有什么", "文件夹里有什么", "文件夹里面有什么",
             "查找文件", "找一下文件", "搜一下文件", "搜一下电脑里的文件", "批量改名", "批量重命名",
             "整理桌面文件", "按类型整理桌面", "归档桌面", "归类桌面",
         ]
         if localFileOps.contains(where: { lower.contains($0) }) { return true }
 
-        let explicitFinderOrCopy = lower.contains("访达") || lower.contains("finder")
-            || lower.contains("复制") || lower.contains("拷贝") || lower.contains("copy")
-        if !explicitFinderOrCopy {
-            let localDirCues = ["桌面", "下载", "文稿", "desktop", "downloads", "documents"]
-            let moveVerbs = ["移动", "移到", "移进", "移入", "挪到", "放进", "放到", "放进", "归类到", "移至", "move "]
-            let folderTargets = ["文件夹", "目录", "folder", "directory"]
-            if localDirCues.contains(where: { lower.contains($0) }),
-               moveVerbs.contains(where: { lower.contains($0) }),
-               folderTargets.contains(where: { lower.contains($0) }) {
-                return true
+        let excludedGuiApps = [
+            "访达", "finder", "wps", "excel", "numbers", "chatgpt", "gpt", "浏览器", "chrome", "safari",
+            "备忘录", "微信", "2048", "切水果", "说明书",
+        ]
+        if !excludedGuiApps.contains(where: { lower.contains($0) }) {
+            let fileSystemObjects = [
+                "文件夹", "目录", "文件", "桌面", "下载", "文稿", "压缩包",
+                "folder", "directory", "file", "desktop", "downloads", "documents",
+            ]
+            let fileSystemActions = [
+                // 双向移动/拖出/拖入/挪动/归类（支持 桌面↔文件夹、子文件夹↔桌面、下载↔桌面 等任意方向）
+                "移动", "移到", "移出", "移进", "移入", "移至", "挪到", "挪出", "挪进",
+                "拖到", "拖出", "拖回", "拖进", "拉到", "拉出", "拉回", "放到", "放进", "拿出", "拿出来",
+                "归档", "归类", "整理到", "整理进", "全部移", "全都移",
+                // 安全复制、重命名、打包压缩、解压、打开文件夹、统计列表
+                "复制", "拷贝", "备份到", "重命名", "改名", "压缩", "打包", "解压",
+                "move ", "drag ", "rename", "zip ", "unzip ", "archive",
+            ]
+            let hasFSObject = fileSystemObjects.contains(where: { lower.contains($0) })
+            let hasFSAction = fileSystemActions.contains(where: { lower.contains($0) })
+            // 明确操作某个本地文件夹（如“打开桌面上叫智能的文件夹”）或执行上述通用文件操作
+            let opensLocalFolder = (lower.contains("打开") || lower.contains("open "))
+                && (lower.contains("文件夹") || lower.contains("目录") || lower.contains("folder"))
+            if (hasFSObject && hasFSAction) || opensLocalFolder {
+                // 至少要带一个明确本机文件/目录上下文（桌面/下载/文稿/文件夹/目录/压缩包），防止误拦截普通网页/文本复制。
+                let groundedLocalScope = ["桌面", "下载", "文稿", "文件夹", "目录", "压缩包", "desktop", "downloads", "documents", "folder", "directory"]
+                if groundedLocalScope.contains(where: { lower.contains($0) }) {
+                    return true
+                }
             }
         }
 
@@ -418,8 +438,14 @@ public enum ShellTaskPipeline: Sendable {
         Convert the user's request into ONE safe, self-contained macOS zsh command (no sudo, no reading ~/.ssh or Keychains or env secrets).
         Guidelines:
         - Use $HOME/Desktop, $HOME/Downloads, $HOME/Documents for user folders.
-        - When moving files into a folder, ALWAYS use `mv -n` (never overwrite existing files) and move ALL matching files requested by the user in ONE single command (create the target folder with `mkdir -p` first if needed). Quote every filename containing spaces or non-ASCII characters. Prefer exact filenames from LOCAL_DIRECTORY_LISTING when provided, and print moved filenames so the user gets clear confirmation.
-        - To create an Excel/spreadsheet file without opening slow login dialogs: use python3 to write a clean .xlsx (with openpyxl if installed, or pure stdlib zipfile OOXML with thin cell borders when borders/formatting are requested, else UTF-8-BOM .csv) on $HOME/Desktop and run `open "<filepath>"` so the user sees it immediately.
+        - Moving / dragging / renaming files or folders (in ANY direction: Desktop -> folder, folder -> Desktop, Downloads -> Desktop, etc.):
+          * ALWAYS use `mv -n` (never overwrite existing files; NEVER use `mv -f`).
+          * Move ALL matching files in ONE single command using exact paths from LOCAL_DIRECTORY_LISTING (create target folder with `mkdir -p` first if needed).
+          * Never rely on fragile unquoted globs when exact file names are listed in LOCAL_DIRECTORY_LISTING; quote every path containing spaces or non-ASCII characters.
+          * If the user asked to open a folder (or to see the result in Finder), also append `open "<folder_path>"` (and echo moved file names cleanly).
+        - Copying files safely: ALWAYS use `cp -Rn` (never overwrite).
+        - Archiving / extracting: use `zip -r` or `unzip -n` (never overwrite).
+        - Creating an Excel/spreadsheet file without opening slow login dialogs: use python3 to write a clean .xlsx on $HOME/Desktop and run `open "<filepath>"`.
         - Keep commands concise, deterministic, and single-shot.
         Output STRICT JSON only (no markdown fences):
         {"summary":"10字以内中文简述","command":"exact zsh command"}
@@ -443,23 +469,28 @@ public enum ShellTaskPipeline: Sendable {
         return parsePlannedCommand(raw)
     }
 
-    /// 采集用户提及的桌面/下载/文稿目录当前真实文件与文件夹清单（不读文件内容、不碰隐藏文件），供命令生成精准引用全部目标文件。
+    /// 采集桌面/下载/文稿目录的 2 层真实文件与子文件夹清单（不读文件内容、跳过隐藏文件），
+    /// 优先展开名称出现在用户请求中的子文件夹，供命令生成精准处理跨文件夹移动、拖出、重命名与压缩等通用文件操作。
     private static func localDirectoryListingContext(for request: String) -> String {
         let lower = request.lowercased()
         var targets: [(label: String, url: URL)] = []
         let home = URL.homeDirectory
-        if lower.contains("桌面") || lower.contains("desktop") {
+        let mentionsDesktop = lower.contains("桌面") || lower.contains("desktop")
+        let mentionsDownloads = lower.contains("下载") || lower.contains("downloads")
+        let mentionsDocuments = lower.contains("文稿") || lower.contains("documents")
+        let mentionsGenericFolderOrFile = lower.contains("文件夹") || lower.contains("目录") || lower.contains("folder") || lower.contains("文件")
+        if mentionsDesktop || (!mentionsDownloads && !mentionsDocuments && mentionsGenericFolderOrFile) {
             targets.append(("$HOME/Desktop", home.appendingPathComponent("Desktop", isDirectory: true)))
         }
-        if lower.contains("下载") || lower.contains("downloads") {
+        if mentionsDownloads {
             targets.append(("$HOME/Downloads", home.appendingPathComponent("Downloads", isDirectory: true)))
         }
-        if lower.contains("文稿") || lower.contains("documents") {
+        if mentionsDocuments {
             targets.append(("$HOME/Documents", home.appendingPathComponent("Documents", isDirectory: true)))
         }
         guard !targets.isEmpty else { return "" }
         let fm = FileManager.default
-        var lines: [String] = ["LOCAL_DIRECTORY_LISTING (exact names on disk):"]
+        var lines: [String] = ["LOCAL_DIRECTORY_LISTING (exact names on disk, 2 levels):"]
         for (label, dir) in targets {
             guard let items = try? fm.contentsOfDirectory(
                 at: dir,
@@ -472,9 +503,46 @@ public enum ShellTaskPipeline: Sendable {
                 return d1 > d2
             }
             lines.append("\(label):")
-            for item in sorted.prefix(60) {
+            var expandedDirs = 0
+            // 名称被用户请求点名的子文件夹优先展开，其余按最近修改时间展开（最多 12 个子目录，每目录最多 25 项）。
+            let orderedForListing = sorted.sorted { lhs, rhs in
+                let m1 = lower.contains(lhs.lastPathComponent.lowercased())
+                let m2 = lower.contains(rhs.lastPathComponent.lowercased())
+                if m1 != m2 { return m1 }
+                return false
+            }
+            for item in orderedForListing.prefix(60) {
                 let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-                lines.append("  \(isDir ? "[DIR]" : "[FILE]") \(item.lastPathComponent)")
+                let name = item.lastPathComponent
+                if isDir {
+                    lines.append("  [DIR] \(name)/")
+                    if expandedDirs < 12,
+                       let subItems = try? fm.contentsOfDirectory(
+                           at: item,
+                           includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                           options: [.skipsHiddenFiles]
+                       ) {
+                        expandedDirs += 1
+                        let sortedSub = subItems.sorted { lhs, rhs in
+                            let d1 = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                            let d2 = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                            return d1 > d2
+                        }
+                        if sortedSub.isEmpty {
+                            lines.append("    (empty)")
+                        } else {
+                            for sub in sortedSub.prefix(25) {
+                                let subIsDir = (try? sub.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                                lines.append("    - \(subIsDir ? "[DIR]" : "[FILE]") \(sub.lastPathComponent)")
+                            }
+                            if sortedSub.count > 25 {
+                                lines.append("    - ... (+\(sortedSub.count - 25) more)")
+                            }
+                        }
+                    }
+                } else {
+                    lines.append("  [FILE] \(name)")
+                }
             }
         }
         return lines.count > 1 ? lines.joined(separator: "\n") : ""
