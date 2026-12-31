@@ -464,9 +464,12 @@ struct SpreadsheetTaskPipelineTests {
         // 1. 含前置“打开/操作/问 GPT”动作的复合指令必须放行，绝不抢跑造假表。
         #expect(!SpreadsheetTaskPipeline.matches("操作GPT完成任务并把结果整理成表格"))
         #expect(!SpreadsheetTaskPipeline.matches("打开ChatGPT问一下各型号价格然后做成表格"))
-        // 已有结果、明确要求整理 GPT 返回内容成表 -> 命中且标记必须读取真实源文本。
+        // 已有结果、明确要求整理 GPT 返回内容成表或新建 WPS 文件 -> 命中且标记必须读取真实源文本。
         #expect(SpreadsheetTaskPipeline.matches("把GPT返回的结果整理成表格"))
+        #expect(SpreadsheetTaskPipeline.matches("整理GPT内容新建一个WPS文件"))
+        #expect(!SpreadsheetTaskPipeline.matches("用WPS新建一个PPT演示文稿"))
         #expect(SpreadsheetTaskPipeline.needsForegroundSourceContext("把GPT返回的结果整理成表格"))
+        #expect(SpreadsheetTaskPipeline.needsForegroundSourceContext("整理GPT内容新建一个WPS文件"))
 
         struct CapturingGenerator: GeneratorProvider {
             let id = ProviderID(rawValue: "gemini")

@@ -119,9 +119,13 @@ public enum SpreadsheetTaskPipeline: Sendable {
            createVerbs.contains(where: { lower.contains($0) }) {
             return true
         }
-        // “用WPS/打开WPS + 做一个XX表 / 录入销售数据 / 加上框线” 等表格创作与排版需求。
+        // “用WPS/打开WPS + 做一个XX表 / 录入销售数据 / 加上框线 / 新建WPS文件” 等表格创作与排版需求（排除 PPT/Word 演示文稿）。
+        let nonSpreadsheetWPS = ["ppt", "演示", "幻灯片", "word", "docx", "文字文档", "pdf"]
         if (lower.contains("wps") || lower.contains("excel") || lower.contains("numbers")),
-           (lower.contains("表") || lower.contains("sheet") || lower.contains("table") || lower.contains("数据") || lower.contains("销量") || lower.contains("框线") || lower.contains("公式")),
+           !nonSpreadsheetWPS.contains(where: { lower.contains($0) }),
+           (lower.contains("表") || lower.contains("sheet") || lower.contains("table")
+            || lower.contains("文件") || lower.contains("内容") || lower.contains("结果") || lower.contains("回复")
+            || lower.contains("数据") || lower.contains("销量") || lower.contains("框线") || lower.contains("公式") || lower.contains("清单")),
            createVerbs.contains(where: { lower.contains($0) }) {
             return true
         }
