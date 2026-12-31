@@ -351,29 +351,7 @@ public actor MiniCPMRealtimeSession {
         )
         let client = MiniCPMRealtimeClient(configuration: configuration, open: open)
         self.client = client
-        // 并行启动 WebSocket 建连与麦克风（含硬件回声消除），消除冷启动 ~2.5s 串行叠加延迟，
-        // 并确保浮窗显示“实时聆听中”时麦克风已真正开始采集，不再吞掉首轮开口前半句话。
-        let micFormat = AudioFormat(sampleRate: 16_000, channelCount: 1, encoding: .pcmInt16)
-        let wantVoiceProcessing = settings.generateAudio && !muted
-        let audioInput = dependencies.audioInput
-        async let connectStream = client.connect()
-        async let micStartup: Result<AsyncThrowingStream<AudioChunk, Error>, Error> = {
-            let config = AudioInputConfiguration(format: micFormat, voiceProcessing: wantVoiceProcessing)
-            do {
-                return .success(try await audioInput.start(config))
-            } catch {
-                return .failure(error)
-            }
-        }()
-        let stream: AsyncThrowingStream<MiniCPMRealtimeEvent, Error>
-        do {
-            stream = try await connectStream
-        } catch {
-            _ = await micStartup
-            await audioInput.stop()
-            throw error
-        }
-        let prestartedMic = await micStartup
+        let stream = try await client.connect()
         running = true
         let sid = await client.sessionID ?? ""
         negotiatedCapabilities = await client.sessionCapabilities
@@ -409,8 +387,12 @@ public actor MiniCPMRealtimeSession {
         } else {
             onLog?("minicpm connected session=\(sid) mode=\(settings.mode.rawValue)")
         }
-        await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
-        eventsContinuation.yield(.listening)
+        let audioReadyBadge = appText(
+            "MiniCPM-o 5.5 · Preparando microfone…",
+            "MiniCPM-o 5.5 · Starting microphone…",
+            chinese: "MiniCPM-o 5.5 · 正在启动麦克风…"
+        )
+        await dependencies.overlay?.show(state: .thinking, detail: audioReadyBadge)
 
         eventTask = Task { [weak self] in
             do {
@@ -423,7 +405,7 @@ public actor MiniCPMRealtimeSession {
             }
         }
         captureTask = Task { [weak self] in
-            await self?.captureLoop(initialMicResult: prestartedMic)
+            await self?.captureLoop()
         }
         lastActivityAt = ContinuousClock.now
         ambientNoiseFloor = nil
@@ -892,21 +874,20 @@ public actor MiniCPMRealtimeSession {
         MiniCPMSpeechPolicy.localTTSAllowed(generateAudio: settings.generateAudio)
     }
 
-    private func captureLoop(initialMicResult: Result<AsyncThrowingStream<AudioChunk, Error>, Error>? = nil) async {
+    private func captureLoop() async {
         let format = AudioFormat(sampleRate: 16_000, channelCount: 1, encoding: .pcmInt16)
         // 静音模式下无需回声消除，直接关闭 voiceProcessing 以免触发蓝牙/外置声卡通道反复重配。
         var useVoiceProcessing = settings.generateAudio && !muted
         var didFallbackPlainMic = false
-        var pendingInitial = initialMicResult
+        var announcedListening = false
         while running && !Task.isCancelled {
             let config = AudioInputConfiguration(format: format, voiceProcessing: useVoiceProcessing)
             do {
-                let stream: AsyncThrowingStream<AudioChunk, Error>
-                if let initial = pendingInitial {
-                    pendingInitial = nil
-                    stream = try initial.get()
-                } else {
-                    stream = try await dependencies.audioInput.start(config)
+                let stream = try await dependencies.audioInput.start(config)
+                if !announcedListening, running, !Task.isCancelled {
+                    announcedListening = true
+                    await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
+                    eventsContinuation.yield(.listening)
                 }
                 var nextSendAt = ContinuousClock.now
                 let maxBufferedSamples = MiniCPMPCM.samplesPerUnit * 2
@@ -1012,6 +993,9 @@ public actor MiniCPMRealtimeSession {
             audio: padded,
             jpegFrame: frame
         )
+        if unitIndex == 0 {
+            onLog?("minicpm unit0 sent mode=\(settings.mode.rawValue) hasFrame=\(frame != nil) frameBytes=\(frame?.count ?? 0)")
+        }
         timeline.record(.unitSent, anonymousID: unitInputID, status: settings.mode.rawValue)
         unitIndex += 1
     }
@@ -1201,6 +1185,7 @@ public actor MiniCPMRealtimeSession {
             }
             if !text.isEmpty {
                 if spokenText.isEmpty {
+                    onLog?("minicpm reply turn started hasAudio=\(audio != nil && !(audio?.isEmpty ?? true))")
                     spokenFeedbackCount += 1
                     if firstBargeInStopRelativeMs != nil, postBargeInReplyRelativeMs == nil {
                         postBargeInReplyRelativeMs = relativeMsNow()

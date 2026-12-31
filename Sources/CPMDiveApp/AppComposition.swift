@@ -1431,6 +1431,13 @@ final class AppComposition {
         invocationPreparing = true
         Task { [self] in
             if !isReconnect {
+                // 按下快捷键第一时间（<50ms）即弹出视觉反馈，避免网络建连耗时 1–4s 时让用户误以为快捷键无响应。
+                let connectingBadge = appText(
+                    "MiniCPM-o 5.5 · Conectando…",
+                    "MiniCPM-o 5.5 · Connecting…",
+                    chinese: "MiniCPM-o 5.5 · 正在连接…"
+                )
+                await assembly.overlay.show(state: .thinking, detail: connectingBadge)
                 _ = await minicpmConnectionControl.beginNewUserSession()
             }
             let pausedAcrossReconnect = await minicpmConnectionControl.pausedByTakeover
