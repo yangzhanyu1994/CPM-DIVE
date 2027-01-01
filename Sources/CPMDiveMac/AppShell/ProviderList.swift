@@ -472,13 +472,22 @@ struct ProviderList: View {
                 Text(section.localizedExplanation).font(.callout).foregroundStyle(Color.setupSecondary)
             }
             DecisionKeyNote(model: model, selection: selection)
-            if selection.group == .voice, model.minicpmSettings.enabled {
-                Text(appText("O MiniCPM-o 5.5 em tempo real está em uso. Os provedores de voz abaixo não conduzem essa conversa.",
-                             "MiniCPM-o 5.5 realtime is in use. The voice providers below do not run that conversation.",
-                             chinese: "MiniCPM-o 5.5 全双工当前使用中。下面的语音服务商不会用于这次实时对话。"))
-                    .font(.callout)
-                    .foregroundStyle(Color.setupSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            if selection.group == .voice {
+                if model.minicpmSettings.enabled {
+                    Text(appText("O MiniCPM-o 5.5 em tempo real está em uso. Os provedores de voz abaixo não conduzem essa conversa.",
+                                 "MiniCPM-o 5.5 realtime is in use. The voice providers below do not run that conversation.",
+                                 chinese: "MiniCPM-o 5.5 全双工当前使用中。下面的语音服务商不会用于这次实时对话。"))
+                        .font(.callout)
+                        .foregroundStyle(Color.setupSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(appText("Para conversa em tempo real com MiniCPM-o 5.5 (ModelBest), configure na aba Voz.",
+                                 "To use MiniCPM-o 5.5 (ModelBest) realtime voice, configure it in the Voice tab.",
+                                 chinese: "如需配置 MiniCPM-o 5.5（ModelBest）全双工实时语音，请前往左侧「语音」页。"))
+                        .font(.callout)
+                        .foregroundStyle(Color.setupSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             if model.state.currentStep == .completed && selection.group == .decision {
                 Toggle(appText("Usar só o modo local, sem internet", "Use only local mode, no internet", chinese: "仅使用本地模式，不联网"), isOn: Binding(
@@ -543,21 +552,38 @@ struct ProviderList: View {
     }
 }
 
-/// What the "+" offers.
+/// What the "+" offers, scoped to the active provider tab so adding a voice provider never jumps to Text.
 struct NewProviderMenu: View {
     let model: ShellModel
     let selection: ProviderSelection
     let close: () -> Void
 
+    static func filteredChoices(for group: ProviderFunctionGroup, from choices: [NewProvider]) -> [NewProvider] {
+        switch group {
+        case .decision:
+            return choices.filter { $0.sharedKeyService != nil }
+        case .text:
+            return choices
+        case .voice:
+            return []
+        }
+    }
+
+    static func filteredPresets(for group: ProviderFunctionGroup, from presets: [ConfiguredProvider]) -> [ConfiguredProvider] {
+        presets.filter { $0.functionGroup == group }
+    }
+
     var body: some View {
+        let choices = Self.filteredChoices(for: selection.group, from: model.newProviderChoices)
+        let presets = Self.filteredPresets(for: selection.group, from: model.remainingPresets)
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(model.newProviderChoices, id: \.self) { kind in
+            ForEach(choices, id: \.self) { kind in
                 Button(kind.title) {
                     close()
                     selection.add(kind)
                 }
             }
-            ForEach(model.remainingPresets, id: \.id) { entry in
+            ForEach(presets, id: \.id) { entry in
                 Button(entry.displayName ?? entry.type.defaultDisplayName) {
                     close()
                     model.perform {
@@ -565,6 +591,22 @@ struct NewProviderMenu: View {
                         selection.open(entry)
                     }
                 }
+            }
+            if choices.isEmpty && presets.isEmpty {
+                Text(appText("Todos os provedores integrados desta aba já foram adicionados.",
+                             "All built-in providers for this tab are already added.",
+                             chinese: "该分类下的所有内置服务商均已添加。"))
+                    .font(.callout)
+                    .foregroundStyle(Color.setupSecondary)
+            }
+            if selection.group == .voice {
+                Text(appText("MiniCPM-o 5.5 (ModelBest) é configurado na aba Voz.",
+                             "Configure MiniCPM-o 5.5 (ModelBest) realtime voice in the Voice tab.",
+                             chinese: "MiniCPM-o 5.5（ModelBest）实时语音请在左侧「语音」页配置。"))
+                    .font(.caption)
+                    .foregroundStyle(Color.setupSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 2)
             }
         }.padding().buttonStyle(SetupButtonStyle())
     }

@@ -225,6 +225,30 @@ struct SharedKeyProviderTests {
         #expect(selection.group == .text)
     }
 
+    /// Issue #7: "+" 菜单按当前 Tab 分组过滤，在语音页只列出语音服务商，避免误选文本服务商跳走。
+    @Test func newProviderMenuFiltersChoicesAndPresetsByActiveGroup() {
+        let allChoices = NewProvider.allCases
+        let allPresets = ShellModel.presets
+
+        let voiceChoices = NewProviderMenu.filteredChoices(for: .voice, from: allChoices)
+        let voicePresets = NewProviderMenu.filteredPresets(for: .voice, from: allPresets)
+        #expect(voiceChoices.isEmpty)
+        #expect(!voicePresets.isEmpty)
+        #expect(voicePresets.allSatisfy { $0.functionGroup == .voice })
+        #expect(voicePresets.contains { $0.id.rawValue == "doubao-asr" })
+        #expect(voicePresets.contains { $0.id.rawValue == "openai-stt" })
+
+        let decisionChoices = NewProviderMenu.filteredChoices(for: .decision, from: allChoices)
+        #expect(decisionChoices == [.openCode, .quebraGalho])
+        let decisionPresets = NewProviderMenu.filteredPresets(for: .decision, from: allPresets)
+        #expect(decisionPresets.allSatisfy { $0.functionGroup == .decision })
+
+        let textChoices = NewProviderMenu.filteredChoices(for: .text, from: allChoices)
+        #expect(textChoices.contains(.modelBest))
+        let textPresets = NewProviderMenu.filteredPresets(for: .text, from: allPresets)
+        #expect(textPresets.allSatisfy { $0.functionGroup == .text })
+    }
+
     @Test func changingTheModelInTheEditorChangesTheRoute() async throws {
         let harness = try Harness()
         defer { harness.clean() }
