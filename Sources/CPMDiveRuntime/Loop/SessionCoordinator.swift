@@ -5582,8 +5582,14 @@ public actor SessionCoordinator {
         let seenButCut = pointHits.contains { hit in
             !hit.isOwnVersaillesUI && pointHitElement(hit) == nil
         }
+        let accessibilityReadable = StepRefusal.isAccessibilityReadable(in: currentObservation?.snapshot)
         if !Self.isBlock(decision), let refusal = (seenButCut ? StepRefusal.unseenElement(at: step.action) : nil)
-            ?? StepRefusal.check(step.action, target: approvedTarget, application: gateContext.focusedApp) {
+            ?? StepRefusal.check(
+                step.action,
+                target: approvedTarget,
+                application: gateContext.focusedApp,
+                accessibilityReadable: accessibilityReadable
+            ) {
             let outcome: ActionOutcome = .failed(reason: refusal.reason)
             await dependencies.journal.record(step: step, outcome: outcome, duration: .zero, effectApplied: false)
             await dependencies.eventBus.publish(.stepFinished(step, outcome))
@@ -5695,11 +5701,24 @@ public actor SessionCoordinator {
         // Hand over the very element the gate evaluated; the executor acts on it or refuses.
         let marked = ExistingTextProtection.marked(step, request: currentRequestText)
         let target = scroll != nil && observationIsUnanswered ? nil : approvedTarget
+        let allowUnreadablePointTyping = !accessibilityReadable
+            && target == nil
+            && gateContext.focusedApp != nil
+            && !seenButCut
+            && !gateContext.pointHitIsSecure
+            && !gateContext.pointHitIsOwnVersaillesUI
         var executionResult = if reobserveAfter, afterwards.endsTheRequest, AfterStep.isClick(step.action) {
             await dependencies.executor.executeLastStep(
                 marked, approvedTarget: target, approvedDropTarget: approvedDropTarget,
                 approvedApplication: gateContext.focusedApp, openURLWith: urlApplication(for: step),
                 scrollPoint: scroll?.point
+            )
+        } else if allowUnreadablePointTyping {
+            await dependencies.executor.executeStep(
+                marked, approvedTarget: target, approvedDropTarget: approvedDropTarget,
+                approvedApplication: gateContext.focusedApp, openURLWith: urlApplication(for: step),
+                scrollPoint: scroll?.point,
+                allowUnreadablePointTyping: true
             )
         } else {
             await dependencies.executor.executeStep(

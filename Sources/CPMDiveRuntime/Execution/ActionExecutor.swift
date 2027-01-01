@@ -499,7 +499,24 @@ public struct ActionExecutor: Sendable {
     ) async -> ActionExecutionResult {
         await run(
             step, approvedTarget: approvedTarget, approvedDropTarget: approvedDropTarget,
-            approvedApplication: approvedApplication, openURLWith: openURLWith, scrollPoint: scrollPoint, isLast: false
+            approvedApplication: approvedApplication, openURLWith: openURLWith, scrollPoint: scrollPoint,
+            allowUnreadablePointTyping: false, isLast: false
+        )
+    }
+
+    public func executeStep(
+        _ step: ActionStep,
+        approvedTarget: ScreenElement?,
+        approvedDropTarget: ScreenElement?,
+        approvedApplication: AppRef?,
+        openURLWith: AppRef?,
+        scrollPoint: Point?,
+        allowUnreadablePointTyping: Bool
+    ) async -> ActionExecutionResult {
+        await run(
+            step, approvedTarget: approvedTarget, approvedDropTarget: approvedDropTarget,
+            approvedApplication: approvedApplication, openURLWith: openURLWith, scrollPoint: scrollPoint,
+            allowUnreadablePointTyping: allowUnreadablePointTyping, isLast: false
         )
     }
 
@@ -513,7 +530,8 @@ public struct ActionExecutor: Sendable {
     ) async -> ActionExecutionResult {
         await run(
             step, approvedTarget: approvedTarget, approvedDropTarget: approvedDropTarget,
-            approvedApplication: approvedApplication, openURLWith: openURLWith, scrollPoint: scrollPoint, isLast: true
+            approvedApplication: approvedApplication, openURLWith: openURLWith, scrollPoint: scrollPoint,
+            allowUnreadablePointTyping: false, isLast: true
         )
     }
 
@@ -538,6 +556,7 @@ public struct ActionExecutor: Sendable {
         approvedApplication: AppRef?,
         openURLWith: AppRef?,
         scrollPoint: Point?,
+        allowUnreadablePointTyping: Bool,
         isLast: Bool
     ) async -> ActionExecutionResult {
         await trail.end()
@@ -588,6 +607,7 @@ public struct ActionExecutor: Sendable {
                         approvedDropTarget: approvedDropTarget,
                         approvedApplication: approvedApplication,
                         openURLWith: openURLWith,
+                        allowUnreadablePointTyping: allowUnreadablePointTyping,
                         replacingAllowed: step.userAskedToReplaceText,
                         replacesFieldText: step.replacesFieldText,
                         readsBackText: step.rationale != ActionStep.directWriteRationale,
@@ -599,7 +619,8 @@ public struct ActionExecutor: Sendable {
                         try await self.performAction(
                             step.action, scrollPoint: scrollPoint, approvedTarget: approvedTarget,
                             approvedDropTarget: approvedDropTarget, approvedApplication: approvedApplication,
-                            openURLWith: openURLWith, replacingAllowed: false, style: style, tracker: tracker,
+                            openURLWith: openURLWith, allowUnreadablePointTyping: allowUnreadablePointTyping,
+                            replacingAllowed: false, style: style, tracker: tracker,
                             pointer: pointer
                         )
                     }
@@ -812,6 +833,7 @@ public struct ActionExecutor: Sendable {
         approvedDropTarget: ScreenElement?,
         approvedApplication: AppRef?,
         openURLWith: AppRef?,
+        allowUnreadablePointTyping: Bool = false,
         replacingAllowed: Bool,
         replacesFieldText: Bool = false,
         readsBackText: Bool = true,
@@ -886,6 +908,33 @@ public struct ActionExecutor: Sendable {
             try await mouse({ .scroll(at: $0, dx: dx, dy: dy) }, at: point, orElse: .anywhere, on: element, pulse: false,
                             context: context)
             await tracker.markEffectApplied()
+
+        case let .typeText(text, .some(.point(point)))
+            where allowUnreadablePointTyping && approvedTarget == nil && approvedApplication != nil:
+            // 自绘 UI 应用完全未暴露 AX 控件树时的安全坐标盲打降级：
+            // 仅在前台应用确认未切走、坐标点落在该应用最前无遮挡窗口且非密码框时，点击建立焦点后直接发送合成键入。
+            guard !ControlCharacterPolicy.containsForbidden(text) else { throw TargetResolutionError.controlCharacter }
+            guard let app = approvedApplication else { return }
+            try await bringToFront(app)
+            guard await isFrontmost(app) else { throw TargetResolutionError.appLeftFront(app.name) }
+            guard await accessibility.windowInFront(of: app, at: point) != nil else {
+                throw TargetResolutionError.appLeftFront(app.name)
+            }
+            if let hit = try? await accessibility.element(at: point),
+               [hit.rawRole, hit.subrole].contains("AXSecureTextField") {
+                throw TargetResolutionError.secureFieldAtPoint
+            }
+            await awaitPointer(at: point, pulse: true, context: context)
+            try Task.checkCancellation()
+            await tracker.use(.mouse)
+            try await input.execute(.click(button: .left, at: point, count: 1))
+            await tracker.markEffectApplied()
+            guard !text.isEmpty else { return }
+            try await clock.sleep(for: .milliseconds(120))
+            try Task.checkCancellation()
+            guard await isFrontmost(app) else { throw TargetResolutionError.appLeftFront(app.name) }
+            await tracker.use(.keys)
+            try await input.execute(.typeText(text))
 
         case let .typeText(text, target):
             var field = try await focusTarget(target ?? .focused, context: context)

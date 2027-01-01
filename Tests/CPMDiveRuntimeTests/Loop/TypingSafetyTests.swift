@@ -271,3 +271,117 @@ struct NotSentFailureTests {
         #expect(result.effectApplied)
     }
 }
+
+/// 模拟网易云音乐 / Steam CEF 这类未实现 AX 控件树但 CGWindowList 可见窗口的自绘 UI 应用。
+private final class SelfDrawnAppReader: AccessibilityReader, @unchecked Sendable {
+    let app: AppRef
+    let windowFrame: Rect
+    var isWindowFrontmost = true
+    var hitElement: ScreenElement?
+
+    init(app: AppRef, windowFrame: Rect = Rect(x: 0, y: 0, width: 1200, height: 800)) {
+        self.app = app
+        self.windowFrame = windowFrame
+    }
+
+    func frontmostApplication() async throws -> AppRef? { isWindowFrontmost ? app : nil }
+    func snapshot(_ query: AccessibilityQuery) async throws -> AccessibilitySnapshot {
+        AccessibilitySnapshot(app: app, windowTitle: nil, elements: [], capturedAt: Date(), truncated: false, focusedElement: nil)
+    }
+    func element(at point: Point) async throws -> ScreenElement? { hitElement }
+    func perform(_ actionName: String, on element: ElementID) async throws { throw CPMDiveError.elementNotFound(element) }
+    func setValue(_ value: String, on element: ElementID) async throws { throw CPMDiveError.elementNotFound(element) }
+    func focus(_ element: ElementID) async throws { throw CPMDiveError.elementNotFound(element) }
+    func changes(for app: AppRef?) -> AsyncStream<AccessibilityChange> { AsyncStream { $0.finish() } }
+    func windowInFront(of app: AppRef, at point: Point?) async -> Rect? {
+        guard isWindowFrontmost, app.pid == self.app.pid else { return nil }
+        if let point, !windowFrame.contains(point) { return nil }
+        return windowFrame
+    }
+}
+
+@Suite("Inaccessible self-drawn UI typing fallback (#9)")
+struct InaccessibleSelfDrawnUITests {
+    @Test func detectsAccessibilityReadabilityFromSnapshot() {
+        let empty = AccessibilitySnapshot(app: LoopTestFixtures.sampleApp, windowTitle: nil, elements: [], capturedAt: Date(), truncated: false, focusedElement: nil)
+        #expect(!StepRefusal.isAccessibilityReadable(in: empty))
+
+        let shellWindow = ScreenElement(id: ElementID(rawValue: "w1"), role: .window, rawRole: "AXWindow", frame: Rect(x: 0, y: 0, width: 800, height: 600), app: LoopTestFixtures.sampleApp)
+        let windowOnly = AccessibilitySnapshot(app: LoopTestFixtures.sampleApp, windowTitle: "Steam", elements: [shellWindow], capturedAt: Date(), truncated: false, focusedElement: nil)
+        #expect(!StepRefusal.isAccessibilityReadable(in: windowOnly))
+
+        #expect(StepRefusal.isAccessibilityReadable(in: liveReader().capture()))
+        #expect(StepRefusal.isAccessibilityReadable(in: nil))
+    }
+
+    @Test func reportsAccurateMessageInsteadOfClickFieldLoopWhenAXIsUnreadable() throws {
+        let typeRefusal = try #require(StepRefusal.check(
+            .typeText(text: "周杰伦", into: .focused),
+            target: nil,
+            application: LoopTestFixtures.sampleApp,
+            accessibilityReadable: false
+        ))
+        #expect(typeRefusal.reason == "Front application does not expose accessibility controls")
+        #expect(!typeRefusal.userMessage.contains("Click the field"))
+        #expect(!typeRefusal.userMessage.contains("请先点击输入框"))
+
+        // 明确给出屏幕坐标且已锁定前台应用时，允许进入安全坐标盲打降级。
+        #expect(StepRefusal.check(
+            .typeText(text: "周杰伦", into: .point(Point(x: 400, y: 60))),
+            target: nil,
+            application: LoopTestFixtures.sampleApp,
+            accessibilityReadable: false
+        ) == nil)
+
+        // 正常支持 AX 的应用依然要求坐标命中控件，不放松安全边界。
+        #expect(StepRefusal.check(
+            .typeText(text: "周杰伦", into: .point(Point(x: 400, y: 60))),
+            target: nil,
+            application: LoopTestFixtures.sampleApp,
+            accessibilityReadable: true
+        ) != nil)
+    }
+
+    @Test func pointTypingFallbackClicksAndTypesIntoUnreadableSelfDrawnApp() async {
+        let reader = SelfDrawnAppReader(app: LoopTestFixtures.sampleApp)
+        let input = FakeInputDriver()
+        let point = Point(x: 320, y: 54)
+
+        let result = await makeExecutor(reader, input: input).executeStep(
+            LoopTestFixtures.step(.typeText(text: "稻香", into: .point(point))),
+            approvedTarget: nil,
+            approvedDropTarget: nil,
+            approvedApplication: LoopTestFixtures.sampleApp,
+            openURLWith: nil,
+            scrollPoint: nil,
+            allowUnreadablePointTyping: true
+        )
+
+        #expect(result.outcome == .success)
+        #expect(result.effectApplied)
+        #expect(input.recordedPrimitives() == [
+            .click(button: .left, at: point, count: 1),
+            .typeText("稻香"),
+        ])
+    }
+
+    @Test func pointTypingFallbackRefusesWhenAppLeftFrontOrWindowNotAtPoint() async {
+        let reader = SelfDrawnAppReader(app: LoopTestFixtures.sampleApp)
+        reader.isWindowFrontmost = false
+        let input = FakeInputDriver()
+
+        let result = await makeExecutor(reader, input: input).executeStep(
+            LoopTestFixtures.step(.typeText(text: "稻香", into: .point(Point(x: 320, y: 54)))),
+            approvedTarget: nil,
+            approvedDropTarget: nil,
+            approvedApplication: LoopTestFixtures.sampleApp,
+            openURLWith: nil,
+            scrollPoint: nil,
+            allowUnreadablePointTyping: true
+        )
+
+        #expect(result.failureReason != nil)
+        #expect(!result.effectApplied)
+        #expect(input.recordedPrimitives().isEmpty)
+    }
+}

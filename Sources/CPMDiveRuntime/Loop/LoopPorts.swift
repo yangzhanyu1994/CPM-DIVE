@@ -527,6 +527,16 @@ public protocol StepExecutor: Sendable {
         openURLWith: AppRef?,
         scrollPoint: Point?
     ) async -> ActionExecutionResult
+    /// 允许在无障碍树完全不可读的自绘应用中，以经过安全门控的坐标点点击建立焦点后盲打。
+    func executeStep(
+        _ step: ActionStep,
+        approvedTarget: ScreenElement?,
+        approvedDropTarget: ScreenElement?,
+        approvedApplication: AppRef?,
+        openURLWith: AppRef?,
+        scrollPoint: Point?,
+        allowUnreadablePointTyping: Bool
+    ) async -> ActionExecutionResult
     /// The same, for a step with none after it: comes back once the action went out, and the drawn cursor ends its trip
     /// behind. `pointerGone` says when it is off the screen.
     func executeLastStep(
@@ -589,6 +599,21 @@ public extension StepExecutor {
         await executeStep(
             step, approvedTarget: approvedTarget, approvedDropTarget: approvedDropTarget,
             approvedApplication: approvedApplication, openURLWith: openURLWith
+        )
+    }
+
+    func executeStep(
+        _ step: ActionStep,
+        approvedTarget: ScreenElement?,
+        approvedDropTarget: ScreenElement?,
+        approvedApplication: AppRef?,
+        openURLWith: AppRef?,
+        scrollPoint: Point?,
+        allowUnreadablePointTyping: Bool
+    ) async -> ActionExecutionResult {
+        await executeStep(
+            step, approvedTarget: approvedTarget, approvedDropTarget: approvedDropTarget,
+            approvedApplication: approvedApplication, openURLWith: openURLWith, scrollPoint: scrollPoint
         )
     }
 
