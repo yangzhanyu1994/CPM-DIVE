@@ -369,4 +369,62 @@ struct CGEventInputDriverTests {
         }
         #expect(weakDriver == nil)
     }
+
+    /// Issue #8: Chromium 系浏览器前台时垂直滚动折算为 PageDown/PageUp 次数，非 Chromium 应用返回 nil。
+    @Test func chromiumScrollFallbackPlansPageKeysForChromiumBrowsers() {
+        let down = CGEventInputDriver.chromiumScrollFallback(frontmostBundleID: "com.google.Chrome", dy: -420)
+        #expect(down?.key == .pageDown && down?.count == 1)
+
+        let upMulti = CGEventInputDriver.chromiumScrollFallback(frontmostBundleID: "com.microsoft.edgemac", dy: 1100)
+        #expect(upMulti?.key == .pageUp && upMulti?.count == 2)
+
+        let capped = CGEventInputDriver.chromiumScrollFallback(frontmostBundleID: "company.thebrowser.Browser", dy: -5000)
+        #expect(capped?.key == .pageDown && capped?.count == 4)
+
+        #expect(CGEventInputDriver.chromiumScrollFallback(frontmostBundleID: "com.google.Chrome", dy: 0) == nil)
+        #expect(CGEventInputDriver.chromiumScrollFallback(frontmostBundleID: "com.apple.Safari", dy: -420) == nil)
+        #expect(CGEventInputDriver.chromiumScrollFallback(frontmostBundleID: nil, dy: -420) == nil)
+    }
+
+    /// Issue #8: Chrome 前台执行 scroll 时发送 PageDown 键盘事件而非被丢弃的滚轮事件；Safari 仍发滚轮。
+    @Test func scrollDispatchesPageKeysWhenChromiumIsFrontmost() async throws {
+        final class RecordedEvents: @unchecked Sendable {
+            private let lock = NSLock()
+            var types: [CGEventType] = []
+            var keyCodes: [Int64] = []
+            func append(_ event: CGEvent) {
+                lock.lock()
+                defer { lock.unlock() }
+                types.append(event.type)
+                if event.type == .keyDown || event.type == .keyUp {
+                    keyCodes.append(event.getIntegerValueField(.keyboardEventKeycode))
+                }
+            }
+        }
+
+        let chromeSink = RecordedEvents()
+        let chromeDriver = CGEventInputDriver(
+            canPost: { true },
+            modifierState: { [] },
+            sink: { chromeSink.append($0) },
+            frontmostBundleID: { "com.google.Chrome" }
+        )
+        try await chromeDriver.execute(.scroll(at: Point(x: 300, y: 400), dx: 0, dy: -420))
+        #expect(!chromeSink.types.contains(.scrollWheel))
+        #expect(chromeSink.types.contains(.keyDown))
+        #expect(chromeSink.types.contains(.keyUp))
+        #expect(chromeSink.keyCodes == [Int64(CGInputMapping.keyCode(for: .pageDown)),
+                                        Int64(CGInputMapping.keyCode(for: .pageDown))])
+
+        let safariSink = RecordedEvents()
+        let safariDriver = CGEventInputDriver(
+            canPost: { true },
+            modifierState: { [] },
+            sink: { safariSink.append($0) },
+            frontmostBundleID: { "com.apple.Safari" }
+        )
+        try await safariDriver.execute(.scroll(at: Point(x: 300, y: 400), dx: 0, dy: -420))
+        #expect(safariSink.types.contains(.scrollWheel))
+        #expect(!safariSink.types.contains(.keyDown))
+    }
 }

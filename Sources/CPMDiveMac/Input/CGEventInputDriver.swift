@@ -117,15 +117,44 @@ public final class CGEventInputDriver: InputDriver, @unchecked Sendable {
     private let pause: @Sendable (Duration) async -> Void
     /// Runs before a volume key goes down, and is waited for: the sound lowered while the person spoke comes back first.
     private let beforeVolumeKey: @Sendable () async -> Void
+    /// 当前前台应用的 bundle identifier；用于识别 Chromium 系浏览器以启用翻页键滚动降级。
+    private let frontmostBundleID: @Sendable () -> String?
     /// The buttons the agent holds down (a `.mouseDown` with no `.mouseUp` yet). While one is held, a move is
     /// sent as that button's drag event, as a hand on the mouse would produce, not as a plain move.
     private let heldButtons = OSAllocatedUnfairLock<Set<MouseButton>>(initialState: [])
+
+    /// Chromium 系浏览器 bundle ID（小写）：Blink 输入管线会忽略无真实 HID gesture phase 的合成滚轮事件。
+    static let chromiumBundleIDs: Set<String> = [
+        "com.google.chrome",
+        "com.google.chrome.canary",
+        "com.google.chrome.beta",
+        "com.google.chrome.dev",
+        "com.microsoft.edgemac",
+        "com.brave.browser",
+        "company.thebrowser.browser",
+        "com.vivaldi.vivaldi",
+        "org.chromium.chromium",
+        "com.operasoftware.opera",
+    ]
+
+    /// 计算 Chromium 前台时的垂直滚动降级方案：负 dy 向下翻页（PageDown），正 dy 向上翻页（PageUp）。
+    static func chromiumScrollFallback(frontmostBundleID: String?, dy: Double) -> (key: KeyName, count: Int)? {
+        guard let bundleID = frontmostBundleID?.lowercased(),
+              chromiumBundleIDs.contains(bundleID),
+              dy.isFinite, dy != 0 else {
+            return nil
+        }
+        let key: KeyName = dy < 0 ? .pageDown : .pageUp
+        let count = min(max(Int((abs(dy) / 500.0).rounded()), 1), 4)
+        return (key, count)
+    }
 
     public convenience init(agentTag: Int64 = CGInputMapping.defaultAgentEventTag,
                             beforeVolumeKey: @escaping @Sendable () async -> Void = {}) {
         self.init(agentTag: agentTag, canPost: { CGPreflightPostEventAccess() },
                   modifierState: { CGEventSource.flagsState(.hidSystemState) },
-                  sink: { $0.post(tap: .cghidEventTap) }, beforeVolumeKey: beforeVolumeKey)
+                  sink: { $0.post(tap: .cghidEventTap) }, beforeVolumeKey: beforeVolumeKey,
+                  frontmostBundleID: { NSWorkspace.shared.frontmostApplication?.bundleIdentifier })
     }
 
     /// A test passes its own permission, modifier state and sink: nothing reaches the system. It may pass its
@@ -133,7 +162,8 @@ public final class CGEventInputDriver: InputDriver, @unchecked Sendable {
     init(agentTag: Int64 = CGInputMapping.defaultAgentEventTag, canPost: @escaping @Sendable () -> Bool,
          modifierState: @escaping @Sendable () -> CGEventFlags, sink: @escaping @Sendable (CGEvent) -> Void,
          pause: @escaping @Sendable (Duration) async -> Void = { try? await ContinuousClock().sleep(for: $0, tolerance: ClickPacing.tolerance) },
-         beforeVolumeKey: @escaping @Sendable () async -> Void = {}) {
+         beforeVolumeKey: @escaping @Sendable () async -> Void = {},
+         frontmostBundleID: @escaping @Sendable () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }) {
         self.agentTag = agentTag
         self.classifier = CGUserInputClassifier(agentTag: agentTag)
         self.canPost = canPost
@@ -141,6 +171,7 @@ public final class CGEventInputDriver: InputDriver, @unchecked Sendable {
         self.sink = sink
         self.pause = pause
         self.beforeVolumeKey = beforeVolumeKey
+        self.frontmostBundleID = frontmostBundleID
     }
 
     deinit {
@@ -315,7 +346,29 @@ public final class CGEventInputDriver: InputDriver, @unchecked Sendable {
             ) {
                 post(move)
             }
-            let steps = CGInputMapping.scrollStepDeltas(dx: dx, dy: dy)
+            if let fallback = Self.chromiumScrollFallback(frontmostBundleID: frontmostBundleID(), dy: dy) {
+                // Chromium 渲染层会丢弃合成滚轮事件，垂直滚动降级为 PageDown/PageUp 键盘事件。
+                let keyCode = CGInputMapping.keyCode(for: fallback.key)
+                let before = modifiersBeforeKeys()
+                defer { handBackModifiers(posted: [], keyCode: keyCode, before: before, source: source) }
+                for index in 0..<fallback.count {
+                    try Task.checkCancellation()
+                    guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+                          let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+                        throw CPMDiveError.providerUnavailable("Unable to construct scroll fallback keyboard CGEvent")
+                    }
+                    down.flags = []
+                    up.flags = []
+                    post(down)
+                    post(up)
+                    if index + 1 < fallback.count {
+                        usleep(16_000)
+                    }
+                }
+                guard dx.isFinite, dx != 0 else { return }
+            }
+            let effectiveDY = Self.chromiumScrollFallback(frontmostBundleID: frontmostBundleID(), dy: dy) == nil ? dy : 0
+            let steps = CGInputMapping.scrollStepDeltas(dx: dx, dy: effectiveDY)
             for (index, step) in steps.enumerated() {
                 guard let scrollEvent = CGEvent(
                     scrollWheelEvent2Source: source,
