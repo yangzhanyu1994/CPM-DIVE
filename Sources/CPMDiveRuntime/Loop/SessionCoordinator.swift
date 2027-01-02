@@ -4357,7 +4357,6 @@ public actor SessionCoordinator {
                                     ? "Last scroll used positive DY=\(Int(dy)) which scrolls UP and had no effect. Use NEGATIVE DY to scroll DOWN (e.g. scroll focused 0,-500), or press page-down / click a category link."
                                     : "Last downward scroll had no effect (custom scroll container or page edge). Do NOT repeat the same scroll; try press page-down, click a category/tab link, or move to the next step."
                                 pendingPlannerNote = PlannerRoundPolicy.joinedNotes(pendingPlannerNote, hint)
-                                shouldReplan = true
                             }
                         case .stopTurnCleanly, .stopTurnLimitReached:
                             launchDetachedTeardownIfActive(generation: generation)
