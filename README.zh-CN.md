@@ -2,13 +2,9 @@
 
 **开口让 Mac 动手，随时打断或接管。**
 
-CPM DIVE 是基于 MiniCPM-o 5.5 的开源 Mac 助手。你可以让它圈出按钮或修改表格，动一下鼠标就能接管。
+CPM DIVE 是基于 MiniCPM-o 5.5 的开源 Mac 助手。它能根据你说的话圈出屏幕上的按钮。想自己操作时，动一下鼠标就能接管。
 
-**[下载 Mac 版 ↗](https://github.com/yangzhanyu1994/CPM-DIVE/releases/latest)** · [English](README.md) · [安装](#安装与设置) · [原理](docs/engineering.md#中文架构与工程说明)
-
-![说一句“晚班都休息”，WPS 排班表里的 9 个晚班就改成了休息。橙框标出晚班，绿框标出修改结果。](docs/media/voice-roster.gif)
-
-*一句话改了 9 个班次。前后两帧取自 Mac 实拍，彩框为后期标注。*
+**[下载 Mac 版 ↗](https://github.com/yangzhanyu1994/CPM-DIVE/releases/latest)** · [English](README.md) · [18 秒演示](#原声演示) · [安装](#安装与设置)
 
 **正在用手机看？** 点[仓库顶部](https://github.com/yangzhanyu1994/CPM-DIVE)的 **☆ Star**，回到 Mac 上就能在 GitHub 的 Stars 列表里找到它。
 
@@ -20,7 +16,7 @@ CPM DIVE 是基于 MiniCPM-o 5.5 的开源 Mac 助手。你可以让它圈出按
 - **说不清的内容可以打字。** 通话中按 <kbd>⌘</kbd> + <kbd>D</kbd>，直接输入网址、文件名或指令，发送后继续说。
 - **不便说话时可以静音。** 点悬浮条上的麦克风，保留画面，用文字继续对话。悬浮条还可以清除标记或挂断。
 
-[查看 v0.2.4 更新说明](https://github.com/yangzhanyu1994/CPM-DIVE/releases/tag/v0.2.4) · [看 18 秒原声演示](#原声演示)
+[查看 v0.2.4 更新说明](https://github.com/yangzhanyu1994/CPM-DIVE/releases/tag/v0.2.4)
 
 ## 安装与设置
 

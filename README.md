@@ -2,13 +2,9 @@
 
 **Talk to your Mac. Interrupt anytime.**
 
-CPM DIVE is an open-source Mac assistant powered by MiniCPM-o 5.5. Ask it to circle a button or edit a spreadsheet by voice.
+CPM DIVE is an open-source Mac assistant powered by MiniCPM-o 5.5. Ask it to point out a button, interrupt it mid-task, or take over with your mouse.
 
-**[Download for Mac ↗](https://github.com/yangzhanyu1994/CPM-DIVE/releases/latest)** · [简体中文](README.zh-CN.md) · [Setup](#quick-start-macos-14)
-
-![A spoken request changes all nine late shifts to time off in a WPS spreadsheet. Amber boxes mark late shifts and green boxes show the result.](docs/media/voice-roster.gif)
-
-*Nine shifts changed in WPS. Two frames from a Mac recording, with highlights added.*
+**[Download for Mac ↗](https://github.com/yangzhanyu1994/CPM-DIVE/releases/latest)** · [简体中文](README.zh-CN.md) · [18s demo](#demo) · [Setup](#quick-start-macos-14)
 
 **On your phone?** Tap **☆ Star** [at the top](https://github.com/yangzhanyu1994/CPM-DIVE) and try it later on your Mac.
 
@@ -20,7 +16,7 @@ With a live session running, ask **“Where do I download this app? Circle the l
 - **Switch to text.** Press <kbd>⌘</kbd> + <kbd>D</kbd> during the call to type an exact name or URL. The conversation stays open.
 - **Mute the mic.** Use the floating bar to keep the screen visible to the model while you type. You can also clear marks or end the call there.
 
-[See what changed in v0.2.4](https://github.com/yangzhanyu1994/CPM-DIVE/releases/tag/v0.2.4) · [Watch the 18-second demo](#demo)
+[See what changed in v0.2.4](https://github.com/yangzhanyu1994/CPM-DIVE/releases/tag/v0.2.4)
 
 ## Quick Start (macOS 14+)
 
