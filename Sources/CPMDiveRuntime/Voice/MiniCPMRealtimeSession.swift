@@ -841,7 +841,7 @@ public actor MiniCPMRealtimeSession {
             if let parsedDirective {
                 latestTrustedPermissions = parsedDirective.permissions
             }
-            if authVerdict == .forbidScreenCapture || parsedDirective?.permissions.allowScreenCapture == false {
+            if authVerdict == .forbidScreenCapture || parsedDirective?.constraints.contains("forbid_screen_capture") == true {
                 // T04：“不要读屏”立即生效：停止采帧、排空积压旧帧，并阻断读屏和桌面工具调用。
                 screenCaptureSuppressed = true
                 frameRefreshTask?.cancel()
