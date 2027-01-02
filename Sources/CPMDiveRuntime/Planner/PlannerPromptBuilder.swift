@@ -258,6 +258,9 @@ public struct PlannerPromptBuilder: Sendable {
 
     /// 识别包含跨应用收集、整理、总结、分析或串联多阶段操作的复杂任务，自动保留规划器深度思考并启用跨屏工作记忆。
     public static func isComplexMultiStepRequest(_ requestText: String) -> Bool {
+        if TaskExecutionSpec.isDedicatedNavigationSubstep(requestText) {
+            return false
+        }
         let normalized = requestText.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         guard normalized.count >= 4 else { return false }
         // 当新规划开关开启时，将“帮我看看…怎么配更合理 / 这钱花得值吗 / 哪家省钱 / 比较一下”等
