@@ -1,16 +1,16 @@
 # CPM DIVE
 
-**Talk to your Mac. Interrupt anytime. Take control with your mouse.**
+**Talk to your Mac. Interrupt anytime.**
 
-CPM DIVE is an open-source Mac assistant powered by MiniCPM-o 5.5. It can see your screen, point out a button, or edit a spreadsheet while you talk.
+CPM DIVE is an open-source Mac assistant powered by MiniCPM-o 5.5. Ask it to circle a button or edit a spreadsheet by voice.
 
-**[Download for Mac ↗](https://github.com/yangzhanyu1994/CPM-DIVE/releases/latest)** · [简体中文](README.zh-CN.md) · [Setup](#quick-start-macos-14) · [How it works](docs/engineering.md)
+**[Download for Mac ↗](https://github.com/yangzhanyu1994/CPM-DIVE/releases/latest)** · [简体中文](README.zh-CN.md) · [Setup](#quick-start-macos-14)
 
 ![A spoken request changes all nine late shifts to time off in a WPS spreadsheet. Amber boxes mark late shifts and green boxes show the result.](docs/media/voice-roster.gif)
 
-*One request, nine cells updated. Before and after frames from a Mac recording, with highlights added.*
+*Nine shifts changed in WPS. Two frames from a Mac recording, with highlights added.*
 
-**On your phone?** Tap **☆ Star** at the top of [this repository](https://github.com/yangzhanyu1994/CPM-DIVE) to find it again when you're back at your Mac.
+**On your phone?** Tap **☆ Star** [at the top](https://github.com/yangzhanyu1994/CPM-DIVE) and try it later on your Mac.
 
 ## Try it on this page
 

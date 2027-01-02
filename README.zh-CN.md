@@ -1,16 +1,16 @@
 # CPM DIVE
 
-**开口让 Mac 动手，随时打断，动一下鼠标就能接管。**
+**开口让 Mac 动手，随时打断或接管。**
 
-CPM DIVE 是一款基于 MiniCPM-o 5.5 的开源 Mac 助手。它能看懂你正在操作的界面，帮你圈出按钮，也能按你的口头要求修改表格。
+CPM DIVE 是基于 MiniCPM-o 5.5 的开源 Mac 助手。你可以让它圈出按钮或修改表格，动一下鼠标就能接管。
 
-**[下载 Mac 版 ↗](https://github.com/yangzhanyu1994/CPM-DIVE/releases/latest)** · [English](README.md) · [安装与设置](#安装与设置) · [工程原理](docs/engineering.md#中文架构与工程说明)
+**[下载 Mac 版 ↗](https://github.com/yangzhanyu1994/CPM-DIVE/releases/latest)** · [English](README.md) · [安装](#安装与设置) · [原理](docs/engineering.md#中文架构与工程说明)
 
 ![说一句“晚班都休息”，WPS 排班表里的 9 个晚班就改成了休息。橙框标出晚班，绿框标出修改结果。](docs/media/voice-roster.gif)
 
-*一句话，改了 9 个班次。画面取自 Mac 实拍的修改前后两帧，彩框为后期标注。*
+*一句话改了 9 个班次。前后两帧取自 Mac 实拍，彩框为后期标注。*
 
-**正在用手机看？** 点一下[仓库顶部](https://github.com/yangzhanyu1994/CPM-DIVE)的 **☆ Star**，回到 Mac 上就能从 GitHub 的 Stars 列表里找到它。
+**正在用手机看？** 点[仓库顶部](https://github.com/yangzhanyu1994/CPM-DIVE)的 **☆ Star**，回到 Mac 上就能在 GitHub 的 Stars 列表里找到它。
 
 ## 在这个页面上试试
 
