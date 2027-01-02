@@ -359,6 +359,94 @@ private actor RecordingTools: MiniCPMToolExecuting {
         await session.stop()
     }
 
+    @Test func coPilotMuteTypedMessageAndWalkthroughAnnotationEventsSendCleanly() async throws {
+        let socket = SessionSocket()
+        socket.enqueue(#"{"type":"session.created","session_id":"sess_copilot"}"#)
+        let input = FakeAudioInput(staysOpen: true)
+        let output = FakeAudioOutput()
+        var settings = MiniCPMRealtimeSettings()
+        settings.mode = .audio
+        settings.generateAudio = true
+        let session = MiniCPMRealtimeSession(
+            settings: settings,
+            apiKey: Secret("fixture-key"),
+            dependencies: .init(audioInput: input, audioOutput: output, tools: RecordingTools()),
+            locale: "zh-CN",
+            paceUnits: false,
+            open: { _ in socket }
+        )
+        try await session.start()
+        try await waitUntil { !input.recordedConfigurations().isEmpty }
+
+        await session.setMicrophoneMuted(true)
+        #expect(await session.isMicrophoneMuted)
+
+        let sentText = await session.sendUserTextMessage("把储存空间圈出来")
+        #expect(sentText)
+        let sentEmpty = await session.sendUserTextMessage("   ")
+        #expect(!sentEmpty)
+
+        await session.notifyAnnotationClicked(label: "储存空间", remainingCount: 0)
+        try await Task.sleep(for: .milliseconds(720))
+        await session.advanceWalkthroughStep(
+            goal: "调整显示器亮度",
+            completedStep: 1,
+            completedLabel: "点这里打开控制中心",
+            trigger: "annotation_clicked"
+        )
+
+        let sentFrames = socket.sent()
+        #expect(sentFrames.contains { $0.contains("input.standalone_event") && $0.contains("user_text_message") && $0.contains("把储存空间圈出来") })
+        #expect(sentFrames.contains { $0.contains("input.standalone_event") && $0.contains("user_clicked_annotation") && $0.contains("储存空间") })
+        #expect(sentFrames.contains { $0.contains("input.standalone_event") && $0.contains("walkthrough_step_completed") && $0.contains("调整显示器亮度") })
+
+        await session.stop()
+    }
+
+    @Test func speechOnsetCallbackFiresOnVoiceActivityAndTypedTextToPreemptScroll() async throws {
+        actor Counter {
+            var hits = 0
+            func hit() -> Bool { hits += 1; return true }
+            func count() -> Int { hits }
+        }
+        let counter = Counter()
+        let socket = SessionSocket()
+        socket.enqueue(#"{"type":"session.created","session_id":"sess_barge_scroll"}"#)
+        let input = FakeAudioInput(staysOpen: true)
+        let output = FakeAudioOutput()
+        var settings = MiniCPMRealtimeSettings()
+        settings.mode = .audio
+        settings.generateAudio = true
+        let session = MiniCPMRealtimeSession(
+            settings: settings,
+            apiKey: Secret("fixture-key"),
+            dependencies: .init(
+                audioInput: input,
+                audioOutput: output,
+                tools: RecordingTools(),
+                onSpeechOnset: { await counter.hit() }
+            ),
+            locale: "zh-CN",
+            paceUnits: false,
+            open: { _ in socket }
+        )
+        try await session.start()
+        try await waitUntil { !input.recordedConfigurations().isEmpty }
+
+        // 先送底噪建立基线（不应触发），再送 3 帧人声（应立刻触发 onSpeechOnset）。
+        input.deliver(pcmChunk(samples: 1_600, amplitude: 0.005))
+        input.deliver(pcmChunk(samples: 1_600, amplitude: 0.25))
+        input.deliver(pcmChunk(samples: 1_600, amplitude: 0.25))
+        input.deliver(pcmChunk(samples: 1_600, amplitude: 0.25))
+        try await waitUntil { await counter.count() >= 1 }
+
+        let beforeTyped = await counter.count()
+        _ = await session.sendUserTextMessage("点进这个产品")
+        #expect(await counter.count() == beforeTyped + 1)
+
+        await session.stop()
+    }
+
     @Test func mutedSessionPlaysNoAudioAndStreamsAnswerCardToOverlay() async throws {
         actor RecordingOverlay: Overlay {
             private(set) var answers: [(text: String, complete: Bool)] = []

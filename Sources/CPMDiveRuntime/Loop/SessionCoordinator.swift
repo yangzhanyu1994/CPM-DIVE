@@ -373,6 +373,8 @@ public actor SessionCoordinator {
     private var webResearchNavOutcome: SessionTurnOutcome = .noAction
     /// The continuous loop running now ("Rolando… diga pare"), for the pill and the app shell; nil otherwise.
     public private(set) var continuousRun: ContinuousRunStatus?
+    /// 上一次连续滚动是否因全双工用户开口插话被即时刹停（避免外层误判为鼠标物理接管锁死）。
+    public private(set) var lastTurnStoppedContinuousByVoice = false
     /// The turn generation whose loop owns `continuousRun` and the stop-only microphone.
     private var continuousRunGeneration: UInt64?
     /// The area the running loop scrolls, chosen at its first step and kept while it exists.
@@ -954,6 +956,7 @@ public actor SessionCoordinator {
         bypassCompletionVerification: Bool = false,
         verificationBypassScope: CompletionVerificationBypassScope = .none
     ) async {
+        lastTurnStoppedContinuousByVoice = false
         let previousScope = bypassCompletionVerificationScope
         // 限制跳过验证范围：仅专用流程纯导航子步骤允许豁免，普通父任务即使误传 bypass=true 也不得跳过验证。
         if verificationBypassScope == .dedicatedPipelineNavigationSubstep {
@@ -965,6 +968,16 @@ public actor SessionCoordinator {
         }
         defer { bypassCompletionVerificationScope = previousScope }
         await processIncomingTranscript(transcript, awaitCompletion: true, createdItemApplication: createdItemApplication)
+    }
+
+    /// 若当前正在执行连续动作（如“慢慢往下滑”），立即刹停锁定当前画面并返回 true；
+    /// 普通多步任务不受影响（返回 false），且不会触发物理鼠标接管锁死。
+    @discardableResult
+    public func stopContinuousActionForVoiceBargeIn() async -> Bool {
+        guard continuousRun != nil else { return false }
+        lastTurnStoppedContinuousByVoice = true
+        await interrupt(source: .voice)
+        return true
     }
 
     /// A clause said while the shortcut is still held, as a turn of its own. A plan drafted from what was said so far is

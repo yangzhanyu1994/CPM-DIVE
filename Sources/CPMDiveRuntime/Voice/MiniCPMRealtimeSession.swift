@@ -128,6 +128,9 @@ public actor MiniCPMRealtimeSession {
         public var frameCaptureBudget: Duration
         /// 可选：当可信用户改口或明确停止时通知外部取消正在运行的旧任务/确认框。
         public var onCancelActiveWork: (@Sendable () async -> Void)?
+        /// 可选：当麦克风检测到用户真实开口说话或发送文字指令时立即回调（用于 <50ms 刹停后台连续滚动，锁定眼前画面）。
+        /// 返回 true 表示刚刚刹停了一个后台连续动作。
+        public var onSpeechOnset: (@Sendable () async -> Bool)?
 
         public init(
             audioInput: any AudioInput,
@@ -138,7 +141,8 @@ public actor MiniCPMRealtimeSession {
             frontAppID: (@Sendable () async -> String?)? = nil,
             frameMaxAge: Duration = .seconds(3),
             frameCaptureBudget: Duration = .milliseconds(150),
-            onCancelActiveWork: (@Sendable () async -> Void)? = nil
+            onCancelActiveWork: (@Sendable () async -> Void)? = nil,
+            onSpeechOnset: (@Sendable () async -> Bool)? = nil
         ) {
             self.audioInput = audioInput
             self.audioOutput = audioOutput
@@ -149,6 +153,7 @@ public actor MiniCPMRealtimeSession {
             self.frameMaxAge = frameMaxAge
             self.frameCaptureBudget = frameCaptureBudget
             self.onCancelActiveWork = onCancelActiveWork
+            self.onSpeechOnset = onSpeechOnset
         }
     }
 
@@ -219,6 +224,10 @@ public actor MiniCPMRealtimeSession {
     private var running = false
     private var playing = false
     private var muted: Bool
+    private var micMuted = false
+    private var lastAnnotationNotifyAt: ContinuousClock.Instant?
+    /// 刚因用户开口插话刹停了后台连续动作（如慢慢往下滑），允许紧随其后的新点击/打开请求直接抢占执行。
+    private var continuousStoppedBySpeechOnset = false
     private var playbackGeneration: UInt64 = 0
     private var unitIndex = 0
     private var pendingSamples: [Float] = []
@@ -473,6 +482,14 @@ public actor MiniCPMRealtimeSession {
                     // 绝不自动清空已完成写入的防复读表（防止闲聊或环境人声解除写入去重导致重复写入）。
                     currentUserTurnID &+= 1
                     suspectedBargeInDefersWrites = true
+                    if let onSpeechOnset = dependencies.onSpeechOnset {
+                        Task { [weak self] in
+                            let stoppedContinuous = await onSpeechOnset()
+                            if stoppedContinuous {
+                                await self?.markContinuousStoppedBySpeechOnset()
+                            }
+                        }
+                    }
                 }
             } else {
                 voiceActivityChunks = 0
@@ -495,6 +512,10 @@ public actor MiniCPMRealtimeSession {
                 voiceActivitySamples = sampleCount
             }
         }
+    }
+
+    private func markContinuousStoppedBySpeechOnset() {
+        continuousStoppedBySpeechOnset = true
     }
 
     public func stop() async {
@@ -530,6 +551,7 @@ public actor MiniCPMRealtimeSession {
         cancelledTaskIDs.removeAll(keepingCapacity: false)
         actionGeneration &+= 1
         pausedByUserTakeover = false
+        continuousStoppedBySpeechOnset = false
         lastJPEG = nil
         visualStale = false
         lastVisualDegradedNotified = false
@@ -869,6 +891,115 @@ public actor MiniCPMRealtimeSession {
     }
 
     public var isPlaying: Bool { playing }
+    public var isMicrophoneMuted: Bool { micMuted }
+
+    /// 切换实时会话中的麦克风静音状态（保持连接与画面流在线，适合闭麦看屏或切打字输入）。
+    public func setMicrophoneMuted(_ isMuted: Bool) async {
+        guard micMuted != isMuted else { return }
+        micMuted = isMuted
+        onLog?("minicpm mic_muted=\(isMuted)")
+        if running {
+            await dependencies.overlay?.show(state: .listening, detail: listeningBadge())
+        }
+    }
+
+    /// 在实时会话中直接向 MiniCPM-o 5.5 注入用户键盘输入的文字消息（实现 Skydive 式语音/打字无缝切换）。
+    @discardableResult
+    public func sendUserTextMessage(_ rawText: String) async -> Bool {
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard running, let client, !text.isEmpty else { return false }
+        lastActivityAt = .now
+        if let onSpeechOnset = dependencies.onSpeechOnset, await onSpeechOnset() {
+            continuousStoppedBySpeechOnset = true
+        }
+        if playing {
+            await interruptPlayback()
+            dropInterruptedSpeech = true
+            spokenText = ""
+            eventsContinuation.yield(.interrupted)
+        }
+        let eventID = "usr_\(UUID().uuidString.prefix(8))"
+        let payload = MiniCPMDesktopTools.encodeJSON([
+            "type": "user_text_message",
+            "text": text,
+        ])
+        do {
+            try await client.sendStandaloneEvent(id: eventID, content: payload)
+            sentStandaloneEventIDs.insert(eventID)
+            timeline.record(.standaloneEventSent, anonymousID: eventID, status: "user_text")
+            onLog?("minicpm user_text sent id=\(eventID) chars=\(text.count)")
+            await dependencies.overlay?.show(state: .thinking, detail: locale.lowercased().hasPrefix("zh") ? "MiniCPM-o 5.5 · 处理文字指令" : "MiniCPM-o 5.5 · Thinking")
+            return true
+        } catch {
+            onLog?("minicpm user_text send failed id=\(eventID)")
+            return false
+        }
+    }
+
+    /// 动态分步教学续步闭环：
+    /// 严禁额外调用 `sendUnit`（`captureLoop` 已严格按 1 unit/s 节奏持续推送最新画面，额外插队发送会触发服务端 `input_rate_exceeded` 断线）。
+    /// 直接在 850ms 新界面稳定后发送 `walkthrough_step_completed` 事件触发模型主动圈出并讲解第 N+1 步。
+    public func advanceWalkthroughStep(
+        goal: String,
+        completedStep: Int,
+        completedLabel: String,
+        trigger: String
+    ) async {
+        guard running, let client else { return }
+        let now = ContinuousClock.now
+        if let last = lastAnnotationNotifyAt, (now - last) < .milliseconds(700) { return }
+        lastAnnotationNotifyAt = now
+        lastActivityAt = now
+
+        let nextStep = completedStep + 1
+        let eventID = "walk_\(UUID().uuidString.prefix(8))"
+        let payload = MiniCPMDesktopTools.encodeJSON([
+            "type": "walkthrough_step_completed",
+            "goal": goal,
+            "completed_step": completedStep,
+            "completed_label": completedLabel,
+            "next_step": nextStep,
+            "trigger": trigger,
+            "instruction": "用户刚刚完成了「\(goal)」的第 \(completedStep) 步（\(completedLabel)），你现在看到的是最新屏幕画面。请立即推进教学，不要停在原地：若还没到达最终目标控件，请立刻口头简短说明并调用 annotate_screen(goal=\"\(goal)\", step=\(nextStep), ...) 圈出第 \(nextStep) 步要点的位置；若已露出最终控件（如亮度滑块/目标设置项），请圈出它并说明如何调节；若全部演示/教学已完成，请调用 annotate_screen(action=\"finish\") 并简短总结。",
+        ])
+        do {
+            try await client.sendStandaloneEvent(id: eventID, content: payload)
+            sentStandaloneEventIDs.insert(eventID)
+            timeline.record(.standaloneEventSent, anonymousID: eventID, status: "walkthrough_next")
+            onLog?("minicpm walkthrough_advance sent id=\(eventID) step=\(completedStep)->\(nextStep) trigger=\(trigger)")
+            await dependencies.overlay?.show(
+                state: .thinking,
+                detail: locale.lowercased().hasPrefix("zh")
+                    ? "MiniCPM-o 5.5 · 引导第 \(nextStep) 步…"
+                    : "MiniCPM-o 5.5 · Step \(nextStep)…"
+            )
+        } catch {
+            onLog?("minicpm walkthrough_advance send failed id=\(eventID)")
+        }
+    }
+
+    /// 非分步教学模式下的单次标注点击通知（保持向后兼容）。
+    public func notifyAnnotationClicked(label: String, remainingCount: Int) async {
+        guard running, let client else { return }
+        let now = ContinuousClock.now
+        if let last = lastAnnotationNotifyAt, (now - last) < .milliseconds(600) { return }
+        lastAnnotationNotifyAt = now
+        let eventID = "ann_\(UUID().uuidString.prefix(8))"
+        let payload = MiniCPMDesktopTools.encodeJSON([
+            "type": "user_clicked_annotation",
+            "clicked_label": label,
+            "remaining_annotations": remainingCount,
+            "guidance": "The user just clicked the annotated target on screen. If you are guiding them step by step, observe the updated screen and call annotate_screen for the next step if needed.",
+        ])
+        do {
+            try await client.sendStandaloneEvent(id: eventID, content: payload)
+            sentStandaloneEventIDs.insert(eventID)
+            timeline.record(.standaloneEventSent, anonymousID: eventID, status: "annotation_clicked")
+            onLog?("minicpm annotation_clicked sent id=\(eventID) remaining=\(remainingCount)")
+        } catch {
+            onLog?("minicpm annotation_clicked send failed id=\(eventID)")
+        }
+    }
 
     public var localTTSAllowed: Bool {
         MiniCPMSpeechPolicy.localTTSAllowed(generateAudio: settings.generateAudio)
@@ -893,9 +1024,12 @@ public actor MiniCPMRealtimeSession {
                 let maxBufferedSamples = MiniCPMPCM.samplesPerUnit * 2
                 for try await chunk in stream {
                     if Task.isCancelled || !running { break }
-                    let samples = MiniCPMPCM.samples16k(from: chunk)
-                    let chunkRMS = MiniCPMPCM.rms(samples)
-                    observeMicrophoneActivity(chunkRMS: chunkRMS, sampleCount: samples.count)
+                    let rawSamples = MiniCPMPCM.samples16k(from: chunk)
+                    let samples = micMuted ? Array(repeating: Float(0), count: rawSamples.count) : rawSamples
+                    let chunkRMS = micMuted ? 0 : MiniCPMPCM.rms(samples)
+                    if !micMuted {
+                        observeMicrophoneActivity(chunkRMS: chunkRMS, sampleCount: samples.count)
+                    }
                     let effectiveBargeInThreshold = max(bargeInThreshold, (ambientNoiseFloor ?? 0) * 3.0 + 0.015)
                     if playing, chunkRMS >= effectiveBargeInThreshold {
                         bargeInChunks += 1
@@ -1449,7 +1583,9 @@ public actor MiniCPMRealtimeSession {
                 // 仅当存在可信新用户轮次（且明确为改口/换任务）时才允许递增版本并替换旧任务；
                 // 否则（模型自行重发或网页文本诱导改目标）绝不改写目标。
                 let effectiveDirective = pendingTrustedDirective ?? directive
-                if hasNewTrustedUserTurn && (effectiveDirective == .amendment || effectiveDirective == .switchNewTask) {
+                if (hasNewTrustedUserTurn && (effectiveDirective == .amendment || effectiveDirective == .switchNewTask))
+                    || continuousStoppedBySpeechOnset {
+                    continuousStoppedBySpeechOnset = false
                     activeGoalRevision += 1
                     actionGeneration &+= 1
                     let stale = toolTasks
@@ -1970,6 +2106,12 @@ public actor MiniCPMRealtimeSession {
             }
             return "MiniCPM-o 5.5 · Paused by takeover (say resume)"
         }
+        if micMuted {
+            if locale.lowercased().hasPrefix("zh") {
+                return "MiniCPM-o 5.5 · 已闭麦（按 ⌘D 打字）"
+            }
+            return "MiniCPM-o 5.5 · Mic muted (⌘D to type)"
+        }
         if locale.lowercased().hasPrefix("zh") {
             return settings.mode == .omni ? "MiniCPM-o 5.5 · 实时听看中" : "MiniCPM-o 5.5 · 实时聆听中"
         }
@@ -1979,6 +2121,8 @@ public actor MiniCPMRealtimeSession {
     private func toolBadge(for call: MiniCPMToolCall) -> String {
         let zh = locale.lowercased().hasPrefix("zh")
         switch call.name {
+        case MiniCPMDesktopTools.annotateScreen:
+            return zh ? "MiniCPM-o 5.5 · 标注屏幕位置" : "MiniCPM-o 5.5 · Annotating screen"
         case MiniCPMDesktopTools.prepareDesktop:
             return zh ? "MiniCPM-o 5.5 · 提前准备应用" : "MiniCPM-o 5.5 · Preparing app"
         case MiniCPMDesktopTools.readSelectedText:
@@ -2058,11 +2202,11 @@ public actor MiniCPMRealtimeSession {
             let earlyClause = duplexFlags.earlyPrepareEnabled
                 ? "听到可以独立成立的准备请求时，只调用一次 prepare_desktop；后面补充的条件归到原任务，用户提问时先回答；犹豫或否定语句绝不提前调用。"
                 : "提前准备已关闭，不要提前操作应用；等用户完整表达明确的操作意愿后再调用 perform_desktop_request。"
-            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)\(earlyClause)规则：(0) 当用户只想问问题、解释概念（如区别/原理），或说了“先别打开/不要操作/可能要用/还没想好”时，严禁调用任何工具（包括 read_selected_text、prepare_desktop 与 perform_desktop_request），直接口头回答或追问需求；若用户明确说“别开A，改开B”，则只执行B。(1) 明确完整的桌面任务直接把用户完整原话传给 perform_desktop_request，不要拆成多个零碎工具。(2) 正在执行任务时用户问进度，只调用 get_task_status，绝不调用 read_selected_text 读取前台选区。(3) 要保存、提交或覆盖时，按客户端给出的权限和当前目标处理；若返回 status=blocked、needs_input 或 no_action_needed，如实转达问题或结果给用户，不强行重试；若返回 user_interrupted（已人工接管暂停），提醒用户已暂停，待用户明确说“继续”或发出新操作指令时先调用 control_task(action=\"resume\") 解锁再执行。(4) 未收到 status=done 前绝不声称完成；收到 status=done 或 already_completed 后简短汇报并停止；删除/付款由本地确认框处理。(5) 区分“暂停你自己的操作”与“暂停屏幕里应用的任务”：只有 CPM DIVE 自己正在后台操作鼠键时才用 control_task(pause/cancel)；若用户要暂停或停止 ChatGPT、Codex、网页、终端或播放器等屏幕内应用正在运行的任务（例如“暂停 GPT 任务”“停止生成”），必须调用 perform_desktop_request 去点击该应用界面中的停止/暂停按钮。"
+            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)\(earlyClause)规则：(0) 当用户只想问问题、解释概念（如区别/原理），或说了“先别打开/不要操作/可能要用/还没想好”时，严禁调用任何工具（包括 read_selected_text、prepare_desktop 与 perform_desktop_request），直接口头回答或追问需求；若用户明确说“别开A，改开B”，则只执行B。(1) 明确完整的桌面任务直接把用户完整原话传给 perform_desktop_request，不要拆成多个零碎工具，也不要吞掉“慢慢往下滑/一直往下滚/直到我说停”这类持续滚动关键词。(2) 正在执行任务时用户问进度，只调用 get_task_status，绝不调用 read_selected_text 读取前台选区。(3) 要保存、提交或覆盖时，按客户端给出的权限和当前目标处理；若返回 status=blocked、needs_input 或 no_action_needed，如实转达问题或结果给用户，不强行重试；若返回 user_interrupted（已人工接管暂停），提醒用户已暂停，待用户明确说“继续”或发出新操作指令时先调用 control_task(action=\"resume\") 解锁再执行。(4) 未收到 status=done 前绝不声称完成；收到 status=done 或 already_completed 后简短汇报并停止；删除/付款由本地确认框处理。(5) 区分“暂停你自己的操作”与“暂停屏幕里应用的任务”：只有 CPM DIVE 自己正在后台操作鼠键时才用 control_task(pause/cancel)；若用户要暂停或停止 ChatGPT、Codex、网页、终端或播放器等屏幕内应用正在运行的任务（例如“暂停 GPT 任务”“停止生成”），必须调用 perform_desktop_request 去点击该应用界面中的停止/暂停按钮。(6) 屏幕标注与教学演示：A. 用户只要求“圈出来/框一下/指给我看在哪/哪里需要填内容/只指给我我自己点/清除标注”时，只调用 annotate_screen 画框并附简短文字，绝不点击不输入；严禁在目标界面还没打开时提前调 annotate_screen。B. 用户说“教我怎么…/给我演示一遍如何…/带我操作一下…”时，直接由你自己动手演示完整个流程，绝不要停下来干等用户手动去点，也严禁去盲点右上角菜单栏控制中心小图标！演示系统功能（如调亮度、看储存空间、改外观/声音）时，第一步直接调用 perform_desktop_request(\"打开系统设置，进入显示器页面\") 打开完整的系统设置页面，等页面真正打开后，再调用 annotate_screen 圈出真实可见的控件（如亮度滑块）并口头讲解怎么调，接着可用 perform_desktop_request 实际微调演示一次并总结收尾。(7) 收到 user_text_message 事件时将其视为用户打字发来的新指令直接响应。"
         }
         if locale.lowercased().hasPrefix("pt") {
             return "Você é o assistente do CPM DIVE. Para tarefas complexas (pesquisar num site, organizar e escrever em Notas), abra a página com perform_desktop_request, leia o texto completo com read_selected_text(scope=\"page\"), organize bem o conteúdo, abra o app de destino e escreva tudo de uma vez com insert_text_at_cursor. Nunca diga que concluiu antes de receber status=done."
         }
-        return "You are the CPM DIVE desktop assistant. For multi-step research-and-write tasks (browse a website, collect products/info, organize into Notes), follow a clear pipeline: (1) open the site via perform_desktop_request (or fetch directly via read_selected_text with an https URL), (2) call read_selected_text(scope=\"page\") to read the full page text instead of guessing small text from screenshots, (3) synthesize a thorough structured summary yourself, (4) open the target app/new note via perform_desktop_request and write the complete result at once with insert_text_at_cursor. Never claim success before receiving status=done."
+        return "You are the CPM DIVE desktop assistant. For multi-step research-and-write tasks (browse a website, collect products/info, organize into Notes), follow a clear pipeline: (1) open the site via perform_desktop_request (or fetch directly via read_selected_text with an https URL), (2) call read_selected_text(scope=\"page\") to read the full page text instead of guessing small text from screenshots, (3) synthesize a thorough structured summary yourself, (4) open the target app/new note via perform_desktop_request and write the complete result at once with insert_text_at_cursor. When the user asks to circle, highlight, point out where something is, or walk through steps on screen, call annotate_screen (with short callout labels and optional 0..1000 fallback boxes) instead of clicking or typing; when you receive a user_clicked_annotation event during a walkthrough, inspect the updated screen and annotate the next step. Treat any user_text_message standalone event as a direct typed instruction from the user. Never claim success before receiving status=done."
     }
 }

@@ -73,6 +73,9 @@ final class AppComposition {
     private var minicpmUserStopped = false
     private var minicpmReconnectAttempts = 0
     private var minicpmConnectedAt: ContinuousClock.Instant?
+    /// 当前进行中的分步教学状态（用户点中标注、切换前台应用或点「下一步」时自动等待新界面渲染并推新帧续步）。
+    private var activeWalkthrough: (goal: String, step: Int, lastLabel: String)?
+    private var walkthroughAdvanceTask: Task<Void, Never>?
     /// 主快捷键唤起的单次任务标记：执行完本次任务即彻底结束，不自动弹出 60 秒追问窗口继续收音。
     private var singleShotShortcut = false
     /// Agent test mode drives the panel itself and holds this while it runs.
@@ -1526,6 +1529,7 @@ final class AppComposition {
                 }
                 let menuCommand = AXMenuCommand()
                 let actionPointer = overlay
+                let researchGenerator = (router as? TextGeneratorProviding)?.textGenerator
                 let atomicHandlers = MiniCPMDesktopToolExecutor.AtomicHandlers(
                     prepareDesktop: { [assembly, weak self] prepareRequest in
                         guard !Task.isCancelled else {
@@ -1898,15 +1902,148 @@ final class AppComposition {
                         case .notPressed:
                             return MiniCPMDesktopTools.encodeJSON(["status": "not_found", "app": front.name, "message": "menu item not found or disabled; call list_front_app_menus or perform_desktop_request"])
                         }
+                    },
+                    annotateScreen: { [assembly, weak self] request in
+                        if request.action == .clear || request.action == .finish {
+                            await MainActor.run {
+                                self?.walkthroughAdvanceTask?.cancel()
+                                self?.walkthroughAdvanceTask = nil
+                                if request.action == .finish {
+                                    self?.activeWalkthrough = nil
+                                    actionPointer.updateRealtimeCoPilotState(walkthrough: .some(nil))
+                                }
+                                actionPointer.clearAnnotations()
+                            }
+                            return MiniCPMDesktopTools.encodeJSON(["status": "done", "action": request.action.rawValue, "count": 0])
+                        }
+                        let front = await Self.frontExternalApp()
+                        if let front, KnownApplications.isPasswordManager(front.bundleID, name: front.name) {
+                            return MiniCPMDesktopTools.encodeJSON([
+                                "status": "blocked",
+                                "app": front.name,
+                                "message": "refused to annotate inside a password manager",
+                            ])
+                        }
+                        let displayFrame: Rect = await MainActor.run {
+                            let primaryTop = NSScreen.screens.first?.frame.maxY ?? 900
+                            let frame = (NSScreen.main ?? NSScreen.screens.first)?.frame
+                                ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+                            return Rect(
+                                x: Double(frame.minX),
+                                y: Double(primaryTop - frame.maxY),
+                                width: Double(frame.width),
+                                height: Double(frame.height)
+                            )
+                        }
+                        var query = AccessibilityQuery(
+                            app: front,
+                            maxElements: 400,
+                            maxDepth: 24,
+                            interactiveOnly: false,
+                            includeOffscreen: false
+                        )
+                        query.record = .nothing
+                        let snapshot = try? await assembly.accessibility.snapshot(query)
+                        let systemChromeElements = await Task.detached(priority: .userInitiated) {
+                            SystemChromeAccessibility.snapshotElements()
+                        }.value
+                        let captureConfig = CaptureConfiguration(
+                            display: nil,
+                            maxDimension: 1920,
+                            format: .jpeg(quality: 0.85),
+                            idleFPS: 1,
+                            activeFPS: 1,
+                            changeThreshold: 0,
+                            excludeOwnWindows: true,
+                            showsCursor: false
+                        )
+                        let resolution = await ScreenAnnotationLocator.resolve(
+                            items: request.items,
+                            snapshot: snapshot,
+                            extraElements: systemChromeElements,
+                            displayFrame: displayFrame,
+                            captureFrame: {
+                                guard assembly.screen.isCaptureAllowed else { return nil }
+                                return try? await assembly.screen.capture(captureConfig)
+                            },
+                            recognizeText: { frame in
+                                await Task.detached(priority: .userInitiated) {
+                                    ScreenTextOCR.recognize(in: frame)
+                                }.value
+                            },
+                            generator: researchGenerator
+                        )
+                        guard !resolution.annotations.isEmpty else {
+                            ShortcutTrace.log("minicpm annotate_screen not_found ax=\(resolution.axCandidateCount) ocr=\(resolution.ocrObservationCount) usedModel=\(resolution.usedModel)")
+                            return MiniCPMDesktopTools.encodeJSON([
+                                "status": "not_found",
+                                "app": front?.name ?? "",
+                                "message": "could not locate the requested area on screen; try providing an approximate 0..1000 box or ask the user to scroll it into view",
+                            ])
+                        }
+                        let isWalkthrough = request.goal != nil || request.step != nil
+                        await MainActor.run {
+                            self?.walkthroughAdvanceTask?.cancel()
+                            self?.walkthroughAdvanceTask = nil
+                            if isWalkthrough {
+                                let resolvedGoal = request.goal ?? self?.activeWalkthrough?.goal ?? resolution.annotations[0].label
+                                let resolvedStep = request.step ?? ((self?.activeWalkthrough?.step ?? 0) + 1)
+                                let guidance = resolution.annotations[0].label
+                                self?.activeWalkthrough = (
+                                    goal: resolvedGoal,
+                                    step: resolvedStep,
+                                    lastLabel: guidance
+                                )
+                                actionPointer.updateRealtimeCoPilotState(
+                                    walkthrough: .some(WalkthroughBanner(
+                                        goal: resolvedGoal,
+                                        step: resolvedStep,
+                                        guidance: guidance
+                                    ))
+                                )
+                            }
+                            actionPointer.showAnnotations(
+                                resolution.annotations,
+                                duration: isWalkthrough ? .seconds(25) : .seconds(14)
+                            )
+                        }
+                        let summaryItems: [[String: Any]] = resolution.annotations.map { item in
+                            [
+                                "label": item.label,
+                                "style": item.style.rawValue,
+                                "source": item.source,
+                                "badge": item.badge ?? "",
+                            ]
+                        }
+                        let rectSummary = resolution.annotations.map { item in
+                            "\(item.source)(\(Int(item.rect.minX)),\(Int(item.rect.minY)),\(Int(item.rect.size.width))x\(Int(item.rect.size.height)))"
+                        }.joined(separator: ",")
+                        ShortcutTrace.log("minicpm annotate_screen shown count=\(resolution.annotations.count) ax=\(resolution.axCandidateCount) ocr=\(resolution.ocrObservationCount) usedModel=\(resolution.usedModel) rects=[\(rectSummary)]")
+                        return MiniCPMDesktopTools.encodeJSON([
+                            "status": "done",
+                            "app": front?.name ?? "",
+                            "count": resolution.annotations.count,
+                            "annotations": summaryItems,
+                        ])
                     }
                 )
-                let researchGenerator = (router as? TextGeneratorProviding)?.textGenerator
                 let taskRegistry = self.minicpmTaskRegistry
                 let connectionControl = self.minicpmConnectionControl
                 let tools = MiniCPMDesktopToolExecutor(
                     log: { ShortcutTrace.log($0) },
                     atomic: atomicHandlers,
                     runRequestWithTaskID: { [assembly, weak self] request, resumeTaskID in
+                    // 若刚刚画了红圈指引，先停留 0.9s 让用户看清圈选位置，再清掉红圈动手演示，避免闪灭或遮挡点击。
+                    let hadAnnotations = await MainActor.run { actionPointer.hasActiveAnnotations }
+                    if hadAnnotations {
+                        try? await Task.sleep(for: .milliseconds(900))
+                        await MainActor.run { actionPointer.clearAnnotations() }
+                    }
+                    // 若后台正在跑连续滚动，新指令到达时兜底立刻刹停并清理旧占位，确保点击/打开新请求零阻力抢占执行。
+                    if await current.stopContinuousActionForVoiceBargeIn() {
+                        await taskRegistry.cancelAllActive()
+                        ShortcutTrace.log("minicpm new request preempted continuous scroll")
+                    }
                     // 与单次入口共用 `DedicatedTaskRouter.classify`，保证两端校验完全相同的来源、目标与写入意图。
                     let taskKind = DedicatedTaskRouter.classify(
                         request: request,
@@ -2358,6 +2495,19 @@ final class AppComposition {
                         "journal=\(added.count) succeeded=\(succeeded.count) yielded=\(watchdogYielded.value) state=\(finalState.rawValue) outcome=\(turnOutcome)"
                     )
 
+                    let stoppedContinuousByVoice = await current.lastTurnStoppedContinuousByVoice
+                    if stoppedContinuousByVoice {
+                        let stoppedPayload: [String: String] = [
+                            "task_id": taskID,
+                            "status": "done",
+                            "stopped_for_voice": "true",
+                            "result": "Scrolling stopped immediately as the user spoke; screen is held on the current view ready for the next action.",
+                        ]
+                        await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: stoppedPayload)
+                        ShortcutTrace.log("minicpm continuous scroll stopped cleanly for voice barge-in task=\(taskID)")
+                        return Self.miniCPMToolJSON(stoppedPayload)
+                    }
+
                     let evaluation = MiniCPMToolOutcomeEvaluator.evaluate(
                         taskID: taskID,
                         added: added,
@@ -2457,6 +2607,14 @@ final class AppComposition {
                         onCancelActiveWork: {
                             await taskRegistry.cancelAllActive()
                             await current.interrupt(source: .ui)
+                        },
+                        onSpeechOnset: {
+                            if await current.stopContinuousActionForVoiceBargeIn() {
+                                await taskRegistry.cancelAllActive()
+                                ShortcutTrace.log("minicpm barge-in stopped continuous scroll immediately")
+                                return true
+                            }
+                            return false
                         }
                     ),
                     locale: locale,
@@ -2525,6 +2683,65 @@ final class AppComposition {
                     await stopMiniCPM(userInitiated: true)
                     return
                 }
+                // 展示 Skydive 风格顶部协同浮条（闭麦 / ⌘D 无缝打字 / 清标注 / 分步下一步 / 挂断）并接通分步教学自动续步。
+                let scheduleWalkthrough: @MainActor (String, String?, Int) -> Void = { [weak self, weak realtime] trigger, clickedLabel, remaining in
+                    guard let self, let realtime else { return }
+                    guard let walkthrough = self.activeWalkthrough else {
+                        if let clickedLabel {
+                            Task {
+                                await realtime.notifyAnnotationClicked(label: clickedLabel, remainingCount: remaining)
+                            }
+                        }
+                        return
+                    }
+                    // 等 850ms 让点击后的新弹窗（如控制中心）或新应用窗口（如系统设置）彻底渲染完成，再推新帧给 o5.5。
+                    self.walkthroughAdvanceTask?.cancel()
+                    self.walkthroughAdvanceTask = Task { @MainActor [weak self, weak realtime] in
+                        let delayMs = trigger == "manual_next" ? 100 : 850
+                        try? await Task.sleep(for: .milliseconds(delayMs))
+                        guard !Task.isCancelled, let self, let realtime,
+                              let current = self.activeWalkthrough,
+                              current.step == walkthrough.step else { return }
+                        await realtime.advanceWalkthroughStep(
+                            goal: current.goal,
+                            completedStep: current.step,
+                            completedLabel: clickedLabel ?? current.lastLabel,
+                            trigger: trigger
+                        )
+                    }
+                }
+                overlay.onAnnotationClicked = { clicked, remaining in
+                    scheduleWalkthrough("annotation_clicked", clicked.label, remaining)
+                }
+                overlay.onAppSwitchedWhileAnnotating = { previous in
+                    scheduleWalkthrough("app_switched", previous.first?.label, 0)
+                }
+                overlay.showRealtimeCoPilotBar(
+                    actions: RealtimeCoPilotActions(
+                        onToggleMute: { [weak realtime] isMuted in
+                            Task { await realtime?.setMicrophoneMuted(isMuted) }
+                        },
+                        onSendText: { [weak realtime] text in
+                            Task { _ = await realtime?.sendUserTextMessage(text) }
+                        },
+                        onClearAnnotations: { [weak self] in
+                            self?.walkthroughAdvanceTask?.cancel()
+                            self?.walkthroughAdvanceTask = nil
+                            self?.activeWalkthrough = nil
+                            self?.overlay.updateRealtimeCoPilotState(walkthrough: .some(nil))
+                            self?.overlay.clearAnnotations()
+                        },
+                        onNextWalkthroughStep: {
+                            scheduleWalkthrough("manual_next", nil, 0)
+                        },
+                        onHangUp: { [weak self] in
+                            Task { @MainActor in
+                                await self?.stopMiniCPM(userInitiated: true)
+                            }
+                        }
+                    ),
+                    micMuted: false
+                )
                 ShortcutTrace.log("minicpm started mode=\(settings.mode.rawValue) reconnect=\(isReconnect)")
             } catch {
                 if minicpmUserStopped || Task.isCancelled {
@@ -2673,6 +2890,13 @@ final class AppComposition {
         minicpmStepLogTask = nil
         minicpmLive = false
         overlay.pointerBadge = nil
+        overlay.onAnnotationClicked = nil
+        overlay.onAppSwitchedWhileAnnotating = nil
+        walkthroughAdvanceTask?.cancel()
+        walkthroughAdvanceTask = nil
+        activeWalkthrough = nil
+        overlay.hideRealtimeCoPilotBar()
+        overlay.clearAnnotations()
         let realtime = minicpmSession
         minicpmSession = nil
         await realtime?.stop()

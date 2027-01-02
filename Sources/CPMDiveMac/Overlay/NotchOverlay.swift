@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import CPMDiveCore
 import CPMDivePlatform
+import CPMDiveRuntime
 
 /// A nonactivating Dobra HUD. Pass AudioInput.level to drive the listening meter.
 @MainActor
@@ -19,6 +20,8 @@ public final class NotchOverlay: Overlay {
     private let pill = OverlayPanel()
     private let buttons = OverlayPanel(interactive: true)
     private let target = OverlayPanel()
+    private let annotations: ScreenAnnotationOverlay
+    private let coPilotBar = RealtimeCoPilotBar()
     private let comet = SessionComet()
     private var acceptsPointer = false
     private let gate = ConfirmationGate()
@@ -96,6 +99,10 @@ public final class NotchOverlay: Overlay {
         self.actionHoldDuration = actionHoldDuration
         self.onStop = onStop
         self.onRetry = onRetry
+        self.annotations = ScreenAnnotationOverlay(reduceMotion: reduceMotion)
+        self.annotations.onActiveCountChanged = { [weak self] count in
+            self?.coPilotBar.update(hasAnnotations: count > 0)
+        }
         if let audioLevels {
             audio = Task { [weak self] in
                 for await level in audioLevels { self?.updateAudioLevel(level) }
@@ -113,7 +120,9 @@ public final class NotchOverlay: Overlay {
         audio?.cancel()
         transition?.cancel()
         for task in observers { task.cancel() }
-        Task { @MainActor [pill, buttons, target] in
+        Task { @MainActor [pill, buttons, target, annotations, coPilotBar] in
+            coPilotBar.hide()
+            annotations.clear()
             for panel in [pill, buttons, target] { panel.dismiss() }
         }
     }
@@ -789,6 +798,46 @@ public final class NotchOverlay: Overlay {
               let panel = TargetClip.panel(frame, window: window, screens: NSScreen.screens.map(\.frame))
         else { return }
         target.display(TargetMark(style: style, reduced: reduceMotion()), in: panel)
+    }
+
+    /// 在屏幕任意位置展示一组带文字指引的高亮标注（完全鼠标穿透、不抢焦点）。
+    public func showAnnotations(_ items: [ScreenAnnotation], duration: Duration = .seconds(14)) {
+        annotations.show(items, duration: duration)
+    }
+
+    /// 立即清除所有屏幕视觉标注。
+    public func clearAnnotations() {
+        annotations.clear()
+    }
+
+    /// 当前屏幕是否正在展示视觉标注。
+    public var hasActiveAnnotations: Bool { annotations.isShowing }
+
+    /// 当用户点击某个屏幕标注指引框时的分步教学回调。
+    public var onAnnotationClicked: (@MainActor (ScreenAnnotation, Int) -> Void)? {
+        get { annotations.onAnnotationClicked }
+        set { annotations.onAnnotationClicked = newValue }
+    }
+
+    /// 当有标注展示期间用户切到新应用（如点 Dock 打开了系统设置）时的回调。
+    public var onAppSwitchedWhileAnnotating: (@MainActor ([ScreenAnnotation]) -> Void)? {
+        get { annotations.onAppSwitchedWhileShowing }
+        set { annotations.onAppSwitchedWhileShowing = newValue }
+    }
+
+    /// 展示 Skydive 风格顶部实时协同浮条（闭麦、⌘D 文字输入、清标注、分步下一步、挂断）。
+    public func showRealtimeCoPilotBar(actions: RealtimeCoPilotActions, micMuted: Bool = false) {
+        coPilotBar.show(actions: actions, micMuted: micMuted, hasAnnotations: annotations.isShowing)
+    }
+
+    /// 隐藏实时协同浮条。
+    public func hideRealtimeCoPilotBar() {
+        coPilotBar.hide()
+    }
+
+    /// 同步协同浮条状态（麦克风静音态 / 是否有活跃标注 / 分步教学指引卡）。
+    public func updateRealtimeCoPilotState(micMuted: Bool? = nil, hasAnnotations: Bool? = nil, walkthrough: WalkthroughBanner?? = nil) {
+        coPilotBar.update(micMuted: micMuted, hasAnnotations: hasAnnotations, walkthrough: walkthrough)
     }
 
     /// 正常完成任务时的平滑回顶：立即关闭坐标接收（迟到坐标无法再次唤醒），并让光标平滑飞回顶部后自行释放。
