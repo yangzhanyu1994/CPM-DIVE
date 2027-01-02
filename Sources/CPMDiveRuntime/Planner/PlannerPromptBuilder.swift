@@ -957,7 +957,11 @@ public struct PlannerPromptBuilder: Sendable {
             return "In Apple Notes, to delete a note: (1) if the note row lists actions=[\"删除\"] or [\"Delete\"], run `element-action @eN \"删除\"` (or \"Delete\") directly; (2) otherwise right-click the note row (`click @eN right`) and click \"删除\"/\"Delete\" in the popup menu. Do NOT click unrelated toolbar buttons repeatedly and do NOT press Delete while the note body text editor has focus."
         }
         if app.bundleID == "com.apple.finder" {
-            return "In Finder / Desktop, to move files to Trash (even when asked to drag them to Trash/回收站): do NOT use `drag` (drag takes X,Y only and Dock Trash is unreliable). Instead, for each target file in the SAME round, run `click @eN` followed immediately by `press cmd+delete` — or right-click (`click @eN right`) and click \"移到废纸篓\" / \"Move to Trash\". Never emit `press cmd+delete` without clicking the file first in the same turn."
+            return "In Finder / Desktop, to move files to Trash (even when asked to drag them to Trash/回收站): do NOT use `drag` (drag takes X,Y only and Dock Trash is unreliable). Instead, if the target file is not visible yet, open Desktop in Finder (`press cmd+shift+d`) first; once visible, run `click @eN` followed immediately by `press cmd+delete` — or right-click (`click @eN right`) and click \"移到废纸篓\" / \"Move to Trash\". Never emit `press cmd+delete` without clicking the file first in the same turn."
+        }
+        let mentionsDesktopOrFile = ["桌面", "文件", "文件夹", "desktop", "file", "folder"].contains(where: { lower.contains($0) })
+        if mentionsDesktopOrFile {
+            return "To delete or move Desktop/local files to Trash (回收站/废纸篓) when Finder is not in front: do NOT give up with `answer`. First run `open \"Finder\"` and `press cmd+shift+d` to show Desktop files in a Finder window, then select the file (`click @eN`) and press `cmd+delete`."
         }
         return nil
     }

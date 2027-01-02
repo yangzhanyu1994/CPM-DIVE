@@ -270,12 +270,14 @@ public enum ShellTaskPipeline: Sendable {
         if localFileOps.contains(where: { lower.contains($0) }) { return true }
 
         let excludedGuiApps = [
-            "访达", "finder", "wps", "excel", "numbers", "chatgpt", "gpt", "浏览器", "chrome", "safari",
+            "访达", "finder", "chatgpt", "gpt", "浏览器", "chrome", "safari",
             "备忘录", "微信", "2048", "切水果", "说明书",
         ]
-        if !excludedGuiApps.contains(where: { lower.contains($0) }) {
+        // 仅在“打开/使用 WPS/Excel/Numbers 制表或编辑内容”时排除，不误杀“把桌面上 Excel 文件移到回收站/删除/移动/重命名”。
+        let excludedSpreadsheetEditing = wantsGuiSpreadsheetApp
+        if !excludedGuiApps.contains(where: { lower.contains($0) }), !excludedSpreadsheetEditing {
             let fileSystemObjects = [
-                "文件夹", "目录", "文件", "桌面", "下载", "文稿", "压缩包",
+                "文件夹", "目录", "文件", "桌面", "下载", "文稿", "压缩包", "表格", "excel", "xlsx", "pdf",
                 "folder", "directory", "file", "desktop", "downloads", "documents",
             ]
             let fileSystemActions = [
@@ -283,9 +285,11 @@ public enum ShellTaskPipeline: Sendable {
                 "移动", "移到", "移出", "移进", "移入", "移至", "挪到", "挪出", "挪进",
                 "拖到", "拖出", "拖回", "拖进", "拉到", "拉出", "拉回", "放到", "放进", "拿出", "拿出来",
                 "归档", "归类", "整理到", "整理进", "全部移", "全都移",
+                // 删除 / 移到废纸篓或回收站（仍经 ShellCommandPolicy 强制弹确认框，绝不绕过安全确认）
+                "删除", "删掉", "丢进", "扔到", "扔进", "废纸篓", "回收站", "垃圾桶",
                 // 安全复制、重命名、打包压缩、解压、打开文件夹、统计列表
                 "复制", "拷贝", "备份到", "重命名", "改名", "压缩", "打包", "解压",
-                "move ", "drag ", "rename", "zip ", "unzip ", "archive",
+                "move ", "drag ", "rename", "zip ", "unzip ", "archive", "delete", "trash", "remove",
             ]
             let hasFSObject = fileSystemObjects.contains(where: { lower.contains($0) })
             let hasFSAction = fileSystemActions.contains(where: { lower.contains($0) })
@@ -391,6 +395,8 @@ public enum ShellTaskPipeline: Sendable {
         guard await isStillAuthorized() else {
             return Outcome(status: .cancelled, command: planned.command, message: zh ? "已取消执行该终端命令。" : "Shell command cancelled.")
         }
+        // 对废纸篓/删除命令记录执行前真实存在的目标路径，防止 `mv -n ~/.Trash` 同名静默跳过却返回 exit=0 谎报成功。
+        let preExistingTrashTargets = existingTrashTargets(in: planned.command)
         await overlay.show(state: .acting, detail: zh ? "CPM DIVE · 终端执行中：\(planned.summary)" : "Running: \(planned.summary)")
         let result = await executeCommand(planned.command, 15)
         ShortcutTrace.log("shell-pipeline exit=\(result.exitCode) timedOut=\(result.timedOut) cancelled=\(result.cancelled) outChars=\(result.stdout.count) errChars=\(result.stderr.count)")
@@ -412,6 +418,19 @@ public enum ShellTaskPipeline: Sendable {
             let msg = zh ? "终端命令执行失败（\(errDetail)），未自动重试。" : "Shell command failed (\(errDetail)) and was not retried."
             await overlay.showAnswer(msg, isComplete: true)
             return Outcome(status: .failed, command: planned.command, message: msg)
+        }
+
+        if !preExistingTrashTargets.isEmpty {
+            let stillPresent = preExistingTrashTargets.filter { FileManager.default.fileExists(atPath: $0.path) }
+            if !stillPresent.isEmpty {
+                let names = stillPresent.map(\.lastPathComponent).joined(separator: "、")
+                let msg = zh
+                    ? "未能将「\(names)」移入废纸篓（文件仍在原位置），未报完成。"
+                    : "Failed to move \(names) to Trash (still present at original path)."
+                ShortcutTrace.log("shell-pipeline post-check failed: trash target still exists count=\(stillPresent.count)", level: .warning)
+                await overlay.showAnswer(msg, isComplete: true)
+                return Outcome(status: .failed, command: planned.command, message: msg)
+            }
         }
 
         // 4. 整理清晰直观的中文结果反馈给用户。
@@ -438,6 +457,9 @@ public enum ShellTaskPipeline: Sendable {
         Convert the user's request into ONE safe, self-contained macOS zsh command (no sudo, no reading ~/.ssh or Keychains or env secrets).
         Guidelines:
         - Use $HOME/Desktop, $HOME/Downloads, $HOME/Documents for user folders.
+        - Moving files or folders to Trash / 回收站 / 废纸篓 (deleting files safely):
+          * ALWAYS use `/usr/bin/trash -s -v "<exact_path>"` (pass ALL target paths from LOCAL_DIRECTORY_LISTING in ONE command).
+          * NEVER use `mv -n ... ~/.Trash/` (macOS TCC blocks `~/.Trash` or silently skips duplicate filenames with exit 0) and NEVER use `rm`.
         - Moving / dragging / renaming files or folders (in ANY direction: Desktop -> folder, folder -> Desktop, Downloads -> Desktop, etc.):
           * ALWAYS use `mv -n` (never overwrite existing files; NEVER use `mv -f`).
           * Move ALL matching files in ONE single command using exact paths from LOCAL_DIRECTORY_LISTING (create target folder with `mkdir -p` first if needed).
@@ -467,6 +489,31 @@ public enum ShellTaskPipeline: Sendable {
             if case let .textDelta(delta) = event { raw += delta }
         }
         return parsePlannedCommand(raw)
+    }
+
+    /// 提取废纸篓/删除命令中在执行前真实存在的本地源文件路径，用于执行后核实文件确实离开原位置。
+    static func existingTrashTargets(in command: String) -> [URL] {
+        let lower = command.lowercased()
+        guard lower.contains("trash") || lower.contains(".trash") else { return [] }
+        let home = URL.homeDirectory.path
+        let pattern = #""((?:\$HOME|~|/Users/[^"]+)/(?:Desktop|Downloads|Documents)/[^"]+)""#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let ns = command as NSString
+        var urls: [URL] = []
+        var seen: Set<String> = []
+        for match in regex.matches(in: command, range: NSRange(location: 0, length: ns.length)) where match.numberOfRanges > 1 {
+            var path = ns.substring(with: match.range(at: 1))
+            if path.hasPrefix("$HOME/") {
+                path = home + String(path.dropFirst("$HOME".count))
+            } else if path.hasPrefix("~/") {
+                path = home + String(path.dropFirst(1))
+            }
+            guard !path.lowercased().contains("/.trash"), seen.insert(path).inserted else { continue }
+            if FileManager.default.fileExists(atPath: path) {
+                urls.append(URL(fileURLWithPath: path))
+            }
+        }
+        return urls
     }
 
     /// 采集桌面/下载/文稿目录的 2 层真实文件与子文件夹清单（不读文件内容、跳过隐藏文件），
