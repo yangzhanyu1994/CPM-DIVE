@@ -2101,7 +2101,10 @@ final class AppComposition {
                         let nativeOutcome = await NativeSystemControlPipeline.run(
                             request: request,
                             locale: locale,
-                            overlay: assembly.overlay
+                            overlay: assembly.overlay,
+                            isExecutionStillAuthorized: {
+                                await taskRegistry.isActive(taskID: taskID, executionToken: executionToken)
+                            }
                         )
                         if nativeOutcome.matched {
                             ShortcutTrace.log("minicpm native-system matched=true succeeded=\(nativeOutcome.succeeded) target=\(nativeOutcome.targetApp)")
@@ -2110,11 +2113,13 @@ final class AppComposition {
                                 LocalContextStore.shared.recordCompletedTurn(
                                     goal: NativeSystemControlPipeline.primaryRequestText(request),
                                     appName: nativeOutcome.targetApp,
-                                    steps: nativeOutcome.steps
+                                    steps: nativeOutcome.steps,
+                                    taskID: taskID
                                 )
                                 payload = [
                                     "task_id": taskID,
                                     "status": "done",
+                                    "verified": "true",
                                     "result": nativeOutcome.message,
                                     "message": nativeOutcome.message,
                                 ]
@@ -2122,6 +2127,7 @@ final class AppComposition {
                                 payload = [
                                     "task_id": taskID,
                                     "status": "failed",
+                                    "verified": "false",
                                     "message": nativeOutcome.message + " Do NOT claim it succeeded.",
                                 ]
                             }
@@ -2546,7 +2552,17 @@ final class AppComposition {
                     }
                     let watchdogYielded = WatchdogYieldBox()
                     let currentOverlayForGuard = await MainActor.run { self?.overlay }
-                    let turnTask = Task { await current.runTurn(transcript: transcript) }
+                    let activeSessionRef = await MainActor.run { self?.minicpmSession }
+                    let turnContext = await activeSessionRef?.activeTurnContext
+                    let activeRevisionForTurn = await taskRegistry.progress(for: taskID)?.revision ?? turnContext?.revision ?? 1
+                    let turnTask = Task {
+                        await current.runTurn(
+                            transcript: transcript,
+                            taskID: taskID,
+                            goalRevision: activeRevisionForTurn,
+                            permissions: turnContext?.permissions
+                        )
+                    }
                     let watchdog = Task {
                         try? await Task.sleep(for: .seconds(watchdogSeconds))
                         guard !Task.isCancelled else { return }

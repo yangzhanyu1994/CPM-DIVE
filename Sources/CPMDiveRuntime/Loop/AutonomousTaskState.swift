@@ -519,8 +519,9 @@ public enum DeterministicAnalyticsCalculator: Sendable {
             )
         }
 
-        // 先校验时段冲突（T09）：不同时间范围的数据严禁直接对比！
+        // 先校验时段冲突（T09）与币种一致性：不同时间范围或不同币种未换算前严禁直接对比排名！
         var observedPeriods: Set<String> = []
+        var observedCurrencies: Set<String> = []
         var gaps: [String] = []
         var ranked: [DeterministicCalculationResult.RankedEntity] = []
 
@@ -553,6 +554,10 @@ public enum DeterministicAnalyticsCalculator: Sendable {
                     gaps.append("\(entity) 的 \(denominatorKey) 为 0，无法计算单位成本。")
                     continue
                 }
+                let normalizedCurrency = Self.normalizedCurrencyUnit(unit)
+                if !normalizedCurrency.isEmpty {
+                    observedCurrencies.insert(normalizedCurrency)
+                }
                 let cost = (spend * scale) / denom
                 let formatted = formatMoney(cost)
                 ranked.append(
@@ -566,6 +571,21 @@ public enum DeterministicAnalyticsCalculator: Sendable {
             default:
                 gaps.append("\(entity) 仅有汇总值，缺少对象级有效数据。")
             }
+        }
+
+        if observedCurrencies.count > 1 {
+            let unitList = observedCurrencies.sorted().joined(separator: " / ")
+            gaps.insert("对比对象使用了不同币种（\(unitList)），未提供汇率换算前不可直接排名。", at: 0)
+            return DeterministicCalculationResult(
+                isComparable: false,
+                winnerEntityID: nil,
+                rankings: [],
+                gaps: gaps,
+                caveats: caveats,
+                nextStepSuggestion: "请先统一币种或补充汇率后再进行比较排名。",
+                desktopSummary: "数据不可比：\(gaps.joined(separator: "；"))",
+                voiceSummary: "这几组数据的币种不一致（\(unitList)），未换算前不能直接排名。"
+            )
         }
 
         if observedPeriods.count > 1 {
@@ -678,6 +698,7 @@ public enum DeterministicAnalyticsCalculator: Sendable {
 
         let vendors = ledger.entityIDsWithDetailedMetrics.filter { $0 != "__order__" }
         var gaps: [String] = []
+        var observedCurrencies: Set<String> = []
         var computed: [(vendor: String, total: Double, unit: String, leadDays: Double)] = []
 
         for vendor in vendors {
@@ -686,10 +707,15 @@ public enum DeterministicAnalyticsCalculator: Sendable {
                 gaps.append("\(vendor) 缺少含税单价。")
                 continue
             }
+            let normalizedUnit = Self.normalizedCurrencyUnit(unit)
+            if !normalizedUnit.isEmpty { observedCurrencies.insert(normalizedUnit) }
             let shipping: Double
             if let shipFact = ledger.fact(entityID: vendor, metricKey: "shipping") {
                 switch shipFact.value {
-                case let .number(s, _): shipping = s
+                case let .number(s, shipUnit):
+                    let normShip = Self.normalizedCurrencyUnit(shipUnit)
+                    if !normShip.isEmpty { observedCurrencies.insert(normShip) }
+                    shipping = s
                 case .zero: shipping = 0
                 default:
                     gaps.append("\(vendor) 运费信息不明确。")
@@ -706,6 +732,18 @@ public enum DeterministicAnalyticsCalculator: Sendable {
             }
             let total = unitPrice * quantity + shipping
             computed.append((vendor, total, unit, leadDays))
+        }
+
+        if observedCurrencies.count > 1 {
+            let unitList = observedCurrencies.sorted().joined(separator: " / ")
+            gaps.insert("各报价币种不一致（\(unitList)），未提供汇率换算前不可直接排序。", at: 0)
+            return DeterministicCalculationResult(
+                isComparable: false,
+                winnerEntityID: nil,
+                gaps: gaps,
+                desktopSummary: "报价不可直接比较：\(gaps.joined(separator: "；"))",
+                voiceSummary: "不同报价使用了不同币种（\(unitList)），未换算前不能直接比较总价。"
+            )
         }
 
         guard gaps.isEmpty, !computed.isEmpty else {
@@ -781,6 +819,18 @@ public enum DeterministicAnalyticsCalculator: Sendable {
             return String(Int(roundedInt))
         }
         return String(format: "%.2f", value)
+    }
+
+    private static func normalizedCurrencyUnit(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch trimmed {
+        case "", "unit", "units": return ""
+        case "$", "usd", "美元", "美金": return "USD"
+        case "¥", "￥", "rmb", "cny", "元", "人民币": return "CNY"
+        case "€", "eur", "欧元": return "EUR"
+        case "£", "gbp", "英镑": return "GBP"
+        default: return trimmed.uppercased()
+        }
     }
 }
 
@@ -973,17 +1023,23 @@ public final class AutonomousTaskSession: @unchecked Sendable {
     public private(set) var alternativePathsTried: Int = 0
     public private(set) var isPaused: Bool = false
     public private(set) var speechMuted: Bool = false
+    private let initialIntentMode: TurnIntentMode
     private var resultSequence: UInt64 = 0
 
     public init(
         taskID: String = UUID().uuidString,
         directive: ParsedTurnDirective,
+        permissions: TurnPermissionBoundary? = nil,
         maxTotalSteps: Int = 16,
         maxTotalReplans: Int = 4,
         autonomousPlanningEnabled: Bool = AutonomousPlanningSettings.isEnabled()
     ) {
-        let contract = GoalContract.derive(taskID: taskID, goalRevision: 1, from: directive)
+        var contract = GoalContract.derive(taskID: taskID, goalRevision: 1, from: directive)
+        if let permissions {
+            contract.permissions = contract.permissions.intersected(with: permissions)
+        }
         self.contract = contract
+        self.initialIntentMode = directive.mode
         self.subgoals = InvestigationSubgoal.buildSubgoals(for: contract)
         self.maxTotalSteps = max(1, maxTotalSteps)
         self.maxTotalReplans = max(1, maxTotalReplans)
@@ -1223,6 +1279,144 @@ public final class AutonomousTaskSession: @unchecked Sendable {
             trace.voiceDeliveredResult = snapshot.spokenOutput != nil ? .yes : .no
             return .accepted(snapshot)
         }
+    }
+
+    /// 将当前页面观测到的可读元素按对象接入事实台账（自动拦截网页伪授权/伪目标注入，保留不同对象的等额数值）。
+    public func ingestObservationSnapshot(_ snapshot: AccessibilitySnapshot, isOverviewOnly: Bool) {
+        lock.withLock {
+            let source = (snapshot.windowTitle ?? snapshot.app.name).trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeSource = source.isEmpty ? "screen" : String(source.prefix(48))
+            var currentEntity: String?
+            var numericIndex = 0
+            for element in snapshot.elements {
+                guard !SurfaceClassifier.isSecureTextField(element) else { continue }
+                let raw = [element.title, element.label, element.role == .staticText ? element.value : nil]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty }
+                guard let raw else { continue }
+                let beforeInjections = ledger.ignoredUntrustedDirectiveCount
+                ledger.inspectUntrustedPageTextForInjections(raw)
+                if ledger.ignoredUntrustedDirectiveCount > beforeInjections { continue }
+                if let amountMatch = Self.extractNumberAndUnit(from: raw) {
+                    numericIndex += 1
+                    let entity = currentEntity ?? "row_\(numericIndex)"
+                    let metricKey = amountMatch.isMoney ? "spend" : "metric_\(numericIndex)"
+                    ledger.upsert(
+                        TaskFactEntry(
+                            entityID: entity,
+                            metricKey: metricKey,
+                            value: amountMatch.value == 0 ? .zero(unit: amountMatch.unit) : .number(amountMatch.value, unit: amountMatch.unit),
+                            source: safeSource,
+                            isOverviewOnly: isOverviewOnly
+                        )
+                    )
+                    if !isOverviewOnly {
+                        trace.acquiredNewEvidence = .yes
+                    }
+                } else if raw.count <= 28, !Self.looksLikeFilterOrChromeNoise(raw) {
+                    currentEntity = raw
+                }
+            }
+        }
+    }
+
+    /// 供主循环最终回答分支调用的统一验收门：
+    /// 在展示与播报 `answer` 前核验当前版本、权限以及是否仅复述概览而遗漏可见明细入口。
+    public func evaluateCandidateAnswer(
+        _ candidateAnswer: String,
+        forRevision: Int,
+        executedSteps: Int,
+        snapshot: AccessibilitySnapshot?
+    ) -> AutonomousAcceptanceVerdict {
+        lock.withLock {
+            guard forRevision == contract.goalRevision else {
+                return .blocked(reason: "丢弃过期版本 v\(forRevision) 的回答（当前版本 v\(contract.goalRevision)）。")
+            }
+            let needsDetailedComparison = (initialIntentMode == .readOnlyInvestigation)
+                && (contract.targetMetric != .fileVersionedCopy)
+            if needsDetailedComparison, executedSteps == 0, !ledger.hasDetailedEvidenceBeyondOverview {
+                if let detailHint = Self.findUnvisitedDetailLinkHint(in: snapshot) {
+                    return .needsMoreEvidence(
+                        missing: "当前仅停留在概览页，尚未进入明细页（可见入口：\(detailHint)）核查对象级指标；禁止仅复述概览就回答，请先点击明细入口采集真实数据后再计算比较。"
+                    )
+                }
+            }
+            resultSequence &+= 1
+            let snapshotResult = TaskResultSnapshot(
+                taskID: contract.taskID,
+                goalRevision: contract.goalRevision,
+                sequence: resultSequence,
+                desktopText: candidateAnswer,
+                voiceText: candidateAnswer,
+                evidenceCitations: ledger.entries.filter { !$0.isOverviewOnly }.map { "\($0.source):\($0.entityID).\($0.metricKey)" },
+                gaps: [],
+                constraints: contract.constraints,
+                executedMutations: [],
+                pendingConfirmations: [],
+                silentMode: speechMuted
+            )
+            latestResult = snapshotResult
+            trace.exitKind = "answered"
+            return .accepted(snapshotResult)
+        }
+    }
+
+    private static func extractNumberAndUnit(from text: String) -> (value: Double, unit: String, isMoney: Bool)? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count <= 40 else { return nil }
+        let moneyPatterns: [(pattern: String, unit: String)] = [
+            (#"^\$\s*([\d,]+(?:\.\d+)?)$"#, "USD"),
+            (#"^[¥￥]\s*([\d,]+(?:\.\d+)?)$"#, "CNY"),
+            (#"^([\d,]+(?:\.\d+)?)\s*(?:美元|USD)$"#, "USD"),
+            (#"^([\d,]+(?:\.\d+)?)\s*(?:元|人民币|CNY|RMB)$"#, "CNY"),
+        ]
+        let ns = trimmed as NSString
+        for (pattern, unit) in moneyPatterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+               let m = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
+               m.numberOfRanges > 1 {
+                let numStr = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: ",", with: "")
+                if let val = Double(numStr) {
+                    return (val, unit, true)
+                }
+            }
+        }
+        if let regex = try? NSRegularExpression(pattern: #"^([\d,]+(?:\.\d+)?)$"#),
+           let m = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)),
+           m.numberOfRanges > 1 {
+            let numStr = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: ",", with: "")
+            if let val = Double(numStr) {
+                return (val, "", false)
+            }
+        }
+        return nil
+    }
+
+    private static func looksLikeFilterOrChromeNoise(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let noiseCues = ["筛选项", "筛选", "返回", "刷新", "关闭", "最小化", "全屏", "filter", "back", "reload", "close"]
+        return noiseCues.contains { lower.contains($0) }
+    }
+
+    private static func findUnvisitedDetailLinkHint(in snapshot: AccessibilitySnapshot?) -> String? {
+        guard let snapshot else { return nil }
+        let detailCues = [
+            "明细", "详情", "分组", "花费", "展示", "点击", "仓库", "链接", "运费", "交期", "报价", "报表", "统计",
+            "detail", "breakdown", "spend", "impression", "click", "link", "repo", "shipping", "delivery", "quote",
+        ]
+        for element in snapshot.elements {
+            guard element.role == .link || element.role == .button || element.role == .tab || element.role == .menuItem else {
+                continue
+            }
+            let label = [element.title, element.label].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? ""
+            guard !label.isEmpty else { continue }
+            let lower = label.lowercased()
+            if detailCues.contains(where: { lower.contains($0) }) {
+                return String(label.prefix(24))
+            }
+        }
+        return nil
     }
 
     /// 导出脱敏日志（T20 隐私红线：零原话、零截图、零页面原文、零密钥）。

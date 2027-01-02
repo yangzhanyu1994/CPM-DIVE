@@ -248,6 +248,8 @@ public actor MiniCPMRealtimeSession {
     private var latestTrustedAuthorizationVerdict: MiniCPMDesktopTools.RequestAuthorizationVerdict = .allowAction
     /// 当用户明确说“不要读屏/别看屏幕”时立即可置 true：立即停止截屏与发帧、排空积压旧帧，并拦截读屏工具（T04）。
     private var screenCaptureSuppressed = false
+    /// 抓帧代次：每次进入禁读屏时递增，确保正在进行且忽略取消的迟到抓帧回调绝不回填旧缓存 `lastJPEG`。
+    private var screenCaptureGeneration: UInt64 = 0
     /// 最近一次可信用户输入对应的权限边界（绝不因模型缩短工具参数而扩大权限，T03）。
     private var latestTrustedPermissions = TurnPermissionBoundary()
     /// 当前会话中已实际发送的 `input.tool_result` 与 `input.standalone_event` 匿名 ID，用于校验回执唯一关联。
@@ -842,13 +844,9 @@ public actor MiniCPMRealtimeSession {
                 latestTrustedPermissions = parsedDirective.permissions
             }
             if authVerdict == .forbidScreenCapture || parsedDirective?.constraints.contains("forbid_screen_capture") == true {
-                // T04：“不要读屏”立即生效：停止采帧、排空积压旧帧，并阻断读屏和桌面工具调用。
-                screenCaptureSuppressed = true
-                frameRefreshTask?.cancel()
-                frameRefreshTask = nil
-                lastJPEG = nil
+                // T04：“不要读屏”立即生效：递增抓帧代次、停止采帧、排空积压旧帧，并阻断读屏和桌面工具调用。
+                suppressScreenCaptureImmediately(reason: "user_forbid_screen")
                 actionGeneration &+= 1
-                onLog?("minicpm screen_capture_suppressed=true reason=user_forbid_screen")
                 return .ambiguous
             } else {
                 screenCaptureSuppressed = false
@@ -913,6 +911,21 @@ public actor MiniCPMRealtimeSession {
 
     public var isScreenCaptureSuppressed: Bool { screenCaptureSuppressed }
     public var currentTrustedPermissions: TurnPermissionBoundary { latestTrustedPermissions }
+    public var activeTurnContext: (revision: Int, permissions: TurnPermissionBoundary) {
+        (activeGoalRevision, latestTrustedPermissions)
+    }
+
+    private func suppressScreenCaptureImmediately(reason: String) {
+        screenCaptureSuppressed = true
+        screenCaptureGeneration &+= 1
+        frameRefreshTask?.cancel()
+        frameRefreshTask = nil
+        lastJPEG = nil
+        let waiters = frameRefreshWaiters.values
+        frameRefreshWaiters.removeAll(keepingCapacity: false)
+        for waiter in waiters { waiter.resume() }
+        onLog?("minicpm screen_capture_suppressed=true gen=\(screenCaptureGeneration) reason=\(reason)")
+    }
 
     /// Ends the current playback stream cleanly once the server finishes speaking, letting queued
     /// audio drain naturally before `playbackEnded` clears `playing`.
@@ -1161,7 +1174,8 @@ public actor MiniCPMRealtimeSession {
         try await client.append(
             inputID: unitInputID,
             audio: padded,
-            jpegFrame: frame
+            jpegFrame: frame,
+            allowMissingFrame: screenCaptureSuppressed
         )
         if unitIndex == 0 {
             onLog?("minicpm unit0 sent mode=\(settings.mode.rawValue) hasFrame=\(frame != nil) frameBytes=\(frame?.count ?? 0)")
@@ -1171,12 +1185,15 @@ public actor MiniCPMRealtimeSession {
     }
 
     private func nextJPEG() async throws -> Data? {
+        guard !screenCaptureSuppressed else { return nil }
         guard let screen = dependencies.screen else {
             throw CPMDiveError.invalidInput("Omni mode needs a screen source")
         }
         let hasFrontIdentityProvider = (dependencies.frontAppID != nil)
         let currentAppID = await dependencies.frontAppID?()
+        guard !screenCaptureSuppressed else { return nil }
         let sequenceBeforeCapture = lastJPEGSequence
+        let captureGeneration = screenCaptureGeneration
         let configuration = CaptureConfiguration(
             display: nil,
             maxDimension: 1_024,
@@ -1198,7 +1215,11 @@ public actor MiniCPMRealtimeSession {
                 } catch {
                     result = .failure(error)
                 }
-                await self?.finishBackgroundFrameCapture(result: result, appID: frontID)
+                await self?.finishBackgroundFrameCapture(
+                    result: result,
+                    appID: frontID,
+                    captureGeneration: captureGeneration
+                )
             }
         }
 
@@ -1207,7 +1228,9 @@ public actor MiniCPMRealtimeSession {
             await waitForFrameRefresh(budget: dependencies.frameCaptureBudget)
         }
 
-        guard running, !Task.isCancelled else { return nil }
+        guard running, !Task.isCancelled, !screenCaptureSuppressed, captureGeneration == screenCaptureGeneration else {
+            return nil
+        }
         let checkNow = ContinuousClock.now
         if let cached = lastJPEG {
             // 本次刚刚新拍到的实时屏幕画面直接放行（避免显示桌面或无焦点窗口时误把新帧当成旧缓存丢弃）；
@@ -1240,9 +1263,18 @@ public actor MiniCPMRealtimeSession {
         return nil
     }
 
-    private func finishBackgroundFrameCapture(result: Result<ScreenFrame, Error>, appID: String?) {
-        frameRefreshTask = nil
-        if running, case let .success(captured) = result,
+    private func finishBackgroundFrameCapture(
+        result: Result<ScreenFrame, Error>,
+        appID: String?,
+        captureGeneration: UInt64
+    ) {
+        if captureGeneration == screenCaptureGeneration {
+            frameRefreshTask = nil
+        }
+        if running,
+           !screenCaptureSuppressed,
+           captureGeneration == screenCaptureGeneration,
+           case let .success(captured) = result,
            captured.image.mimeType == "image/jpeg", !captured.image.data.isEmpty {
             lastJPEGSequence &+= 1
             lastJPEG = (data: captured.image.data, capturedAt: .now, appID: appID, seq: lastJPEGSequence)
@@ -1478,6 +1510,24 @@ public actor MiniCPMRealtimeSession {
         // 0.5 复审统一工具准入策略（排队前拦截，覆盖通用桌面请求/别名、选区与页面读取、插入、菜单、准备与恢复）：
         // (a) 当用户处于否定纯问答或犹豫未决态，或工具请求自身为否定纯问答/犹豫时，禁止任何读取选区与桌面动作；
         // (b) 当正在执行任务且用户仅询问进度（“现在到哪了”），拦截 read_selected_text 避免误读前台选区。
+        if callAuthVerdict == .forbidScreenCapture {
+            // 语音入口通过工具参数传达“不要读屏”时，同步置位持续停帧标志并递增代次，与 ⌘D 保持同一权限边界。
+            suppressScreenCaptureImmediately(reason: "tool_forbid_screen")
+        }
+        // 模型转述工具参数只能收紧权限边界（交集），绝不允许靠缩短参数放宽已有只读限制。
+        if !callRequestText.isEmpty {
+            let parsedCall = AutonomousIntentParser.parse(
+                callRequestText,
+                provenance: .modelSynthesizedToolArgument,
+                hasActiveTask: activeToolTask != nil
+            )
+            if !parsedCall.permissions.allowMutation {
+                latestTrustedPermissions = latestTrustedPermissions.intersected(with: parsedCall.permissions)
+            }
+            if parsedCall.constraints.contains("forbid_screen_capture") {
+                suppressScreenCaptureImmediately(reason: "tool_parsed_forbid_screen")
+            }
+        }
         if screenCaptureSuppressed
             || latestTrustedAuthorizationVerdict == .forbidScreenCapture
             || callAuthVerdict == .forbidScreenCapture
@@ -1637,8 +1687,11 @@ public actor MiniCPMRealtimeSession {
                 // 仅当存在可信新用户轮次（且明确为改口/换任务）时才允许递增版本并替换旧任务；
                 // 否则（模型自行重发或网页文本诱导改目标）绝不改写目标。
                 let effectiveDirective = pendingTrustedDirective ?? directive
-                if (hasNewTrustedUserTurn && (effectiveDirective == .amendment || effectiveDirective == .switchNewTask))
+                if (hasNewTrustedUserTurn && (effectiveDirective == .amendment || effectiveDirective == .resumeAndAmend || effectiveDirective == .switchNewTask))
                     || continuousStoppedBySpeechOnset {
+                    if effectiveDirective == .resumeAndAmend {
+                        pausedByUserTakeover = false
+                    }
                     continuousStoppedBySpeechOnset = false
                     activeGoalRevision += 1
                     actionGeneration &+= 1

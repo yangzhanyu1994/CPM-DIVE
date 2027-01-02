@@ -48,18 +48,58 @@ public enum NativeSystemControlPipeline: Sendable {
         return trimmed
     }
 
+    /// 供单元测试与运行期统一使用的退出/显示桌面执行器，便于模拟取消与验证零误派发。
+    public struct QuitExecutor: Sendable {
+        public var findRunningApp: @Sendable (String) async -> RunningAppHandle?
+        public var quitGracefully: @Sendable (RunningAppHandle) async -> Bool
+        public var retryTerminate: @Sendable (RunningAppHandle) async -> Bool
+        public var showDesktop: @Sendable () async -> Void
+
+        public init(
+            findRunningApp: @escaping @Sendable (String) async -> RunningAppHandle?,
+            quitGracefully: @escaping @Sendable (RunningAppHandle) async -> Bool,
+            retryTerminate: @escaping @Sendable (RunningAppHandle) async -> Bool,
+            showDesktop: @escaping @Sendable () async -> Void
+        ) {
+            self.findRunningApp = findRunningApp
+            self.quitGracefully = quitGracefully
+            self.retryTerminate = retryTerminate
+            self.showDesktop = showDesktop
+        }
+    }
+
+    public struct RunningAppHandle: Equatable, Sendable {
+        public var pid: pid_t
+        public var displayName: String
+        public var appleScriptName: String
+
+        public init(pid: pid_t, displayName: String, appleScriptName: String) {
+            self.pid = pid
+            self.displayName = displayName
+            self.appleScriptName = appleScriptName
+        }
+    }
+
     /// 0ms 本地解析是否命中原生 macOS 精确系统控制意图；未命中返回 `nil` 交给后续通道。
     public static func parseIntent(from rawRequest: String) -> Intent? {
         let primary = primaryRequestText(rawRequest)
         let lower = primary.lowercased()
         guard primary.count >= 2 else { return nil }
 
-        // 排除否定、教学/画圈演示、以及含高敏操作词的请求，交给原安全链路处理。
+        // 排除否定、教学/画圈演示、纯知识问句、以及含高敏操作词的请求，交给原安全链路或问答处理。
         let exclusions = [
             "不要", "别", "不用", "勿", "教我", "演示", "怎么调", "如何调", "圈出来", "指给我", "框一下",
             "删除", "删掉", "付款", "支付", "购买", "密码", "don't", "do not", "teach me", "show me how",
         ]
         if exclusions.contains(where: { lower.contains($0) }) {
+            return nil
+        }
+        let knowledgeQuestionCues = [
+            "有什么优点", "有什么缺点", "有什么好处", "有什么区别", "什么意思", "怎么理解", "原理是什么",
+            "为什么", "好不好", "怎么样", "介绍一下", "解释一下", "是不是",
+            "what are the", "pros and cons", "advantages", "benefits", "difference between", "explain ", "why ",
+        ]
+        if knowledgeQuestionCues.contains(where: { lower.contains($0) }) {
             return nil
         }
 
@@ -90,10 +130,19 @@ public enum NativeSystemControlPipeline: Sendable {
     public static func run(
         request: String,
         locale: String,
-        overlay: (any Overlay)? = nil
+        overlay: (any Overlay)? = nil,
+        isExecutionStillAuthorized: (@Sendable () async -> Bool)? = nil,
+        quitExecutor: QuitExecutor? = nil
     ) async -> Outcome {
         guard let intent = parseIntent(from: request) else {
             return .unmatched
+        }
+        func stillAuthorized() async -> Bool {
+            guard !Task.isCancelled else { return false }
+            return await isExecutionStillAuthorized?() ?? true
+        }
+        guard await stillAuthorized() else {
+            return Outcome(matched: true, succeeded: false, message: locale.lowercased().hasPrefix("zh") ? "已取消执行。" : "Cancelled.", steps: [], targetApp: "macOS")
         }
         let zh = locale.lowercased().hasPrefix("zh")
 
@@ -232,29 +281,35 @@ public enum NativeSystemControlPipeline: Sendable {
                 state: .acting,
                 detail: zh ? "正在关闭应用\(showDesktop ? "并返回桌面" : "")" : "Closing apps\(showDesktop ? " and showing desktop" : "")"
             )
+            let exec = quitExecutor ?? Self.liveQuitExecutor()
             var closedNames: [String] = []
             var alreadyClosedNames: [String] = []
             var steps: [String] = []
 
             for appName in apps {
-                let running = await runningAppMatch(for: appName)
+                guard await stillAuthorized() else {
+                    let msg = zh ? "已按停止指令中止剩余应用关闭操作。" : "Stopped before closing remaining apps."
+                    return Outcome(matched: true, succeeded: false, message: msg, steps: steps, targetApp: "Desktop")
+                }
+                let running = await exec.findRunningApp(appName)
                 guard let running else {
                     alreadyClosedNames.append(appName)
                     continue
                 }
-                let escaped = running.appleScriptName.replacingOccurrences(of: "\"", with: "\\\"")
-                _ = await runAppleScript(#"tell application "\#(escaped)" to quit"#)
-                // 等待最多 1.2s 确认优雅退出生效（若有未保存文档弹窗则保留弹窗交由用户决定，不强杀）。
-                let exited = await waitUntilExited(pid: running.pid, timeoutSeconds: 1.2)
+                guard await stillAuthorized() else {
+                    let msg = zh ? "已按停止指令中止剩余应用关闭操作。" : "Stopped before closing remaining apps."
+                    return Outcome(matched: true, succeeded: false, message: msg, steps: steps, targetApp: "Desktop")
+                }
+                let exited = await exec.quitGracefully(running)
                 if exited {
                     closedNames.append(running.displayName)
                     steps.append("native:quit \"\(running.displayName)\"")
                 } else {
-                    // 尝试优雅 terminate 一次
-                    await MainActor.run {
-                        _ = NSRunningApplication(processIdentifier: running.pid)?.terminate()
+                    guard await stillAuthorized() else {
+                        let msg = zh ? "已按停止指令中止剩余应用关闭与重试操作。" : "Stopped before retry terminate."
+                        return Outcome(matched: true, succeeded: false, message: msg, steps: steps, targetApp: "Desktop")
                     }
-                    if await waitUntilExited(pid: running.pid, timeoutSeconds: 0.8) {
+                    if await exec.retryTerminate(running) {
                         closedNames.append(running.displayName)
                         steps.append("native:quit \"\(running.displayName)\"")
                     }
@@ -262,7 +317,11 @@ public enum NativeSystemControlPipeline: Sendable {
             }
 
             if showDesktop {
-                await hideVisibleWindowsToShowDesktop()
+                guard await stillAuthorized() else {
+                    let msg = zh ? "已按停止指令中止返回桌面操作。" : "Stopped before showing desktop."
+                    return Outcome(matched: true, succeeded: false, message: msg, steps: steps, targetApp: "Desktop")
+                }
+                await exec.showDesktop()
                 steps.append("native:show-desktop")
             }
 
@@ -320,9 +379,19 @@ public enum NativeSystemControlPipeline: Sendable {
     }
 
     private static func parseDarkModeIntent(lower: String) -> Intent? {
+        if lower.contains("?") || lower.contains("？") {
+            return nil
+        }
         let mentionsDark = ["深色模式", "暗黑模式", "夜间模式", "深色外观", "dark mode"].contains { lower.contains($0) }
         let mentionsLight = ["浅色模式", "亮色模式", "日间模式", "浅色外观", "白天模式", "light mode"].contains { lower.contains($0) }
         guard mentionsDark || mentionsLight else { return nil }
+        // 必须包含明确的切换/开启/关闭动作词，绝不把问句或讨论误判为切换外观。
+        let actionVerbs = [
+            "切换", "切到", "切成", "切回", "改成", "改为", "改回", "调成", "调回", "设为", "设置成", "设置为", "换成", "换回", "恢复",
+            "开启", "打开", "启用", "关闭", "退出", "关掉", "使用", "用",
+            "switch", "enable", "disable", "turn on", "turn off", "set ", "toggle", "use ",
+        ]
+        guard actionVerbs.contains(where: { lower.contains($0) }) else { return nil }
         if mentionsLight {
             return .setDarkMode(false)
         }
@@ -350,28 +419,46 @@ public enum NativeSystemControlPipeline: Sendable {
         return nil
     }
 
-    private static let appAliasMap: [(aliases: [String], canonical: String)] = [
-        (["谷歌浏览器", "google chrome", "chrome", "浏览器"], "Google Chrome"),
-        (["safari浏览器", "safari"], "Safari"),
-        (["备忘录", "笔记", "notes"], "Notes"),
-        (["wps", "wps office", "wps表格"], "WPS Office"),
-        (["微信", "wechat"], "WeChat"),
-        (["系统设置", "设置", "system settings"], "System Settings"),
-        (["终端", "terminal"], "Terminal"),
-        (["计算器", "calculator"], "Calculator"),
-        (["音乐", "music"], "Music"),
-        (["邮件", "mail"], "Mail"),
-        (["日历", "calendar"], "Calendar"),
-        (["预览", "preview"], "Preview"),
-        (["信息", "messages"], "Messages"),
-        (["访达", "finder"], "Finder"),
-        (["chatgpt"], "ChatGPT"),
-        (["飞书", "lark"], "Lark"),
-        (["钉钉", "dingtalk"], "DingTalk"),
-        (["网易云音乐"], "NeteaseMusic"),
-    ]
+    /// 按最长别名优先匹配的规范应用表：同一位置先匹配最长专名并消费文本，避免“Safari浏览器”误中“浏览器”、“网易云音乐”误中“音乐”。
+    private static let appAliasEntries: [(alias: String, canonical: String)] = {
+        let raw: [(aliases: [String], canonical: String)] = [
+            (["google chrome", "谷歌浏览器", "chrome"], "Google Chrome"),
+            (["safari浏览器", "safari"], "Safari"),
+            (["microsoft edge", "edge浏览器", "edge"], "Microsoft Edge"),
+            (["arc浏览器", "arc"], "Arc"),
+            (["firefox浏览器", "火狐浏览器", "firefox"], "Firefox"),
+            (["浏览器"], "Google Chrome"),
+            (["网易云音乐", "neteasemusic"], "NeteaseMusic"),
+            (["apple music", "音乐", "music"], "Music"),
+            (["系统设置", "system settings", "设置"], "System Settings"),
+            (["wps office", "wps表格", "wps"], "WPS Office"),
+            (["备忘录", "笔记", "notes"], "Notes"),
+            (["微信", "wechat"], "WeChat"),
+            (["终端", "terminal"], "Terminal"),
+            (["计算器", "calculator"], "Calculator"),
+            (["邮件", "mail"], "Mail"),
+            (["日历", "calendar"], "Calendar"),
+            (["预览", "preview"], "Preview"),
+            (["信息", "messages"], "Messages"),
+            (["访达", "finder"], "Finder"),
+            (["chatgpt"], "ChatGPT"),
+            (["飞书", "lark"], "Lark"),
+            (["钉钉", "dingtalk"], "DingTalk"),
+        ]
+        return raw.flatMap { entry in
+            entry.aliases.map { (alias: $0.lowercased(), canonical: entry.canonical) }
+        }.sorted { lhs, rhs in
+            if lhs.alias.count != rhs.alias.count {
+                return lhs.alias.count > rhs.alias.count
+            }
+            return lhs.alias < rhs.alias
+        }
+    }()
 
     private static func parseQuitAppsIntent(primary: String, lower: String) -> Intent? {
+        if lower.contains("?") || lower.contains("？") {
+            return nil
+        }
         let quitVerbs = ["关闭", "关掉", "退出", "关了", "close ", "quit "]
         guard quitVerbs.contains(where: { lower.contains($0) }) else { return nil }
         // 避免误拦关闭单个网页标签页或弹窗、关机、或关闭某个系统开关（如“关闭深色模式/关闭蓝牙/关闭通知”）
@@ -382,32 +469,52 @@ public enum NativeSystemControlPipeline: Sendable {
         if nonAppCloseCues.contains(where: { lower.contains($0) }) {
             return nil
         }
-
+        // 先检查是否包含任何非退出/非返回桌面的混合动作（如“关闭备忘录然后打开微信”）：
+        // 一旦存在混合动作，绝不能按批量退出抢占，必须交给多步规划器！
+        let extraActionCues = [
+            "打开", "启动", "切到", "切换到", "进入", "搜索", "搜一下", "发送", "发给", "写", "输入", "点击",
+            "查看", "看看", "整理", "复制", "移动", "调到", "调整", "设置", "新建", "创建",
+            "open ", "launch ", "switch to ", "search ", "send ", "write ", "type ", "click ", "copy ", "move ",
+        ]
+        // 仅允许“切到桌面/切换到桌面”作为返回桌面意图，其余“切到/打开…”均视为混合动作。
         let showDesktopCues = ["返回桌面", "回到桌面", "返回到桌面", "显示桌面", "回桌面", "切到桌面", "切换到桌面", "show desktop", "return to desktop", "back to desktop"]
         let wantsDesktop = showDesktopCues.contains { lower.contains($0) }
-
-        var matchedApps: [String] = []
-        for entry in appAliasMap {
-            if entry.aliases.contains(where: { lower.contains($0) }) {
-                if !matchedApps.contains(entry.canonical) {
-                    matchedApps.append(entry.canonical)
-                }
-            }
+        var strippedForActionCheck = lower
+        for desktopCue in showDesktopCues {
+            strippedForActionCheck = strippedForActionCheck.replacingOccurrences(of: desktopCue, with: " ")
         }
-        // 只有明确匹配到 >= 2 个应用，或匹配到应用且同时要求返回桌面时，由本原生管道一气呵成执行。
-        // 单应用退出（如“关闭备忘录”）也可顺滑走原生退出（排除 Finder，Finder 不可退出）。
-        let filteredApps = matchedApps.filter { $0 != "Finder" }
-        guard !filteredApps.isEmpty else { return nil }
-        // 仅在真正是“批量关闭”或“关闭+返回桌面”时抢占，单应用且不含其他复杂子句时也直接精确关闭。
-        if filteredApps.count >= 2 || wantsDesktop {
-            return .quitAppsAndOptionalDesktop(apps: filteredApps, showDesktop: wantsDesktop)
-        }
-        // 如果句中还有其他非关闭动作（如“关闭备忘录然后打开微信”），交给规划器。
-        let extraActionCues = ["打开", "搜索", "发送", "写", "输入", "点击", "open ", "search ", "send "]
-        if extraActionCues.contains(where: { lower.contains($0) }) {
+        // 去掉“系统设置”免得误撞 extraActionCues 里的“设置”。
+        strippedForActionCheck = strippedForActionCheck.replacingOccurrences(of: "系统设置", with: " ")
+        if extraActionCues.contains(where: { strippedForActionCheck.contains($0) }) {
             return nil
         }
-        return .quitAppsAndOptionalDesktop(apps: filteredApps, showDesktop: false)
+
+        // 最长别名消耗扫描：按出现顺序记录已消费区间，防止短词（如“浏览器”“音乐”）二次命中长专名子串。
+        var remaining = lower
+        var hits: [(position: String.Index, canonical: String)] = []
+        for item in appAliasEntries {
+            if let range = remaining.range(of: item.alias) {
+                // 英文短词（如 arc / mail）前后若是字母则跳过，避免误中单词子串。
+                if item.alias.allSatisfy(\.isASCII) {
+                    let beforeOK = range.lowerBound == remaining.startIndex
+                        || !remaining[remaining.index(before: range.lowerBound)].isLetter
+                    let afterOK = range.upperBound == remaining.endIndex
+                        || !remaining[range.upperBound].isLetter
+                    guard beforeOK && afterOK else { continue }
+                }
+                if !hits.contains(where: { $0.canonical == item.canonical }) {
+                    hits.append((position: range.lowerBound, canonical: item.canonical))
+                }
+                let mask = String(repeating: " ", count: remaining[range].count)
+                remaining.replaceSubrange(range, with: mask)
+            }
+        }
+        let matchedApps = hits
+            .sorted { $0.position < $1.position }
+            .map(\.canonical)
+            .filter { $0 != "Finder" }
+        guard !matchedApps.isEmpty else { return nil }
+        return .quitAppsAndOptionalDesktop(apps: matchedApps, showDesktop: wantsDesktop)
     }
 
     /// 从口语中提取目标音量/亮度百分比（优先提取“到/至/回/为/成”后面的数字，避免误取上下文里的旧数值）。
@@ -440,46 +547,70 @@ public enum NativeSystemControlPipeline: Sendable {
 
     // MARK: - macOS 运行时执行辅助
 
-    private struct RunningAppInfo: Sendable {
-        var pid: pid_t
-        var displayName: String
-        var appleScriptName: String
+    private static func liveQuitExecutor() -> QuitExecutor {
+        QuitExecutor(
+            findRunningApp: { appName in
+                await runningAppMatch(for: appName)
+            },
+            quitGracefully: { running in
+                let escaped = running.appleScriptName.replacingOccurrences(of: "\"", with: "\\\"")
+                _ = await runAppleScript(#"tell application "\#(escaped)" to quit"#)
+                return await waitUntilExited(pid: running.pid, timeoutSeconds: 1.2)
+            },
+            retryTerminate: { running in
+                await MainActor.run {
+                    _ = NSRunningApplication(processIdentifier: running.pid)?.terminate()
+                }
+                return await waitUntilExited(pid: running.pid, timeoutSeconds: 0.8)
+            },
+            showDesktop: {
+                await hideVisibleWindowsToShowDesktop()
+            }
+        )
     }
 
-    private static func runningAppMatch(for canonicalName: String) async -> RunningAppInfo? {
+    private static func runningAppMatch(for canonicalName: String) async -> RunningAppHandle? {
         await MainActor.run {
             let lower = canonicalName.lowercased()
+            // 每个规范应用严格映射到其唯一官方 Bundle ID（绝不允许 Chrome 模糊匹配 Safari/Arc/Edge）。
             let bundleHints: [String: [String]] = [
-                "Google Chrome": ["com.google.Chrome", "com.apple.Safari", "company.thebrowser.Browser", "com.microsoft.edgemac"],
+                "Google Chrome": ["com.google.Chrome"],
                 "Safari": ["com.apple.Safari"],
+                "Microsoft Edge": ["com.microsoft.edgemac"],
+                "Arc": ["company.thebrowser.Browser"],
+                "Firefox": ["org.mozilla.firefox"],
                 "Notes": ["com.apple.Notes"],
-                "WPS Office": ["com.kingsoft.wpsoffice.mac"],
+                "WPS Office": ["com.kingsoft.wpsoffice.mac.global", "com.kingsoft.wpsoffice.mac"],
                 "WeChat": ["com.tencent.xinWeChat"],
                 "System Settings": ["com.apple.systempreferences"],
                 "Terminal": ["com.apple.Terminal"],
                 "Calculator": ["com.apple.calculator"],
                 "Music": ["com.apple.Music"],
+                "NeteaseMusic": ["com.netease.163music"],
                 "Mail": ["com.apple.mail"],
                 "Calendar": ["com.apple.iCal"],
                 "Preview": ["com.apple.Preview"],
                 "Messages": ["com.apple.MobileSMS"],
                 "ChatGPT": ["com.openai.chat"],
+                "Lark": ["com.electron.lark", "com.bytedance.feishu"],
+                "DingTalk": ["com.alibaba.DingTalkMac"],
             ]
             let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated && $0.activationPolicy == .regular }
             if let bundles = bundleHints[canonicalName] {
                 for bundle in bundles {
                     if let app = running.first(where: { $0.bundleIdentifier?.lowercased() == bundle.lowercased() }) {
                         let name = app.localizedName ?? canonicalName
-                        return RunningAppInfo(pid: app.processIdentifier, displayName: name, appleScriptName: name)
+                        return RunningAppHandle(pid: app.processIdentifier, displayName: name, appleScriptName: name)
                     }
                 }
+                return nil
             }
             if let app = running.first(where: {
                 ($0.localizedName?.lowercased() == lower)
                     || ($0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased() == lower)
             }) {
                 let name = app.localizedName ?? canonicalName
-                return RunningAppInfo(pid: app.processIdentifier, displayName: name, appleScriptName: name)
+                return RunningAppHandle(pid: app.processIdentifier, displayName: name, appleScriptName: name)
             }
             return nil
         }

@@ -105,4 +105,58 @@ struct NativeSystemAndSearchPipelineTests {
         #expect(req.thinking == nil)
         #expect(req.reasoningEffort == "low")
     }
+
+    @Test func mixedCommandsAndQuestionsMustNotTriggerMutations() {
+        #expect(NativeSystemControlPipeline.parseIntent(from: "关闭备忘录然后打开微信") == nil)
+        #expect(NativeSystemControlPipeline.parseIntent(from: "深色模式有什么优点？") == nil)
+        #expect(NativeSystemControlPipeline.parseIntent(from: "先别关闭备忘录") == nil)
+        #expect(NativeSystemControlPipeline.parseIntent(from: "关闭Safari浏览器")
+            == .quitAppsAndOptionalDesktop(apps: ["Safari"], showDesktop: false))
+        #expect(NativeSystemControlPipeline.parseIntent(from: "关闭网易云音乐")
+            == .quitAppsAndOptionalDesktop(apps: ["NeteaseMusic"], showDesktop: false))
+        #expect(NativeSystemControlPipeline.parseIntent(from: "关闭备忘录")
+            == .quitAppsAndOptionalDesktop(apps: ["Notes"], showDesktop: false))
+    }
+
+    @Test func quitAppsStopsImmediatelyAfterCancellationWithZeroSubsequentDispatches() async {
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var authorized = true
+            var quitCalls: [String] = []
+            var retryCalls: [String] = []
+            var showDesktopCalls = 0
+        }
+        let box = CounterBox()
+        let executor = NativeSystemControlPipeline.QuitExecutor(
+            findRunningApp: { name in
+                NativeSystemControlPipeline.RunningAppHandle(pid: 999, displayName: name, appleScriptName: name)
+            },
+            quitGracefully: { handle in
+                box.quitCalls.append(handle.displayName)
+                // 首次退出回调完成后立即模拟用户发停止指令，返回 false 以测试不会再触发 retry、第二次退出或显示桌面。
+                box.authorized = false
+                return false
+            },
+            retryTerminate: { handle in
+                box.retryCalls.append(handle.displayName)
+                return true
+            },
+            showDesktop: {
+                box.showDesktopCalls += 1
+            }
+        )
+
+        let outcome = await NativeSystemControlPipeline.run(
+            request: "关闭备忘录和谷歌浏览器，返回桌面",
+            locale: "zh-CN",
+            overlay: nil,
+            isExecutionStillAuthorized: { box.authorized },
+            quitExecutor: executor
+        )
+        #expect(outcome.matched)
+        #expect(!outcome.succeeded)
+        #expect(box.quitCalls == ["Notes"])
+        #expect(box.retryCalls.isEmpty)
+        #expect(box.showDesktopCalls == 0)
+    }
 }

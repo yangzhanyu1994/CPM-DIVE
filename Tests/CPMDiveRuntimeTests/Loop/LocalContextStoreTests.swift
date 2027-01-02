@@ -5,7 +5,7 @@ import CPMDiveProviders
 @testable import CPMDiveRuntime
 import CPMDiveTestSupport
 
-@Suite("Local context store and autonomous planning", .timeLimit(.minutes(2)))
+@Suite("Local context store and autonomous planning", .serialized, .timeLimit(.minutes(2)))
 struct LocalContextStoreTests {
     private func temporaryStoreURL(name: String = "local-context.sqlite") -> URL {
         FileManager.default.temporaryDirectory
@@ -125,5 +125,50 @@ struct LocalContextStoreTests {
             from: #"{"request":"打开系统设置并调暗屏幕","context":"打开系统设置"}"#
         )
         #expect(duplicate == "打开系统设置并调暗屏幕")
+    }
+
+    @Test func p0DefaultsToMemoryOnlyAndIsolatesTasksWithoutDiskWriteWhenToggleDisabled() throws {
+        // 1. P0 默认未授权持久化落盘，绝不自动建库写盘。
+        #expect(!LocalContextStore.isPersistenceAuthorized(environment: [:], userDefaults: UserDefaults(suiteName: "cpmdive.test.p0.nopersist.\(UUID().uuidString)")!))
+
+        // 2. 纯内存模式下，切换新任务 ID 立即清空旧任务记录，零跨任务泄漏。
+        let memStore = LocalContextStore(storageURL: nil, respectPlanningToggle: false)
+        memStore.recordCompletedTurn(
+            goal: "分析任务A的广告分组",
+            appName: "Google Chrome",
+            steps: ["open-url https://example.com", "click \"明细\""],
+            taskID: "task-A"
+        )
+        #expect(!memStore.recentEpisodes().isEmpty)
+        memStore.beginTask("task-B")
+        #expect(memStore.recentEpisodes().isEmpty)
+        #expect(memStore.matchingProcedures(for: "任务A").isEmpty)
+
+        // 3. 当总开关关闭时（即使显式给了临时路径），既不写入本地也不向规划器注入记忆，且磁盘零落盘。
+        let defaults = UserDefaults.standard
+        let previousValue = defaults.object(forKey: AutonomousPlanningSettings.userDefaultsKey)
+        defaults.set(false, forKey: AutonomousPlanningSettings.userDefaultsKey)
+        defer {
+            if let previousValue {
+                defaults.set(previousValue, forKey: AutonomousPlanningSettings.userDefaultsKey)
+            } else {
+                defaults.removeObject(forKey: AutonomousPlanningSettings.userDefaultsKey)
+            }
+        }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cpmdive-toggle-off-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent("context.sqlite")
+        let store = LocalContextStore(storageURL: fileURL)
+        store.recordCompletedTurn(
+            goal: "SYNTHETIC_MARKER_TOGGLE_OFF",
+            appName: "Notes",
+            steps: ["open \"Notes\"", "click \"新建\""],
+            taskID: "task-off"
+        )
+        #expect(store.recentEpisodes().isEmpty)
+        #expect(store.plannerContextNote(for: "SYNTHETIC_MARKER_TOGGLE_OFF", taskID: "task-off") == nil)
+        #expect(!FileManager.default.fileExists(atPath: fileURL.path))
+        #expect(!FileManager.default.fileExists(atPath: tempDir.path))
     }
 }

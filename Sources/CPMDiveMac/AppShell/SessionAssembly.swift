@@ -511,8 +511,8 @@ public struct SessionAssembly: Sendable {
         let slicerInput = input
         let generator = (router as? TextGeneratorProviding)?.textGenerator
         let webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> WebNavigationOutcome) async -> DedicatedTaskResult?)? = { @Sendable request, locale, navigate in
-            // 1. 原生 macOS 精确系统直控（音量精确百分比/深色浅色模式/亮度/批量关应用+返回桌面）：0 模型延迟、回读真值验证。
-            if !disableDedicatedPipelines {
+            // 1. 原生 macOS 精确系统直控（受新规划路径总开关控制；关闭开关时彻底退回基线路径）。
+            if !disableDedicatedPipelines, AutonomousPlanningSettings.isEnabled() {
                 let nativeOutcome = await NativeSystemControlPipeline.run(
                     request: request,
                     locale: locale,
@@ -632,8 +632,8 @@ public struct SessionAssembly: Sendable {
                     return DedicatedTaskResult(outcome: .failed(outcome.message), message: outcome.message, routeTag: "dedicated:shell")
                 }
             case .desktop:
-                // 2. 信息搜索求答案类任务（如“搜索面壁智能的开源模型有哪些”）：后台抓公开摘要并整理直答，不再只开百度页就停。
-                if !disableDedicatedPipelines {
+                // 2. 信息搜索求答案类任务（受新规划路径总开关控制；关开关时回退基线路径）。
+                if !disableDedicatedPipelines, AutonomousPlanningSettings.isEnabled() {
                     let searchOutcome = await WebSearchAnswerPipeline.run(
                         request: request,
                         generator: generator,

@@ -55,8 +55,29 @@ public struct LocalContextProcedure: Codable, Equatable, Sendable {
 /// - 非 SQLite 平台自动降级为同契约原子 JSON 存储；
 /// - 严格过滤密码管理器、支付/凭据与敏感词，绝不落盘任何隐私内容。
 public final class LocalContextStore: @unchecked Sendable {
-    /// 供真实桌面应用复用的默认本地库单例（首次启动静默建库，开箱即用）。
+    /// P1 持久化显式授权开关（P0 默认关闭：仅保留本任务内存态，绝不默认写入本地 SQLite/JSON）。
+    public static let persistenceEnvKey = "CPMDIVE_PERSISTENT_CONTEXT"
+    public static let persistenceDefaultsKey = "cpmdive.persistentContext.enabled"
+
+    public static func isPersistenceAuthorized(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        userDefaults: UserDefaults = .standard
+    ) -> Bool {
+        if let raw = environment[persistenceEnvKey]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !raw.isEmpty {
+            return raw == "1" || raw == "true" || raw == "on" || raw == "yes"
+        }
+        if let stored = userDefaults.object(forKey: persistenceDefaultsKey) as? Bool {
+            return stored
+        }
+        return false
+    }
+
+    /// 供桌面应用复用的默认上下文实例：P0 默认纯内存模式（零默认落盘），仅显式开启 P1 持久化授权时才建库落盘。
     public static let shared: LocalContextStore = {
+        guard isPersistenceAuthorized() else {
+            return LocalContextStore(storageURL: nil)
+        }
         #if canImport(SQLite3)
         let file = PortableStorageDirectory.defaultVersaillesDirectory
             .appendingPathComponent("local-context.sqlite", isDirectory: false)
@@ -77,6 +98,8 @@ public final class LocalContextStore: @unchecked Sendable {
     private let lock = NSLock()
     private let storageURL: URL?
     private let privacyRedactor: PrivacyRedactor
+    private let respectPlanningToggle: Bool
+    private var activeTaskID: String?
     private var episodes: [LocalContextEpisode] = []
     private var procedures: [LocalContextProcedure] = []
     #if canImport(SQLite3)
@@ -84,12 +107,34 @@ public final class LocalContextStore: @unchecked Sendable {
     private var ftsEnabled = false
     #endif
 
-    /// `storageURL == nil` 时运行在纯内存模式（适合测试隔离）。
-    public init(storageURL: URL?, privacyRedactor: PrivacyRedactor = PrivacyRedactor()) {
+    /// `storageURL == nil` 时运行在纯内存模式（P0 默认零落盘及测试隔离）。
+    /// `respectPlanningToggle == true` 时，关闭 `AutonomousPlanningSettings` 总开关将直接禁用读写。
+    public init(
+        storageURL: URL?,
+        privacyRedactor: PrivacyRedactor = PrivacyRedactor(),
+        respectPlanningToggle: Bool = true
+    ) {
         self.storageURL = storageURL
         self.privacyRedactor = privacyRedactor
-        if let storageURL {
+        self.respectPlanningToggle = respectPlanningToggle
+        if let storageURL,
+           FileManager.default.fileExists(atPath: storageURL.path)
+            || !respectPlanningToggle
+            || AutonomousPlanningSettings.isEnabled() {
             openOrLoadStorage(at: storageURL)
+        }
+    }
+
+    /// 切换到新任务时清空上一任务的内存级热上下文，杜绝跨任务串数据（T20 任务隔离）。
+    public func beginTask(_ taskID: String) {
+        let trimmed = taskID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        lock.withLock {
+            if activeTaskID != nil && activeTaskID != trimmed && storageURL == nil {
+                episodes.removeAll(keepingCapacity: false)
+                procedures.removeAll(keepingCapacity: false)
+            }
+            activeTaskID = trimmed
         }
     }
 
@@ -111,14 +156,22 @@ public final class LocalContextStore: @unchecked Sendable {
     }
 
     /// 记录一次已核验成功的任务回合，自动脱敏并同时更新热会话流与长期经验路径库。
+    /// 若新规划总开关关闭（`AutonomousPlanningSettings.isEnabled() == false`），直接零写入返回。
     public func recordCompletedTurn(
         goal: String,
         appName: String?,
         bundleID: String? = nil,
         windowTitle: String? = nil,
         steps: [String],
+        taskID: String? = nil,
         now: Date = Date()
     ) {
+        if respectPlanningToggle && !AutonomousPlanningSettings.isEnabled() {
+            return
+        }
+        if let taskID {
+            beginTask(taskID)
+        }
         let trimmedGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmedGoal.count >= 2, !steps.isEmpty else { return }
         guard !Self.isSensitiveSurfaceOrText(goal: trimmedGoal, appName: appName, bundleID: bundleID, steps: steps) else {
@@ -169,6 +222,7 @@ public final class LocalContextStore: @unchecked Sendable {
         }
 
         lock.withLock {
+            ensureStorageReadyLocked()
             if let last = episodes.last, last.goal == episode.goal, last.appName == episode.appName {
                 episodes[episodes.count - 1] = episode
             } else {
@@ -230,8 +284,15 @@ public final class LocalContextStore: @unchecked Sendable {
     public func plannerContextNote(
         for request: String,
         frontApp: String? = nil,
+        taskID: String? = nil,
         now: Date = Date()
     ) -> String? {
+        if respectPlanningToggle && !AutonomousPlanningSettings.isEnabled() {
+            return nil
+        }
+        if let taskID {
+            beginTask(taskID)
+        }
         let trimmed = request.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
@@ -505,6 +566,16 @@ public final class LocalContextStore: @unchecked Sendable {
     private struct DiskSnapshot: Codable {
         var episodes: [LocalContextEpisode]
         var procedures: [LocalContextProcedure]
+    }
+
+    private func ensureStorageReadyLocked() {
+        guard let storageURL else { return }
+        #if canImport(SQLite3)
+        if db != nil { return }
+        #endif
+        if !FileManager.default.fileExists(atPath: storageURL.path) {
+            openOrLoadStorage(at: storageURL)
+        }
     }
 
     private func openOrLoadStorage(at url: URL) {
