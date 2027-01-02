@@ -353,7 +353,7 @@ public struct PlannerPromptBuilder: Sendable {
         guard configuration.promptTokenBudget >= Self.taskHintsMinimumPromptBudget else { return "" }
         return """
 
-        - Pursue the user's underlying goal, not just literal words: if a setting/control is not here, navigate there (open "System Settings" or the target app, use search/menus), and pivot if a popup or UI change blocks you. Write every step this screen allows, one per line; stop without done when the next needs the new screen, else end with done. Never repeat <history>. Games: 1–2 moves until Game Over. Switch apps via open "APP". Web search: open-url a search page below with TERMS; in a browser use cmd+l or click/scroll in-place (no repeat). Sheets: tab/return; cmd+a, cmd+1 borders. If impossible, end with cannot "REASON".\(searchPages)
+        - You can do any multi-step task. Pursue the user's underlying goal: navigate to needed apps/settings via open/search/menus and pivot if blocked. Write every step this screen allows, one per line; stop without done when the next needs the new screen, else end with done. Never repeat <history>. Games: 1–2 moves until Game Over. Web search: open-url a search page below with TERMS; in browser use cmd+l or click/scroll in-place. Sheets: tab/return; cmd+a, cmd+1 borders. If impossible, end with cannot "REASON".\(searchPages)
         """
     }
 
