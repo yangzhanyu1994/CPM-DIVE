@@ -373,10 +373,13 @@ struct CGEventInputDriverTests {
     /// Issue #8: Chromium 系浏览器前台时垂直滚动折算为 PageDown/PageUp 次数，非 Chromium 应用返回 nil。
     @Test func chromiumScrollFallbackPlansPageKeysForChromiumBrowsers() {
         let down = CGEventInputDriver.chromiumScrollFallback(frontmostBundleID: "com.google.Chrome", dy: -420)
-        #expect(down?.key == .pageDown && down?.count == 1)
+        #expect(down?.key == .pageDown && down?.count == 1 && down?.isGlide == false)
+
+        let slowGlide = CGEventInputDriver.chromiumScrollFallback(frontmostBundleID: "com.google.Chrome", dy: -30)
+        #expect(slowGlide?.key == .down && slowGlide?.count == 1 && slowGlide?.isGlide == true)
 
         let upMulti = CGEventInputDriver.chromiumScrollFallback(frontmostBundleID: "com.microsoft.edgemac", dy: 1100)
-        #expect(upMulti?.key == .pageUp && upMulti?.count == 2)
+        #expect(upMulti?.key == .pageUp && upMulti?.count == 2 && upMulti?.isGlide == false)
 
         let capped = CGEventInputDriver.chromiumScrollFallback(frontmostBundleID: "company.thebrowser.Browser", dy: -5000)
         #expect(capped?.key == .pageDown && capped?.count == 4)

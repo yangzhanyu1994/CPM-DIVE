@@ -607,10 +607,15 @@ enum MediaCommands {
     static let scrollGerunds: Set<String> = ["rolando", "enrolando", "descendo", "subindo", "scrolling"]
 
     private static func continuousScroll(_ words: [String]) -> ScreenIntent? {
+        // 中文连续/慢速滚动快通道（如“慢慢往下翻”“一直往下滚”“持续向下滑”“慢慢往上翻”）。
+        if let chinese = chineseContinuousScroll(words) {
+            return chinese
+        }
         guard words.contains(where: { continuousScrollWords.contains($0) }) else { return nil }
         let markers: [[String]] = [
             ["sem", "parar"], ["continuamente"], ["continuously"], ["nonstop"], ["non", "stop"],
             ["keep", "on", "scrolling"], ["until", "i"], ["ate", "eu"], ["ate", "que", "eu"],
+            ["slowly"], ["devagar"],
         ]
         // "continua rolando", "continue enrolando", "keep scrolling": a keep-on verb right before a scroll gerund.
         let keepsOn = words.indices.dropLast().contains { keepOnVerbs.contains(words[$0]) && scrollGerunds.contains(words[$0 + 1]) }
@@ -626,6 +631,25 @@ enum MediaCommands {
         }
         guard !anotherClause else { return nil }
         let up = words[..<untilIndex].contains { ["cima", "up", "sobe", "subindo", "subir"].contains($0) }
+        return .scrollContinuously(up: up)
+    }
+
+    private static func chineseContinuousScroll(_ words: [String]) -> ScreenIntent? {
+        let joined = words.joined()
+        guard !joined.isEmpty else { return nil }
+        let paceOrContinuous = ["慢慢", "缓慢", "慢一点", "慢点", "一直", "持续", "不断", "不停", "继续", "自动", "直到我", "别停"]
+        let scrollVerbs = [
+            "往下翻", "向下翻", "往下滚", "向下滚", "往下滑", "向下滑", "往下拉", "向下拉", "往下浏览", "向下浏览",
+            "往上翻", "向上翻", "往上滚", "向上滚", "往上滑", "向上滑", "往上拉", "向上拉", "往上浏览", "向上浏览",
+            "翻页", "滚动", "滑动",
+        ]
+        guard paceOrContinuous.contains(where: joined.contains),
+              scrollVerbs.contains(where: joined.contains) else {
+            return nil
+        }
+        let otherActionWords = ["点击", "打开", "关闭", "搜索", "输入", "复制", "删除", "下载", "保存", "圈", "截图"]
+        guard !otherActionWords.contains(where: joined.contains) else { return nil }
+        let up = ["往上", "向上"].contains(where: joined.contains)
         return .scrollContinuously(up: up)
     }
 }

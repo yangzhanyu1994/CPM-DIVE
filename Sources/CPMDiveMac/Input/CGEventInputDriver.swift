@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import os
@@ -117,11 +118,15 @@ public final class CGEventInputDriver: InputDriver, @unchecked Sendable {
     private let pause: @Sendable (Duration) async -> Void
     /// Runs before a volume key goes down, and is waited for: the sound lowered while the person spoke comes back first.
     private let beforeVolumeKey: @Sendable () async -> Void
-    /// 当前前台应用的 bundle identifier；用于识别 Chromium 系浏览器以启用翻页键滚动降级。
+    /// 当前前台应用的 bundle identifier；用于识别 Chromium 系浏览器以启用可靠滚动降级。
     private let frontmostBundleID: @Sendable () -> String?
+    /// Chromium 前台时的原生 AX 滚动条直驱与网页正文聚焦钩子（测试默认关闭以保持纯事件测试确定性）。
+    private let chromiumAXScroll: @Sendable (Point, Double, Bool) -> Bool
     /// The buttons the agent holds down (a `.mouseDown` with no `.mouseUp` yet). While one is held, a move is
     /// sent as that button's drag event, as a hand on the mouse would produce, not as a plain move.
     private let heldButtons = OSAllocatedUnfairLock<Set<MouseButton>>(initialState: [])
+    /// Chromium 连续慢滑（`glide` 30fps 小步）的键盘节流时间，避免 1 秒触发 30 次方向键导致滚屏过快。
+    private let lastChromiumGlideKeyAt = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
 
     /// Chromium 系浏览器 bundle ID（小写）：Blink 输入管线会忽略无真实 HID gesture phase 的合成滚轮事件。
     static let chromiumBundleIDs: Set<String> = [
@@ -137,16 +142,21 @@ public final class CGEventInputDriver: InputDriver, @unchecked Sendable {
         "com.operasoftware.opera",
     ]
 
-    /// 计算 Chromium 前台时的垂直滚动降级方案：负 dy 向下翻页（PageDown），正 dy 向上翻页（PageUp）。
-    static func chromiumScrollFallback(frontmostBundleID: String?, dy: Double) -> (key: KeyName, count: Int)? {
+    /// 计算 Chromium 前台时的垂直滚动降级方案：
+    /// - 连续慢滑小步（`|dy| < 120`，如 `glide` 传入 `-11...-66`）：降级为 `Down`/`Up` 方向键（1 次），保证“慢慢往下翻”平滑不跳屏；
+    /// - 单次翻页大步（`|dy| >= 120`）：降级为 `PageDown`/`PageUp`（1–4 次）。
+    static func chromiumScrollFallback(frontmostBundleID: String?, dy: Double) -> (key: KeyName, count: Int, isGlide: Bool)? {
         guard let bundleID = frontmostBundleID?.lowercased(),
               chromiumBundleIDs.contains(bundleID),
               dy.isFinite, dy != 0 else {
             return nil
         }
+        if abs(dy) < 120 {
+            return (dy < 0 ? .down : .up, 1, true)
+        }
         let key: KeyName = dy < 0 ? .pageDown : .pageUp
         let count = min(max(Int((abs(dy) / 500.0).rounded()), 1), 4)
-        return (key, count)
+        return (key, count, false)
     }
 
     public convenience init(agentTag: Int64 = CGInputMapping.defaultAgentEventTag,
@@ -154,7 +164,10 @@ public final class CGEventInputDriver: InputDriver, @unchecked Sendable {
         self.init(agentTag: agentTag, canPost: { CGPreflightPostEventAccess() },
                   modifierState: { CGEventSource.flagsState(.hidSystemState) },
                   sink: { $0.post(tap: .cghidEventTap) }, beforeVolumeKey: beforeVolumeKey,
-                  frontmostBundleID: { NSWorkspace.shared.frontmostApplication?.bundleIdentifier })
+                  frontmostBundleID: { NSWorkspace.shared.frontmostApplication?.bundleIdentifier },
+                  chromiumAXScroll: { point, dy, isGlide in
+                      Self.performChromiumAXScrollOrFocusWebArea(at: point, dy: dy, isGlide: isGlide)
+                  })
     }
 
     /// A test passes its own permission, modifier state and sink: nothing reaches the system. It may pass its
@@ -163,7 +176,8 @@ public final class CGEventInputDriver: InputDriver, @unchecked Sendable {
          modifierState: @escaping @Sendable () -> CGEventFlags, sink: @escaping @Sendable (CGEvent) -> Void,
          pause: @escaping @Sendable (Duration) async -> Void = { try? await ContinuousClock().sleep(for: $0, tolerance: ClickPacing.tolerance) },
          beforeVolumeKey: @escaping @Sendable () async -> Void = {},
-         frontmostBundleID: @escaping @Sendable () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier }) {
+         frontmostBundleID: @escaping @Sendable () -> String? = { NSWorkspace.shared.frontmostApplication?.bundleIdentifier },
+         chromiumAXScroll: @escaping @Sendable (Point, Double, Bool) -> Bool = { _, _, _ in false }) {
         self.agentTag = agentTag
         self.classifier = CGUserInputClassifier(agentTag: agentTag)
         self.canPost = canPost
@@ -172,6 +186,7 @@ public final class CGEventInputDriver: InputDriver, @unchecked Sendable {
         self.pause = pause
         self.beforeVolumeKey = beforeVolumeKey
         self.frontmostBundleID = frontmostBundleID
+        self.chromiumAXScroll = chromiumAXScroll
     }
 
     deinit {
@@ -347,22 +362,38 @@ public final class CGEventInputDriver: InputDriver, @unchecked Sendable {
                 post(move)
             }
             if let fallback = Self.chromiumScrollFallback(frontmostBundleID: frontmostBundleID(), dy: dy) {
-                // Chromium 渲染层会丢弃合成滚轮事件，垂直滚动降级为 PageDown/PageUp 键盘事件。
-                let keyCode = CGInputMapping.keyCode(for: fallback.key)
-                let before = modifiersBeforeKeys()
-                defer { handBackModifiers(posted: [], keyCode: keyCode, before: before, source: source) }
-                for index in 0..<fallback.count {
-                    try Task.checkCancellation()
-                    guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
-                          let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
-                        throw CPMDiveError.providerUnavailable("Unable to construct scroll fallback keyboard CGEvent")
+                // Chromium 渲染层会丢弃合成滚轮事件：
+                // 1. 先节流（连续慢滑约 9fps）；
+                // 2. 优先通过 AXScrollBar 原生直驱滚动条并读回确认（不受地址栏焦点或内部容器限制）；
+                // 3. 若页面无标准 AXScrollBar，则先把焦点从地址栏切回 AXWebArea，再发送 PageDown/Down 键盘事件。
+                let shouldEmit: Bool
+                if fallback.isGlide {
+                    let now = ContinuousClock.now
+                    shouldEmit = lastChromiumGlideKeyAt.withLock { last in
+                        if let last, (now - last) < .milliseconds(110) { return false }
+                        last = now
+                        return true
                     }
-                    down.flags = []
-                    up.flags = []
-                    post(down)
-                    post(up)
-                    if index + 1 < fallback.count {
-                        usleep(16_000)
+                } else {
+                    shouldEmit = true
+                }
+                if shouldEmit, !chromiumAXScroll(at, dy, fallback.isGlide) {
+                    let keyCode = CGInputMapping.keyCode(for: fallback.key)
+                    let before = modifiersBeforeKeys()
+                    defer { handBackModifiers(posted: [], keyCode: keyCode, before: before, source: source) }
+                    for index in 0..<fallback.count {
+                        try Task.checkCancellation()
+                        guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+                              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+                            throw CPMDiveError.providerUnavailable("Unable to construct scroll fallback keyboard CGEvent")
+                        }
+                        down.flags = []
+                        up.flags = []
+                        post(down)
+                        post(up)
+                        if index + 1 < fallback.count {
+                            usleep(16_000)
+                        }
                     }
                 }
                 guard dx.isFinite, dx != 0 else { return }
@@ -782,6 +813,101 @@ public final class CGEventInputDriver: InputDriver, @unchecked Sendable {
         case .keyPressed:
             macActivityHub.yield(.keyPressed)
         }
+    }
+
+    /// Chromium 前台滚动增强：
+    /// 1. 优先尝试找到垂直 `AXScrollBar` 直接调节 `AXValue` 并读回验证实际位移（不依赖地址栏焦点、不受 Blink 滚轮过滤影响）；
+    /// 2. 若无标准滚动条或未实际移动，则检查当前键盘焦点是否在地址栏/输入框，若是则无害聚焦 `AXWebArea` 正文区，再交回外层发送 `PageDown`/`Down` 键。
+    private static func performChromiumAXScrollOrFocusWebArea(at point: Point, dy: Double, isGlide: Bool) -> Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              let bundleID = front.bundleIdentifier?.lowercased(),
+              chromiumBundleIDs.contains(bundleID) else {
+            return false
+        }
+        let axApp = AXUIElementCreateApplication(front.processIdentifier)
+        AXUIElementSetMessagingTimeout(axApp, 0.12)
+
+        var winRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+              let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else {
+            return false
+        }
+        let window = unsafeDowncast(winRef, to: AXUIElement.self)
+
+        // 广度优先扫描窗口顶层子树，同时寻找垂直 AXScrollBar 和 AXWebArea（限定节点上限保证 <15ms）。
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var head = 0
+        var visited = 0
+        var bestScrollBar: AXUIElement?
+        var webArea: AXUIElement?
+
+        while head < queue.count, visited < 90 {
+            let (node, depth) = queue[head]
+            head += 1
+            visited += 1
+            let role = axString(node, kAXRoleAttribute) ?? ""
+            if role == "AXWebArea", webArea == nil {
+                webArea = node
+            }
+            if role == "AXScrollBar",
+               axString(node, kAXOrientationAttribute) == "AXVerticalOrientation",
+               axDouble(node, kAXValueAttribute) != nil {
+                bestScrollBar = node
+                break
+            }
+            guard depth < 8 else { continue }
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                for child in children.prefix(24) {
+                    queue.append((child, depth + 1))
+                }
+            }
+        }
+
+        if let scrollBar = bestScrollBar, let current = axDouble(scrollBar, kAXValueAttribute) {
+            let step: Double = isGlide ? 0.022 : min(0.24, max(0.09, abs(dy) / 2800.0))
+            let target = min(1.0, max(0.0, dy < 0 ? current + step : current - step))
+            if abs(target - current) > 0.0005 {
+                let number = NSNumber(value: target)
+                if AXUIElementSetAttributeValue(scrollBar, kAXValueAttribute as CFString, number) == .success,
+                   let after = axDouble(scrollBar, kAXValueAttribute),
+                   abs(after - current) > 0.0003 {
+                    return true
+                }
+            } else {
+                // 已在顶部或底部，无需再发无效按键。
+                return true
+            }
+        }
+
+        // 未找到可写滚动条时：如果当前键盘焦点停在地址栏/输入框，尝试无害聚焦 AXWebArea，让随后的 PageDown/Down 键生效。
+        var focusedRef: CFTypeRef?
+        if let webArea,
+           AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+           let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
+            let focused = unsafeDowncast(focusedRef, to: AXUIElement.self)
+            let focusedRole = axString(focused, kAXRoleAttribute) ?? ""
+            if focusedRole == "AXTextField" || focusedRole == "AXComboBox" || focusedRole == "AXToolbar" || focusedRole == "AXTabGroup" {
+                _ = AXUIElementSetAttributeValue(webArea, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            }
+        } else if let webArea {
+            _ = AXUIElementSetAttributeValue(webArea, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        }
+        return false
+    }
+
+    private static func axString(_ element: AXUIElement, _ attr: String) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success else { return nil }
+        return ref as? String
+    }
+
+    private static func axDouble(_ element: AXUIElement, _ attr: String) -> Double? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success else { return nil }
+        if let num = ref as? NSNumber { return num.doubleValue }
+        return ref as? Double
     }
 }
 

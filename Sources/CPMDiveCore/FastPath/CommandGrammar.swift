@@ -1214,9 +1214,9 @@ extension CommandGrammar {
             return Self.showDesktopActions()
         }
         switch compact {
-        case "向下滚动", "往下滚", "往下滚动", "向下翻页":
+        case "向下滚动", "往下滚", "往下滚动", "向下翻页", "往下翻", "向下翻", "往下翻页":
             return [.scroll(target: .focused, dx: 0, dy: -420)]
-        case "向上滚动", "往上滚", "往上滚动", "向上翻页":
+        case "向上滚动", "往上滚", "往上滚动", "向上翻页", "往上翻", "向上翻", "往上翻页":
             return [.scroll(target: .focused, dx: 0, dy: 420)]
         // 方向键与常用安全单键 1ms 本地直通，避免玩游戏/翻页每按一次键都绕云端规划器耗时 2 秒。
         case "按上", "按上键", "按上方向键", "上方向键", "向上", "向上移动", "往上", "往上移", "往上滑", "按方向键上", "方向键上":

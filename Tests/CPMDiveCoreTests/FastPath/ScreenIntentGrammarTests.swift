@@ -109,6 +109,11 @@ import Testing
         expectIntent("Can you just keep scrolling down continuously until I say stop?", .scrollContinuously(up: false))
         expectIntent("rola pra cima sem parar", .scrollContinuously(up: true))
         expectIntent("keep scrolling up", .scrollContinuously(up: true))
+        expectIntent("慢慢往下翻", .scrollContinuously(up: false))
+        expectIntent("你慢慢往下滑，我看看都有什么内容", .scrollContinuously(up: false))
+        expectIntent("一直往下滚页面", .scrollContinuously(up: false))
+        expectIntent("慢慢往上翻", .scrollContinuously(up: true))
+        expectIntent("scroll down slowly", .scrollContinuously(up: false))
     }
 
     // MARK: - Short scroll follow-ups
