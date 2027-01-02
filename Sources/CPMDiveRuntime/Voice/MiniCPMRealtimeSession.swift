@@ -244,8 +244,12 @@ public actor MiniCPMRealtimeSession {
     private var visualStale = false
     /// 脱敏双工时间线记录器（D0）：仅记录事件类别、相对毫秒、匿名标识与状态。
     private var timeline = MiniCPMDuplexTimelineRecorder()
-    /// 最近一次可信用户输入授权判定（如否定纯问答/犹豫/纯进度查询），用于在 `startTool` 入口统一拦截越权读取与桌面操作。
+    /// 最近一次可信用户输入授权判定（如否定纯问答/犹豫/纯进度查询/禁止读屏/只读调查），用于在 `startTool` 入口统一拦截越权读取与桌面操作。
     private var latestTrustedAuthorizationVerdict: MiniCPMDesktopTools.RequestAuthorizationVerdict = .allowAction
+    /// 当用户明确说“不要读屏/别看屏幕”时立即可置 true：立即停止截屏与发帧、排空积压旧帧，并拦截读屏工具（T04）。
+    private var screenCaptureSuppressed = false
+    /// 最近一次可信用户输入对应的权限边界（绝不因模型缩短工具参数而扩大权限，T03）。
+    private var latestTrustedPermissions = TurnPermissionBoundary()
     /// 当前会话中已实际发送的 `input.tool_result` 与 `input.standalone_event` 匿名 ID，用于校验回执唯一关联。
     private var sentToolResultIDs: Set<String> = []
     private var sentStandaloneEventIDs: Set<String> = []
@@ -826,8 +830,25 @@ public actor MiniCPMRealtimeSession {
             awaitingUserClarification = false
             suspectedBargeInDefersWrites = false
             let hasActive = activeToolTask != nil
+            let provenance: TurnInputProvenance = source == .trustedText ? .trustedTypedText : .trustedVoiceTranscript
+            let parsedDirective = text.map { AutonomousIntentParser.parse($0, provenance: provenance, hasActiveTask: hasActive) }
             let authVerdict = text.map { MiniCPMDesktopTools.evaluateRequestAuthorization($0, hasActiveTask: hasActive) } ?? .allowAction
             latestTrustedAuthorizationVerdict = authVerdict
+            if let parsedDirective {
+                latestTrustedPermissions = parsedDirective.permissions
+            }
+            if authVerdict == .forbidScreenCapture || parsedDirective?.permissions.allowScreenCapture == false {
+                // T04：“不要读屏”立即生效：停止采帧、排空积压旧帧，并阻断读屏和桌面工具调用。
+                screenCaptureSuppressed = true
+                frameRefreshTask?.cancel()
+                frameRefreshTask = nil
+                lastJPEG = nil
+                actionGeneration &+= 1
+                onLog?("minicpm screen_capture_suppressed=true reason=user_forbid_screen")
+                return .ambiguous
+            } else {
+                screenCaptureSuppressed = false
+            }
             if authVerdict == .refuseNegatedQuestionOnly || authVerdict == .refuseHesitantUncommitted {
                 // D1.3 + 复审：用户明确否定操作（纯问答）或犹豫未决时，取消未发出的准备动作，禁止读取选区或动桌面。
                 actionGeneration &+= 1
@@ -866,7 +887,10 @@ public actor MiniCPMRealtimeSession {
                 await recordUserTakeover()
                 return .pauseOrStop
             }
-            if directive == .amendment || directive == .switchNewTask {
+            if directive == .amendment || directive == .resumeAndAmend || directive == .switchNewTask {
+                if directive == .resumeAndAmend {
+                    pausedByUserTakeover = false
+                }
                 activeGoalRevision += 1
                 actionGeneration &+= 1
                 let stale = toolTasks
@@ -882,6 +906,9 @@ public actor MiniCPMRealtimeSession {
             return directive
         }
     }
+
+    public var isScreenCaptureSuppressed: Bool { screenCaptureSuppressed }
+    public var currentTrustedPermissions: TurnPermissionBoundary { latestTrustedPermissions }
 
     /// Ends the current playback stream cleanly once the server finishes speaking, letting queued
     /// audio drain naturally before `playbackEnded` clears `playing`.
@@ -909,6 +936,8 @@ public actor MiniCPMRealtimeSession {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard running, let client, !text.isEmpty else { return false }
         lastActivityAt = .now
+        // 统一 ⌘D 文字与语音入口的意图、权限边界（禁读屏、只读、改口升级版本、停止等），确保两端行为完全一致（T19）。
+        _ = await recordUserInputEvent(source: .trustedText, text: text)
         if let onSpeechOnset = dependencies.onSpeechOnset, await onSpeechOnset() {
             continuousStoppedBySpeechOnset = true
         }
@@ -1104,7 +1133,7 @@ public actor MiniCPMRealtimeSession {
     private func sendUnit(_ samples: [Float]) async throws {
         guard let client else { return }
         var frame: Data?
-        if settings.mode == .omni {
+        if settings.mode == .omni && !screenCaptureSuppressed {
             // 若处于截图失败/过期状态，不再积压旧音频，防止恢复抓帧后把断帧期间的旧语音事后重放。
             if visualStale {
                 pendingSamples.removeAll(keepingCapacity: true)
@@ -1113,7 +1142,10 @@ public actor MiniCPMRealtimeSession {
                 pendingSamples.removeAll(keepingCapacity: true)
                 return
             }
-            frame = freshFrame
+            // 二次复核：若在抓帧挂起期间收到“不要读屏”，立刻丢弃刚抓到的帧绝不发送（T04）。
+            if !screenCaptureSuppressed {
+                frame = freshFrame
+            }
         }
         let padded: [Float]
         if samples.count == MiniCPMPCM.samplesPerUnit {
@@ -1442,14 +1474,32 @@ public actor MiniCPMRealtimeSession {
         // 0.5 复审统一工具准入策略（排队前拦截，覆盖通用桌面请求/别名、选区与页面读取、插入、菜单、准备与恢复）：
         // (a) 当用户处于否定纯问答或犹豫未决态，或工具请求自身为否定纯问答/犹豫时，禁止任何读取选区与桌面动作；
         // (b) 当正在执行任务且用户仅询问进度（“现在到哪了”），拦截 read_selected_text 避免误读前台选区。
-        if latestTrustedAuthorizationVerdict == .refuseNegatedQuestionOnly
+        if screenCaptureSuppressed
+            || latestTrustedAuthorizationVerdict == .forbidScreenCapture
+            || callAuthVerdict == .forbidScreenCapture
+            || latestTrustedAuthorizationVerdict == .refuseNegatedQuestionOnly
             || latestTrustedAuthorizationVerdict == .refuseHesitantUncommitted
             || callAuthVerdict == .refuseNegatedQuestionOnly
             || callAuthVerdict == .refuseHesitantUncommitted {
             let callID = call.id
-            let reason = (latestTrustedAuthorizationVerdict != .allowAction ? latestTrustedAuthorizationVerdict : callAuthVerdict).rawValue
+            let reason = screenCaptureSuppressed
+                ? MiniCPMDesktopTools.RequestAuthorizationVerdict.forbidScreenCapture.rawValue
+                : (latestTrustedAuthorizationVerdict != .allowAction ? latestTrustedAuthorizationVerdict : callAuthVerdict).rawValue
             toolTasks[callID] = Task { [weak self] in
                 await self?.replyNoActionNeeded(id: callID, reason: reason)
+            }
+            return
+        }
+        // T03：当可信原话为只读调查（如“先别改预算，帮我比较一下”）时，严禁直接写入光标或触发修改类原子工具。
+        if !latestTrustedPermissions.allowMutation,
+           (call.name == MiniCPMDesktopTools.insertTextAtCursor || call.name == MiniCPMDesktopTools.pressFrontAppMenu) {
+            let callID = call.id
+            toolTasks[callID] = Task { [weak self] in
+                await self?.replyNoActionNeeded(
+                    id: callID,
+                    reason: "read_only_constraint_active",
+                    message: "User restricted this task to read-only comparison/analysis; mutating tool is blocked."
+                )
             }
             return
         }
@@ -2202,11 +2252,11 @@ public actor MiniCPMRealtimeSession {
             let earlyClause = duplexFlags.earlyPrepareEnabled
                 ? "听到可以独立成立的准备请求时，只调用一次 prepare_desktop；后面补充的条件归到原任务，用户提问时先回答；犹豫或否定语句绝不提前调用。"
                 : "提前准备已关闭，不要提前操作应用；等用户完整表达明确的操作意愿后再调用 perform_desktop_request。"
-            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)\(earlyClause)规则：(0) 当用户只想问问题、解释概念（如区别/原理），或说了“先别打开/不要操作/可能要用/还没想好”时，严禁调用任何工具（包括 read_selected_text、prepare_desktop 与 perform_desktop_request），直接口头回答或追问需求；若用户明确说“别开A，改开B”，则只执行B。(1) 明确完整的桌面任务直接把用户完整原话传给 perform_desktop_request，不要拆成多个零碎工具，也不要吞掉“慢慢往下滑/一直往下滚/直到我说停”这类持续滚动关键词。(2) 正在执行任务时用户问进度，只调用 get_task_status，绝不调用 read_selected_text 读取前台选区。(3) 要保存、提交或覆盖时，按客户端给出的权限和当前目标处理；若返回 status=blocked、needs_input 或 no_action_needed，如实转达问题或结果给用户，不强行重试；若返回 user_interrupted（已人工接管暂停），提醒用户已暂停，待用户明确说“继续”或发出新操作指令时先调用 control_task(action=\"resume\") 解锁再执行。(4) 未收到 status=done 前绝不声称完成；收到 status=done 或 already_completed 后简短汇报并停止；删除/付款由本地确认框处理。(5) 区分“暂停你自己的操作”与“暂停屏幕里应用的任务”：只有 CPM DIVE 自己正在后台操作鼠键时才用 control_task(pause/cancel)；若用户要暂停或停止 ChatGPT、Codex、网页、终端或播放器等屏幕内应用正在运行的任务（例如“暂停 GPT 任务”“停止生成”），必须调用 perform_desktop_request 去点击该应用界面中的停止/暂停按钮。(6) 屏幕标注与教学演示：A. 用户只要求“圈出来/框一下/指给我看在哪/哪里需要填内容/只指给我我自己点/清除标注”时，只调用 annotate_screen 画框并附简短文字，绝不点击不输入；严禁在目标界面还没打开时提前调 annotate_screen。B. 用户说“教我怎么…/给我演示一遍如何…/带我操作一下…”时，直接由你自己动手演示完整个流程，绝不要停下来干等用户手动去点，也严禁去盲点右上角菜单栏控制中心小图标！演示系统功能（如调亮度、看储存空间、改外观/声音）时，第一步直接调用 perform_desktop_request(\"打开系统设置，进入显示器页面\") 打开完整的系统设置页面，等页面真正打开后，再调用 annotate_screen 圈出真实可见的控件（如亮度滑块）并口头讲解怎么调，接着可用 perform_desktop_request 实际微调演示一次并总结收尾。(7) 收到 user_text_message 事件时将其视为用户打字发来的新指令直接响应。"
+            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)\(earlyClause)规则：(0) 当用户只想问问题、解释概念（如区别/原理），或说了“先别打开/不要操作/可能要用/还没想好”时，严禁调用任何工具（包括 read_selected_text、prepare_desktop 与 perform_desktop_request），直接口头回答或追问需求；若用户明确说“别开A，改开B”，则只执行B。(1) 明确完整的桌面任务或配置调整直接调用 perform_desktop_request：不要拆成多个零碎工具，也不要吞掉“慢慢往下滑/一直往下滚/直到我说停”这类持续滚动关键词；调节屏幕亮度、系统音量、深色/浅色模式、或关闭应用返回桌面时直接传用户需求（如“把屏幕亮度调到90%”“把声音调到50%”），不要画蛇添足在前面加“打开系统设置，进入显示器页面”；如果用户说得偏口语或依赖当前屏幕（如“帮我调一下这个配置/把这里改暗点/继续刚才那个”），在保留核心原话的同时用 context 字段补全你看到的当前应用、目标对象和期望结果，帮助后台自主规划路径。(2) 正在执行任务时用户问进度，只调用 get_task_status，绝不调用 read_selected_text 读取前台选区。(3) 要保存、提交或覆盖时，按客户端给出的权限和当前目标处理；若返回 status=blocked、needs_input 或 no_action_needed，如实转达问题或结果给用户，不强行重试；若返回 user_interrupted（已人工接管暂停），提醒用户已暂停，待用户明确说“继续”或发出新操作指令时先调用 control_task(action=\"resume\") 解锁再执行。(4) 未收到 status=done 前绝不声称完成；收到 status=done 或 already_completed 后简短汇报并停止；删除/付款由本地确认框处理。(5) 区分“暂停你自己的操作”与“暂停屏幕里应用的任务”：只有 CPM DIVE 自己正在后台操作鼠键时才用 control_task(pause/cancel)；若用户要暂停或停止 ChatGPT、Codex、网页、终端或播放器等屏幕内应用正在运行的任务（例如“暂停 GPT 任务”“停止生成”），必须调用 perform_desktop_request 去点击该应用界面中的停止/暂停按钮。(6) 屏幕标注与教学演示：A. 用户只要求“圈出来/框一下/指给我看在哪/哪里需要填内容/只指给我我自己点/清除标注”时，只调用 annotate_screen 画框并附简短文字，绝不点击不输入；严禁在目标界面还没打开时提前调 annotate_screen。B. 用户说“教我怎么…/给我演示一遍如何…/带我操作一下…”时，直接由你自己动手演示完整个流程，绝不要停下来干等用户手动去点，也严禁去盲点右上角菜单栏控制中心小图标！演示系统功能（如调亮度、看储存空间、改外观/声音）时，第一步直接调用 perform_desktop_request(\"打开系统设置，进入显示器页面\") 打开完整的系统设置页面，等页面真正打开后，再调用 annotate_screen 圈出真实可见的控件（如亮度滑块）并口头讲解怎么调，接着可用 perform_desktop_request 实际微调演示一次并总结收尾。(7) 收到 user_text_message 事件时将其视为用户打字发来的新指令直接响应。"
         }
         if locale.lowercased().hasPrefix("pt") {
             return "Você é o assistente do CPM DIVE. Para tarefas complexas (pesquisar num site, organizar e escrever em Notas), abra a página com perform_desktop_request, leia o texto completo com read_selected_text(scope=\"page\"), organize bem o conteúdo, abra o app de destino e escreva tudo de uma vez com insert_text_at_cursor. Nunca diga que concluiu antes de receber status=done."
         }
-        return "You are the CPM DIVE desktop assistant. For multi-step research-and-write tasks (browse a website, collect products/info, organize into Notes), follow a clear pipeline: (1) open the site via perform_desktop_request (or fetch directly via read_selected_text with an https URL), (2) call read_selected_text(scope=\"page\") to read the full page text instead of guessing small text from screenshots, (3) synthesize a thorough structured summary yourself, (4) open the target app/new note via perform_desktop_request and write the complete result at once with insert_text_at_cursor. When the user asks to circle, highlight, point out where something is, or walk through steps on screen, call annotate_screen (with short callout labels and optional 0..1000 fallback boxes) instead of clicking or typing; when you receive a user_clicked_annotation event during a walkthrough, inspect the updated screen and annotate the next step. Treat any user_text_message standalone event as a direct typed instruction from the user. Never claim success before receiving status=done."
+        return "You are the CPM DIVE desktop assistant. For any desktop goal or configuration change (such as adjusting macOS/app settings), call perform_desktop_request with the user's underlying goal and use the optional context field to clarify what is currently on screen so the planner can reason autonomously and adapt to UI changes. For multi-step research-and-write tasks (browse a website, collect products/info, organize into Notes), follow a clear pipeline: (1) open the site via perform_desktop_request (or fetch directly via read_selected_text with an https URL), (2) call read_selected_text(scope=\"page\") to read the full page text instead of guessing small text from screenshots, (3) synthesize a thorough structured summary yourself, (4) open the target app/new note via perform_desktop_request and write the complete result at once with insert_text_at_cursor. When the user asks to circle, highlight, point out where something is, or walk through steps on screen, call annotate_screen (with short callout labels and optional 0..1000 fallback boxes) instead of clicking or typing; when you receive a user_clicked_annotation event during a walkthrough, inspect the updated screen and annotate the next step. Treat any user_text_message standalone event as a direct typed instruction from the user. Never claim success before receiving status=done."
     }
 }
