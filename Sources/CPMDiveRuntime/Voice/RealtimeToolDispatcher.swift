@@ -21,6 +21,10 @@ public enum RealtimeDirectiveKind: String, Equatable, Hashable, Codable, Sendabl
     case muteSpeechOnly
     /// 改口/追加或修正条件（“改存到桌面”“只要中文版”“换成 X8”“再加上版本号”）。
     case amendment
+    /// 同一句内同时要求继续并修改目标或约束（“继续，改成看 GitHub Star，预算不变”）：必须先合并改口升级版本再继续。
+    case resumeAndAmend
+    /// 仅查询当前任务进度（“现在到哪了？”）：只读状态快照，不中断原任务、不读前台选区。
+    case progressQuery
     /// 核对现状并继续当前任务（“继续”“接着”）。
     case continueExisting
     /// 显式切换为全新任务（“换个任务”“新任务”）。
@@ -62,19 +66,35 @@ public enum RealtimeDirectiveClassifier: Sendable {
             return .switchNewTask
         }
 
+        let progressCues = [
+            "现在到哪了", "你找到哪了", "做到哪了", "进度怎么样", "进展如何", "到哪一步了", "好了吗",
+            "where are you", "what is the progress", "status update",
+        ]
+        if hasActiveTask && progressCues.contains(where: { lower.contains($0) }) {
+            return .progressQuery
+        }
+
         let continueCues = [
             "继续", "接着", "往下做", "继续吧", "继续执行", "continue", "resume", "keep going",
         ]
-        if continueCues.contains(where: { lower == $0 || lower.hasPrefix($0) }) {
+        let amendmentCues = [
+            "只要", "改存到", "改为", "改成", "改看", "换到", "换成", "改到", "改找", "不要英文", "改成中文", "只要中文",
+            "存到桌面", "放到桌面", "改名为", "改成桌面", "而是", "改为存", "再加上", "追加", "把版本号加进",
+            "预算不变", "别加钱", "不要加钱", "必须", "天内到齐", "内到齐", "希望大家", "其他不变",
+            "only chinese", "instead", "save to desktop", "change to", "make it ", "also add", "switch to ",
+        ]
+        let startsWithContinue = continueCues.contains(where: { lower == $0 || lower.hasPrefix($0) })
+        let hasAmendment = amendmentCues.contains(where: { lower.contains($0) })
+
+        // 修复 P0 关键优先级：当“继续”与改口/新约束出现在同一句（如“继续，改成看 GitHub Star，预算不变”）时，
+        // 绝不可被纯 continue 吞掉改口，必须先合并目标与约束升级 revision 再继续。
+        if startsWithContinue && hasAmendment {
+            return .resumeAndAmend
+        }
+        if startsWithContinue {
             return .continueExisting
         }
-
-        let amendmentCues = [
-            "只要", "改存到", "改为", "改成", "换到", "换成", "改到", "改找", "不要英文", "改成中文", "只要中文",
-            "存到桌面", "放到桌面", "改名为", "改成桌面", "而是", "改为存", "再加上", "追加", "把版本号加进",
-            "only chinese", "instead", "save to desktop", "change to", "make it ", "also add",
-        ]
-        if hasActiveTask && amendmentCues.contains(where: { lower.contains($0) }) {
+        if hasActiveTask && hasAmendment {
             return .amendment
         }
 

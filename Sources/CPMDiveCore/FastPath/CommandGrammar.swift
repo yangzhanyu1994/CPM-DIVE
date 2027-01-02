@@ -1207,11 +1207,23 @@ extension CommandGrammar {
         guard let command = Self.stripChineseLead(text, original: original) else { return nil }
         let compact = command.filter { !$0.isWhitespace }.lowercased()
         let showDesktopPhrases = ["返回mac桌面", "回到mac桌面", "返回到桌面", "回到桌面", "返回桌面", "显示桌面", "回桌面", "去桌面", "切换到桌面", "切到桌面"]
-        let blockedContext = ["不要", "别", "不用", "勿", "再", "然后", "并且", "接着", "他说", "输入", "写"]
-        if compact.count <= 16,
+        let blockedContext = [
+            "不要", "别", "不用", "勿", "再", "然后", "并且", "接着", "他说", "输入", "写",
+            "关闭", "关掉", "退出", "关了", "打开", "保存", "删除", "调", "改", "搜", "查", "，", ",", "、",
+        ]
+        if compact.count <= 14,
            !blockedContext.contains(where: compact.contains),
-           showDesktopPhrases.contains(where: compact.contains) {
-            return Self.showDesktopActions()
+           let matchedDesktop = showDesktopPhrases.first(where: compact.contains) {
+            let remainder = compact
+                .replacingOccurrences(of: matchedDesktop, with: "")
+                .replacingOccurrences(of: "一下", with: "")
+                .replacingOccurrences(of: "吧", with: "")
+                .replacingOccurrences(of: "啊", with: "")
+                .replacingOccurrences(of: "哈", with: "")
+                .replacingOccurrences(of: "了", with: "")
+            if remainder.count <= 2 {
+                return Self.showDesktopActions()
+            }
         }
         switch compact {
         case "向下滚动", "往下滚", "往下滚动", "向下翻页", "往下翻", "向下翻", "往下翻页":

@@ -75,6 +75,8 @@ public final class NotchOverlay: Overlay {
     public var isShowingAnswer: Bool { answer != nil }
     /// The text of the answer currently on screen, if any.
     public var currentAnswerText: String? { answer?.text }
+    /// 单调递增的答案展示序号，保证连续两次展示相同文本时也能准确识别为新一轮有效结果（T19）。
+    public private(set) var answerDisplaySequence: UInt64 = 0
     /// The pill's height now, for what sits under it.
     public var presentedHeight: CGFloat { answer?.targetSize.height ?? AnswerLayout.singleLineHeight }
 
@@ -493,6 +495,7 @@ public final class NotchOverlay: Overlay {
         guard presentedToken == nil else { return }
         // Already without secrets (`AnswerText`): the log's redaction would eat ordinary words ("Basic English").
         guard !text.isEmpty else { return }
+        answerDisplaySequence &+= 1
         // Only fades with reduced motion: it appears once, whole, at its final size.
         let reduced = reduceMotion()
         if reduced, !isComplete { return }

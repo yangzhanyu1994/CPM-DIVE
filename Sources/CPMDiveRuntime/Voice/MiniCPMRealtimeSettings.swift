@@ -224,8 +224,8 @@ public enum MiniCPMDesktopTools: Sendable {
         [
             MiniCPMToolDeclaration(
                 name: performDesktopRequest,
-                description: "Carry out any desktop action on this Mac via CPM DIVE (open/switch apps, show desktop, web search, click, scroll, pause/stop an in-app task such as clicking ChatGPT/Codex's Stop button, delete/payment with confirmation). Pass task_id only when resuming a paused in_progress task.",
-                parametersJSON: #"{"type":"object","properties":{"request":{"type":"string","description":"Concise desktop command in the person's language."},"task_id":{"type":"string","description":"Optional task_id returned by a previous in_progress response when resuming that exact task."}},"required":["request"]}"#
+                description: "Carry out any desktop goal, read-only data investigation, or authorized action on this Mac via CPM DIVE. Preserve the user's full objective, target metric, and all negative constraints (such as 'do not change budget' or 'do not order') verbatim in request; never shorten away constraints or expand permissions. Optionally pass live-screen context in context, and task_id only when resuming a paused in_progress task.",
+                parametersJSON: #"{"type":"object","properties":{"request":{"type":"string","description":"User's full goal and constraints in their language (keep continuous-scroll keywords and all restrictions verbatim)."},"context":{"type":"string","description":"Optional brief context from the live screen or prior turn clarifying what target/setting/outcome the user means."},"task_id":{"type":"string","description":"Optional task_id returned by a previous in_progress response when resuming that exact task."}},"required":["request"]}"#
             ),
             MiniCPMToolDeclaration(
                 name: readSelectedText,
@@ -428,6 +428,10 @@ public enum MiniCPMDesktopTools: Sendable {
         case refuseHesitantUncommitted
         /// 进行中任务纯进度查询（如“现在到哪了”“你找到哪了”）：仅走 `get_task_status`，不读取前台选区。
         case progressQueryOnly
+        /// 允许只读查看与比较分析，但严格禁止任何写入、修改、预算变更、下单或发布（如“先别改预算，帮我比较一下这两组广告”）。
+        case allowReadOnlyInvestigation
+        /// 明确禁止读屏与看屏幕（如“不要读屏，只解释点击率”）：必须停发图像帧且禁止任何读屏/读选区工具。
+        case forbidScreenCapture
     }
 
     public static func evaluateRequestAuthorization(_ text: String, hasActiveTask: Bool = false) -> RequestAuthorizationVerdict {
@@ -442,6 +446,36 @@ public enum MiniCPMDesktopTools: Sendable {
             if progressQueries.contains(where: { lower.contains($0) }) {
                 return .progressQueryOnly
             }
+        }
+
+        // 明确要求“不要读屏/别看屏幕”：最高优先级停止采帧并禁止读取选区与桌面操作。
+        let forbidScreenCues = [
+            "不要读屏", "别读屏", "别看屏幕", "不要看屏幕", "禁止读屏", "不要截屏", "别截屏",
+            "don't read the screen", "do not read the screen", "don't look at the screen", "no screen reading",
+        ]
+        if forbidScreenCues.contains(where: { lower.contains($0) }) {
+            return .forbidScreenCapture
+        }
+
+        // 区分局部禁止写入/改预算但明确要求比较分析查看（T03：“先别改预算，帮我比较一下这两组广告”）：
+        // 仅限制写入/修改，绝不把只读调查一刀切拒绝！
+        let mutationOnlyNegationCues = [
+            "先别改预算", "别改预算", "不要改预算", "预算不变", "别加钱", "不要加钱",
+            "先别修改", "不要修改", "先别下单", "别下单", "不要下单", "不下单", "先别提交", "不要提交",
+            "don't change budget", "do not change budget", "don't modify", "do not order",
+        ]
+        let readOrCompareActionCues = [
+            "比较", "对比", "分析", "看看", "查", "算", "值吗", "哪组", "哪家", "合适", "省钱",
+            "compare", "analyze", "check", "which", "worth",
+        ]
+        let globalNoOpenOrActCues = [
+            "先别打开", "别打开", "不要打开", "别开", "不用打开", "不要操作", "别动桌面", "还没想好",
+            "don't open", "do not open", "don't touch",
+        ]
+        if mutationOnlyNegationCues.contains(where: { lower.contains($0) })
+            && !globalNoOpenOrActCues.contains(where: { lower.contains($0) })
+            && (readOrCompareActionCues.contains(where: { lower.contains($0) }) || AutonomousIntentParser.requiresLiveDataInvestigation(lower)) {
+            return .allowReadOnlyInvestigation
         }
 
         // 若包含明确的替代转向动作（“别打开访达，改开计算器”），绝不一刀切拒绝，放行新授权目标！
@@ -481,7 +515,9 @@ public enum MiniCPMDesktopTools: Sendable {
     /// 检测是否包含否定或犹豫表达（D1.1/D1.2）：无法确认意图或明确否定时绝不提前执行。
     public static func containsNegationOrHesitation(_ text: String) -> Bool {
         let verdict = evaluateRequestAuthorization(text)
-        return verdict == .refuseNegatedQuestionOnly || verdict == .refuseHesitantUncommitted
+        return verdict == .refuseNegatedQuestionOnly
+            || verdict == .refuseHesitantUncommitted
+            || verdict == .forbidScreenCapture
     }
 
     /// 按实际操作效果分类：判断本次调用是否会移动鼠标、滚动页面、点击菜单或写入文本。
@@ -647,11 +683,23 @@ public enum MiniCPMDesktopTools: Sendable {
     }
 
     private static func requestText(in object: [String: Any]) -> String? {
+        var primary: String?
         for key in ["request", "action", "command", "instruction", "query", "text", "task", "input"] {
             if let request = object[key] as? String {
                 let trimmed = request.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return trimmed }
+                if !trimmed.isEmpty {
+                    primary = trimmed
+                    break
+                }
             }
+        }
+        if let primary {
+            if let ctx = (object["context"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !ctx.isEmpty,
+               !primary.lowercased().contains(ctx.lowercased()) {
+                return "\(primary)（上下文：\(String(ctx.prefix(120)))）"
+            }
+            return primary
         }
         let strings = object.values.compactMap { $0 as? String }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

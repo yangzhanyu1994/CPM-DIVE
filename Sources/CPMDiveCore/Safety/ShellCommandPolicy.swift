@@ -45,7 +45,7 @@ public enum ShellCommandPolicy: Sendable {
 
         // 2. 必须经用户确认框放行：文件删除、外发上传数据、装包、改系统设置、强杀进程。
         let confirmPatterns: [(pattern: String, reason: String)] = [
-            (#"(^|[;&|\s])(rm|unlink|rmdir|srm|trash)(\s|$)|/\.trash\b"#, "此终端命令将删除或移除文件到废纸篓，需要你确认。"),
+            (#"(^|[;&|\s])(?:rm|unlink|rmdir|srm|trash|/usr/bin/trash)(\s|$)|/\.trash\b"#, "此终端命令将删除或移除文件到废纸篓，需要你确认。"),
             (#"\bcurl\b[^;&|]*(\s-[a-z]*[dfx]|\s--data|\s--upload-file|\s-x\s*(post|put|delete))"#, "此终端命令会向外部网络发送数据，需要你确认。"),
             (#"(^|[;&|\s])(scp|sftp|rsync|nc|netcat|ftp)(\s|$)"#, "此终端命令涉及远程传输文件或网络连接，需要你确认。"),
             (#"\b(brew\s+(install|uninstall|upgrade)|pip3?\s+install|npm\s+install\s+-g|mas\s+install)\b"#, "此终端命令将安装或卸载软件/依赖包，需要你确认。"),

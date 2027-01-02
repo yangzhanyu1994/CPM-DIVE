@@ -533,4 +533,78 @@ struct SpreadsheetTaskPipelineTests {
         #expect(captured.contains("SOURCE_CONTENT"))
         #expect(captured.contains("网关 M200 价格 499 元"))
     }
+
+    @Test func refusesInventingCatalogPricesWithoutSourceAndFlagsMissingPricesInSource() async throws {
+        SpreadsheetTaskPipeline.resetSessionForTesting()
+        defer { SpreadsheetTaskPipeline.resetSessionForTesting() }
+
+        // 带“去官网/先查”前置动作时不抢跑，交给桌面循环先打开官网核实。
+        #expect(!SpreadsheetTaskPipeline.matches("去官网查一下Aqara智能开关和价格，整理成表格"))
+        #expect(SpreadsheetTaskPipeline.isExternalFactCatalogRequest("帮我整理Aqara智能家居配件选型表，包含型号和价格"))
+        #expect(!SpreadsheetTaskPipeline.isExternalFactCatalogRequest("帮我做一个月度排班表"))
+        #expect(!SpreadsheetTaskPipeline.sourceContainsExplicitPrices("Aqara 智能开关 E1、D1、H1 Pro、Z1 Pro 产品中心"))
+        #expect(SpreadsheetTaskPipeline.sourceContainsExplicitPrices("Aqara 开关 H1 Pro 官方零售价 ¥299"))
+
+        struct PriceCheckGenerator: GeneratorProvider {
+            let id = ProviderID(rawValue: "gemini")
+            let kind = ProviderKind.generator
+            let displayName = "Gemini"
+            let capabilities: Set<Capability> = []
+            let prompts = OSAllocatedUnfairLock<[String]>(initialState: [])
+            func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                let userText = request.messages.last?.content.compactMap { part -> String? in
+                    if case let .text(t) = part { return t }
+                    return nil
+                }.joined() ?? ""
+                prompts.withLock { $0.append(userText) }
+                let reply = #"{"title":"Aqara开关选型表","summary":"官网页未标售价，已标记待核实","sheets":[{"name":"开关","rows":[["型号","价格"],["智能开关 Z1 Pro","页面未标注（待核实）"]],"defaultGridBorder":"thin"}]}"#
+                return AsyncThrowingStream { continuation in
+                    continuation.yield(.textDelta(reply))
+                    continuation.finish()
+                }
+            }
+        }
+        actor SilentOverlay: Overlay {
+            func show(state: AgentState, detail: String?) async {}
+            func highlight(_ rect: Rect, style: HighlightStyle) async {}
+            func showPointerIntent(at point: Point) async {}
+            func requestConfirmation(_ request: ConfirmationRequest) async -> Bool { true }
+            func hide() async {}
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cpmdive-sheet-catalog-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. 外部商品选型/价格表读不到真实页面时，直接拒绝凭空编造价格（0 次模型调用）。
+        let genEmpty = PriceCheckGenerator()
+        let refused = await SpreadsheetTaskPipeline.run(
+            request: "帮我整理一份Aqara智能家居配件选型表，列出型号和价格",
+            generator: genEmpty,
+            overlay: SilentOverlay(),
+            locale: "zh-CN",
+            outputDirectory: tempDir,
+            readSourceContext: { _ in nil },
+            openFile: { _, _ in true }
+        )
+        #expect(refused.status == .failed)
+        #expect(refused.message.contains("避免凭空编造价格"))
+        #expect(genEmpty.prompts.withLock { $0.isEmpty })
+
+        // 2. 来源页面仅有型号无标价时，自动注入防估价警示并在结果文案中明确提醒。
+        let genNoPrice = PriceCheckGenerator()
+        let ok = await SpreadsheetTaskPipeline.run(
+            request: "帮我整理当前页面的Aqara智能开关选型表和价格",
+            generator: genNoPrice,
+            overlay: SilentOverlay(),
+            locale: "zh-CN",
+            outputDirectory: tempDir,
+            readSourceContext: { _ in "Aqara 官网产品中心：智能墙壁开关 Z1 Pro、妙控开关 S1E、卡农开关 E1。" },
+            openFile: { _, _ in true }
+        )
+        #expect(ok.status == .succeeded)
+        #expect(ok.message.contains("页面未标注（待核实）"))
+        let prompt = try #require(genNoPrice.prompts.withLock { $0.first })
+        #expect(prompt.contains("CRITICAL_PRICE_WARNING"))
+    }
 }

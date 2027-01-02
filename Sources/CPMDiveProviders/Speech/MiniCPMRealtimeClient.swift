@@ -148,24 +148,37 @@ public actor MiniCPMRealtimeClient {
         return stream
     }
 
-    public func append(inputID: String, audio: [Float], jpegFrame: Data?) async throws {
+    public func append(
+        inputID: String,
+        audio: [Float],
+        jpegFrame: Data?,
+        allowMissingFrame: Bool = false
+    ) async throws {
         guard created, let socket else {
             throw CPMDiveError.invalidInput("MiniCPM realtime session is not ready")
         }
         let frames: [String]?
+        let effectiveMode: MiniCPMRealtimeMode
         if configuration.mode == .omni {
-            guard let jpegFrame, !jpegFrame.isEmpty else {
+            if let jpegFrame, !jpegFrame.isEmpty {
+                frames = [jpegFrame.base64EncodedString()]
+                effectiveMode = .omni
+            } else if allowMissingFrame {
+                // 用户明确禁用读屏（T04）时仅发纯音频，既零外发屏幕帧也不中断实时会话。
+                frames = nil
+                effectiveMode = .audio
+            } else {
                 throw CPMDiveError.invalidInput("Omni mode requires a JPEG frame")
             }
-            frames = [jpegFrame.base64EncodedString()]
         } else {
             frames = nil
+            effectiveMode = .audio
         }
         let message = try MiniCPMRealtimeProtocol.inputAppend(
             inputID: inputID,
             audioBase64: MiniCPMPCM.encodeBase64(audio),
             videoFrames: frames,
-            mode: configuration.mode
+            mode: effectiveMode
         )
         try await socket.sendText(message)
     }

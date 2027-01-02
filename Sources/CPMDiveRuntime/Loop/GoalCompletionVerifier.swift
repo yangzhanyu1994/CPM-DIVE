@@ -71,8 +71,13 @@ public struct GoalChecklist: Equatable, Sendable {
 
         var items: [GoalChecklistItem] = []
 
-        let hasOpen = containsAny(lower, ["打开", "启动", "进入", "去", "切到", "切换到", "open ", "go to "])
-        let hasCollect = containsAny(lower, ["看下", "看看", "查下", "查询", "搜索", "搜一下", "百度", "整理", "总结", "汇总", "梳理", "调研", "产品列表", "都有什么", "summarize", "search", "collect", "organize"])
+        let hasOpen = containsAny(lower, ["打开", "点开", "点击打开", "启动", "进入", "去", "切到", "切换到", "open ", "go to "])
+        let hasCollect = containsAny(lower, [
+            "看下", "看看", "查下", "查询", "查看", "查找", "找一下", "找到", "核对", "对照", "对比",
+            "搜索", "搜一下", "百度", "整理", "总结", "汇总", "梳理", "调研", "盘点",
+            "产品列表", "都有什么", "都有哪些", "有哪些", "型号", "列表",
+            "summarize", "search", "collect", "organize", "verify", "check", "find", "list",
+        ])
         let hasCreate = containsAny(lower, ["新建", "创建", "做个表", "建一个", "新笔记", "新表格", "新文档", "create ", "new "])
         let hasWrite = containsAny(lower, ["写进", "写到", "写入", "放到", "存入", "粘贴", "输入", "填入", "记到", "整理到", "write ", "type ", "paste", "into notes"])
         let hasDelete = containsAny(lower, ["删除", "删掉", "移到废纸篓", "移至废纸篓", "拖到回收站", "delete", "trash"])
@@ -112,7 +117,12 @@ public struct GoalChecklist: Equatable, Sendable {
     }
 
     /// 根据本轮已成功执行的日志条目与当前前台快照，自动更新各子目标的完成状态。
-    public mutating func update(history: [JournalEntry], snapshot: AccessibilitySnapshot?) {
+    public mutating func update(
+        history: [JournalEntry],
+        snapshot: AccessibilitySnapshot?,
+        request: String = "",
+        answerShown: Bool = false
+    ) {
         let succeeded = history.filter { $0.outcome == .success }
         let verbs = succeeded.compactMap { $0.redactedLine?.split(separator: " ").first.map(String.init) }
         let lines = succeeded.compactMap(\.redactedLine)
@@ -129,11 +139,10 @@ public struct GoalChecklist: Equatable, Sendable {
                 let name = entry.scene?.targetName?.lowercased() ?? ""
                 return Self.containsAny(name, ["新建", "空白", "创建", "new", "blank", "create"])
             })
-        let didDelete = lines.contains(where: { $0.contains("cmd+delete") || $0.contains("删除") || $0.lowercased().contains("delete") })
-            || succeeded.contains(where: { entry in
-                let name = entry.scene?.targetName?.lowercased() ?? ""
-                return Self.containsAny(name, ["删除", "废纸篓", "delete", "trash"])
-            })
+        let deleteCount = GoalCompletionVerifier.countDeleteActions(in: succeeded)
+        let expectedDeletes = GoalCompletionVerifier.expectedDeleteCount(from: request) ?? 1
+        let didDelete = deleteCount >= expectedDeletes
+        let requiresReport = !request.isEmpty && GoalCompletionVerifier.requiresExplicitFindingReport(request)
         let didInteractOrRead = verbs.contains(where: { $0 == "click" || $0 == "scroll" || $0 == "element-action" || $0 == "press" || $0 == "drag" })
         let onlyOpenedSoFar = !verbs.isEmpty && verbs.allSatisfy { $0 == "open" || $0 == "open-url" || $0 == "activate" }
 
@@ -145,7 +154,12 @@ public struct GoalChecklist: Equatable, Sendable {
                 // 已在浏览器内通过点击链接/滚动原地进入目标页面时视为已打开目标，绝不逼迫规划器重复 open-url 多开标签页。
                 if didOpen || (isBrowserFront && didInteractOrRead) { items[index].status = .done }
             case .collectOrSearch:
-                if didInteractOrRead && (succeeded.count >= 2 || !didOpen) {
+                if requiresReport {
+                    // 明确要求核对/列出型号/查找内容时，单靠点/滚 2 步不得直接打勾，必须实际写入或输出 answer 汇报。
+                    if didWrite || answerShown {
+                        items[index].status = .done
+                    }
+                } else if didInteractOrRead && (succeeded.count >= 2 || !didOpen) {
                     items[index].status = .done
                 }
             case .createItem:
@@ -266,8 +280,66 @@ public enum CompletionVerdict: Equatable, Sendable {
 /// 独立完成验收门（Completion Verifier）：
 /// 在规划器声称 `done` 时先拦截核验，杜绝“刚打开软件/没写进去/卡在登录窗/游戏还没结束就报完成”。
 public enum GoalCompletionVerifier: Sendable {
-    /// 每次 turn 最多自动打回补救的次数，避免死循环。
-    public static let maxAutoRepairRounds = 2
+    /// 每次 turn 最多自动打回补救的次数，避免死循环同时覆盖多步查找与批量操作补齐。
+    public static let maxAutoRepairRounds = 3
+
+    /// 识别包含明确数量词的删除/移到废纸篓请求（如“把桌面上这三个 Excel 表拖到回收站” -> 3）。
+    public static func expectedDeleteCount(from request: String) -> Int? {
+        let lower = request.lowercased()
+        let deleteCues = ["删除", "删掉", "移到废纸篓", "移至废纸篓", "拖到回收站", "移到回收站", "丢进废纸篓", "delete", "trash"]
+        guard deleteCues.contains(where: { lower.contains($0) }) else { return nil }
+        let ns = request as NSString
+        if let regex = try? NSRegularExpression(pattern: #"(?:这|把|那)?\s*(\d{1,2})\s*(?:个|份|张|条|项| files?| items?)"#, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: request, range: NSRange(location: 0, length: ns.length)),
+           match.numberOfRanges > 1,
+           let value = Int(ns.substring(with: match.range(at: 1))),
+           value >= 2 {
+            return value
+        }
+        let chineseNums: [(String, Int)] = [
+            ("两", 2), ("二", 2), ("三", 3), ("四", 4), ("五", 5),
+            ("六", 6), ("七", 7), ("八", 8), ("九", 9), ("十", 10),
+        ]
+        for (word, count) in chineseNums {
+            for unit in ["个", "份", "张", "条", "项"] {
+                if request.contains("\(word)\(unit)") {
+                    return count
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 统计历史记录中实际执行成功的删除/移入废纸篓操作次数。
+    public static func countDeleteActions(in entries: [JournalEntry]) -> Int {
+        entries.reduce(into: 0) { count, entry in
+            guard entry.outcome == .success else { return }
+            let line = (entry.redactedLine ?? "").lowercased()
+            let name = (entry.scene?.targetName ?? "").lowercased()
+            if line.contains("cmd+delete")
+                || line.contains("cmd+backspace")
+                || line.contains("删除")
+                || line.contains("废纸篓")
+                || line.contains("回收站")
+                || name.contains("删除")
+                || name.contains("废纸篓")
+                || name.contains("回收站")
+                || name.contains("delete")
+                || name.contains("trash") {
+                count += 1
+            }
+        }
+    }
+
+    /// 识别要求核对、盘点或列出网页/页面具体内容的请求（此类请求不能只点/滚几下就空 `done`，必须核实并输出 `answer` 或写入结果）。
+    public static func requiresExplicitFindingReport(_ request: String) -> Bool {
+        let lower = request.lowercased()
+        let reportCues = [
+            "核对", "对照", "都有哪些", "有哪些", "都有什么", "查一下都有", "看看有哪些", "查看里面都有",
+            "盘点", "列出所有", "对比一下", "比较一下", "check all", "what models", "list all",
+        ]
+        return reportCues.contains(where: { lower.contains($0) })
+    }
 
     /// 第一级：0ms 本地确定性硬证据核验（基于统一 `TaskExecutionSpec`、已执行步骤、当前界面快照与 Checklist 状态）。
     public static func verifyDeterministic(
@@ -277,7 +349,8 @@ public enum GoalCompletionVerifier: Sendable {
         snapshot: AccessibilitySnapshot?,
         lastScreenChanged: Bool?,
         spec overrideSpec: TaskExecutionSpec? = nil,
-        fileVerification: FileTaskVerificationOutcome? = nil
+        fileVerification: FileTaskVerificationOutcome? = nil,
+        answerShown: Bool = false
     ) -> CompletionVerdict {
         let spec = overrideSpec ?? TaskExecutionSpec.resolve(for: request)
         let lower = request.lowercased()
@@ -356,7 +429,7 @@ public enum GoalCompletionVerifier: Sendable {
 
         // 3. 要求写入/整理内容进备忘录/文档（排除“总结备忘录里的内容”这类只读请求），但从未发生过任何文本写入操作。
         let asksWrite = (spec.intent.isWriteIntent && spec.intent.destination == .notes)
-            || containsAny(lower, ["写进", "写到", "写入", "放到备忘录", "存入备忘录", "整理到", "总结到", "write into", "put in notes"])
+            || containsAny(lower, ["写进", "写到", "写入", "放到备忘录", "存入备忘录", "整理到", "总结到", "填进来", "填入", "填到", "整理进来", "write into", "put in notes", "fill in", "fill into"])
         if asksWrite {
             let didWrite = succeeded.contains { entry in
                 let line = entry.redactedLine ?? ""
@@ -364,6 +437,25 @@ public enum GoalCompletionVerifier: Sendable {
             }
             if !didWrite {
                 return .incomplete(missing: "尚未将整理好的内容真正写入目标文档/备忘录，请立即完成写入。")
+            }
+        }
+
+        // 3.5 批量删除数量核验：明确要求删除 N 个文件/项目时，实际成功删除次数不足 N 绝不放行 done。
+        if let expectedDeletes = expectedDeleteCount(from: request), expectedDeletes >= 2 {
+            let actualDeletes = countDeleteActions(in: succeeded)
+            if actualDeletes < expectedDeletes {
+                return .incomplete(missing: "请求删除 \(expectedDeletes) 个目标，目前仅确认执行了 \(actualDeletes) 次删除；请基于最新画面检查剩余项目并逐个补齐，切勿提前结束。")
+            }
+        }
+
+        // 3.6 明确要求核对/查找具体型号或内容的任务，禁止在未写入且未输出 answer 汇报真实结果前直接空 done。
+        if requiresExplicitFindingReport(request) && !answerShown {
+            let didWrite = succeeded.contains { entry in
+                let line = entry.redactedLine ?? ""
+                return line.hasPrefix("type ") || line.hasPrefix("set-value ") || line.contains("cmd+v")
+            }
+            if !didWrite {
+                return .incomplete(missing: "尚未将核对或查看到的具体内容通过 answer 汇报给用户，请继续浏览核对并在看到真实信息后使用 answer 总结输出，不要直接输出 done。")
             }
         }
 
@@ -1380,6 +1472,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
                 payload: [
                     "task_id": taskID,
                     "status": "cancelled",
+                    "verified": "false",
                     "user_interrupted": "true",
                     "completed_steps": completedSummary,
                     "message": "User took over the mouse or keyboard. STOP immediately and do NOT call any desktop action until the user gives a new explicit command.",
@@ -1395,8 +1488,9 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
                 payload: [
                     "task_id": taskID,
                     "status": "unverified",
+                    "verified": "false",
                     "completed_steps": completedSummary,
-                    "message": unverified + " Do NOT repeat writing automatically; ask the user or inspect current content first.",
+                    "message": unverified + " Do NOT claim completion or repeat writing automatically; report what is unverified.",
                 ],
                 countsAsRequestMade: !succeeded.isEmpty
             )
@@ -1408,6 +1502,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
                 payload: [
                     "task_id": taskID,
                     "status": "unverified",
+                    "verified": "false",
                     "completed_steps": completedSummary,
                     "message": text,
                 ],
@@ -1422,6 +1517,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
                 payload: [
                     "task_id": taskID,
                     "status": "blocked",
+                    "verified": "false",
                     "completed_steps": completedSummary,
                     "message": blockReason,
                 ],
@@ -1434,6 +1530,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
                 payload: [
                     "task_id": taskID,
                     "status": "blocked",
+                    "verified": "false",
                     "completed_steps": completedSummary,
                     "message": reason ?? "blocked by safety rule or external prompt",
                 ],
@@ -1456,6 +1553,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
                 payload: [
                     "task_id": taskID,
                     "status": "in_progress",
+                    "verified": "false",
                     "continuing": "true",
                     "steps_completed": "\(succeeded.count)",
                     "completed_steps": completedSummary,
@@ -1471,6 +1569,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
             var payload: [String: String] = [
                 "task_id": taskID,
                 "status": "limit_reached",
+                "verified": "false",
                 "message": "Reached step or time limit before finishing the task. Earlier steps were kept; do NOT claim the task is done.",
             ]
             if !completedSummary.isEmpty {
@@ -1482,6 +1581,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
             var payload: [String: String] = [
                 "task_id": taskID,
                 "status": "failed",
+                "verified": "false",
                 "message": reason ?? "Desktop task did not finish; earlier completed steps were kept. Do NOT claim the task is done.",
             ]
             if !completedSummary.isEmpty {
@@ -1511,6 +1611,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
             var payload: [String: String] = [
                 "task_id": taskID,
                 "status": status,
+                "verified": "false",
                 "failed_step": last.redactedSummary,
                 "message": reason,
             ]
@@ -1528,6 +1629,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
             var payload: [String: String] = [
                 "task_id": taskID,
                 "status": status,
+                "verified": "false",
                 "completed_steps": completedSummary,
                 "message": "Independent file verification did not pass (\(audit.finalStatus)); do NOT claim the task is done.",
             ]
@@ -1540,6 +1642,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
                 payload: [
                     "task_id": taskID,
                     "status": "unverified",
+                    "verified": "false",
                     "completed_steps": completedSummary,
                     "file_verification_status": "missing_audit",
                     "message": "File task completed without an independent file verification audit; refusing to report done.",
@@ -1548,15 +1651,17 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
             )
         }
         if turnOutcome == .completed, !succeeded.isEmpty {
+            let visuallyConfirmed = screenChanged != false
             var payload: [String: String] = [
                 "task_id": taskID,
                 "status": "done",
-                "screen_changed": screenChanged == false ? "false" : "true",
+                "verified": visuallyConfirmed ? "true" : "false",
+                "screen_changed": visuallyConfirmed ? "true" : "false",
                 "result": completedSummary,
             ]
             attachAudit(&payload)
-            if screenChanged == false {
-                payload["hint"] = "Screen did NOT change after this action — this direction may be blocked or the board lacks focus. Try a DIFFERENT direction instead of repeating the same key."
+            if !visuallyConfirmed {
+                payload["hint"] = "Action ran but screen did NOT change (verified=false). Do NOT tell the user it succeeded until visually confirmed or retried with a different method."
             }
             return Evaluation(status: "done", payload: payload, countsAsRequestMade: true)
         }
@@ -1567,6 +1672,7 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
             var payload: [String: String] = [
                 "task_id": taskID,
                 "status": "needs_input",
+                "verified": "false",
                 "question": promptText,
                 "message": "Desktop execution paused to ask the user: \(promptText) Relay this question clearly to the user; do NOT claim the task is done or repeat completed steps.",
             ]
@@ -1579,14 +1685,14 @@ public enum MiniCPMToolOutcomeEvaluator: Sendable {
         if turnOutcome == .answered || answerShown {
             return Evaluation(
                 status: "answered",
-                payload: ["task_id": taskID, "status": "answered", "message": "answer shown on screen"],
+                payload: ["task_id": taskID, "status": "answered", "verified": "true", "message": "answer shown on screen"],
                 countsAsRequestMade: true
             )
         }
 
         return Evaluation(
             status: "no_action",
-            payload: ["task_id": taskID, "status": "no_action", "message": "no desktop action ran"],
+            payload: ["task_id": taskID, "status": "no_action", "verified": "false", "message": "no desktop action ran"],
             countsAsRequestMade: false
         )
     }

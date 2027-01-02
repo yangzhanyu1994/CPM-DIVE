@@ -73,6 +73,9 @@ final class AppComposition {
     private var minicpmUserStopped = false
     private var minicpmReconnectAttempts = 0
     private var minicpmConnectedAt: ContinuousClock.Instant?
+    /// 最近一条正在执行中的桌面任务摘要，用于 WebSocket 非用户主动断线重连后恢复上下文，避免重连失忆。
+    private var minicpmLastActiveRequest: String?
+    private var minicpmPendingReconnectResumeHint: String?
     /// 当前进行中的分步教学状态（用户点中标注、切换前台应用或点「下一步」时自动等待新界面渲染并推新帧续步）。
     private var activeWalkthrough: (goal: String, step: Int, lastLabel: String)?
     private var walkthroughAdvanceTask: Task<Void, Never>?
@@ -1428,6 +1431,8 @@ final class AppComposition {
             minicpmUserStopped = false
             minicpmReconnectAttempts = 0
             isMiniCPMPausedByTakeover = false
+            minicpmLastActiveRequest = nil
+            minicpmPendingReconnectResumeHint = nil
         }
         minicpmReconnectTask?.cancel()
         minicpmReconnectTask = nil
@@ -2090,6 +2095,58 @@ final class AppComposition {
                         priorSteps = steps
                     }
 
+                    // 原生 macOS 精确系统直控（亮度/音量精确百分比、深色浅色模式、批量关应用+回桌面）：
+                    // 受新规划路径总开关控制；开启时优先直接执行并回读硬件真值，关闭时退回基线路径。
+                    if AutonomousPlanningSettings.isEnabled(), priorSteps == nil {
+                        let nativeOutcome = await NativeSystemControlPipeline.run(
+                            request: request,
+                            locale: locale,
+                            overlay: assembly.overlay,
+                            isExecutionStillAuthorized: {
+                                await taskRegistry.isActive(taskID: taskID, executionToken: executionToken)
+                            }
+                        )
+                        if nativeOutcome.matched {
+                            ShortcutTrace.log("minicpm native-system matched=true succeeded=\(nativeOutcome.succeeded) target=\(nativeOutcome.targetApp)")
+                            let payload: [String: String]
+                            if nativeOutcome.succeeded {
+                                LocalContextStore.shared.recordCompletedTurn(
+                                    goal: NativeSystemControlPipeline.primaryRequestText(request),
+                                    appName: nativeOutcome.targetApp,
+                                    steps: nativeOutcome.steps,
+                                    taskID: taskID
+                                )
+                                payload = [
+                                    "task_id": taskID,
+                                    "status": "done",
+                                    "verified": "true",
+                                    "result": nativeOutcome.message,
+                                    "message": nativeOutcome.message,
+                                ]
+                            } else {
+                                payload = [
+                                    "task_id": taskID,
+                                    "status": "failed",
+                                    "verified": "false",
+                                    "message": nativeOutcome.message + " Do NOT claim it succeeded.",
+                                ]
+                            }
+                            let accepted = await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
+                            if accepted {
+                                if nativeOutcome.succeeded {
+                                    await MainActor.run { self?.requestMade = true }
+                                }
+                                await assembly.overlay.showAnswer(nativeOutcome.message, isComplete: true)
+                                return Self.miniCPMToolJSON(payload)
+                            }
+                            return Self.miniCPMToolJSON([
+                                "task_id": taskID,
+                                "status": "cancelled",
+                                "message": "Task was stopped by the user; late result discarded.",
+                            ])
+                        }
+                    }
+
                     // 切水果本地 30fps 高频视觉追踪快通道：零云端规划延迟，直接抓画布帧预测落点并极速挥刀。
                     if taskKind == .fruitSlicer {
                         let slicerTask = Task.detached(priority: .userInitiated) {
@@ -2362,15 +2419,16 @@ final class AppComposition {
                                 payload = [
                                     "task_id": taskID,
                                     "status": "done",
+                                    "verified": "true",
                                     "result": outcome.message,
                                     "file_name": outcome.fileURL?.lastPathComponent ?? "",
                                     "revision": "\(outcome.revision)",
                                     "sheet_count": "\(outcome.sheetCount)",
                                 ]
                             case .cancelled:
-                                payload = ["task_id": taskID, "status": "cancelled", "message": outcome.message]
+                                payload = ["task_id": taskID, "status": "cancelled", "verified": "false", "message": outcome.message]
                             case .failed, .planFailed, .unmatched:
-                                payload = ["task_id": taskID, "status": "failed", "message": outcome.message + " Do NOT retry automatically."]
+                                payload = ["task_id": taskID, "status": "failed", "verified": "false", "message": outcome.message + " Do NOT claim completion or retry automatically."]
                             }
                             let accepted = await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
                             if accepted {
@@ -2418,15 +2476,15 @@ final class AppComposition {
                             let payload: [String: String]
                             switch outcome.status {
                             case .succeeded:
-                                payload = ["task_id": taskID, "status": "done", "result": outcome.message]
+                                payload = ["task_id": taskID, "status": "done", "verified": "true", "result": outcome.message]
                             case .blocked:
-                                payload = ["task_id": taskID, "status": "blocked", "message": outcome.message + " Do NOT retry automatically."]
+                                payload = ["task_id": taskID, "status": "blocked", "verified": "false", "message": outcome.message + " Do NOT claim completion or retry automatically."]
                             case .cancelled:
-                                payload = ["task_id": taskID, "status": "cancelled", "message": outcome.message + " Do NOT retry automatically."]
+                                payload = ["task_id": taskID, "status": "cancelled", "verified": "false", "message": outcome.message + " Do NOT retry automatically."]
                             case .timedOut:
-                                payload = ["task_id": taskID, "status": "failed", "timed_out": "true", "message": outcome.message + " Do NOT retry automatically because partial side effects may exist."]
+                                payload = ["task_id": taskID, "status": "failed", "verified": "false", "timed_out": "true", "message": outcome.message + " Do NOT claim completion or retry automatically because partial side effects may exist."]
                             case .failed, .planFailed, .unmatched:
-                                payload = ["task_id": taskID, "status": "failed", "message": outcome.message + " Do NOT retry automatically."]
+                                payload = ["task_id": taskID, "status": "failed", "verified": "false", "message": outcome.message + " Do NOT claim completion; inform the user honestly or try desktop UI if appropriate."]
                             }
                             let accepted = await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
                             if accepted {
@@ -2442,6 +2500,36 @@ final class AppComposition {
                             ])
                         }
                     }
+                    // 信息搜索求答案类请求（如“搜索面壁智能的开源模型有哪些”）：受总开关控制，开启时极速抓摘要直答。
+                    if AutonomousPlanningSettings.isEnabled(), taskKind == .desktop, priorSteps == nil, let generator = researchGenerator {
+                        let searchOutcome = await WebSearchAnswerPipeline.run(
+                            request: request,
+                            generator: generator,
+                            locale: locale,
+                            overlay: assembly.overlay
+                        )
+                        if searchOutcome.matched, searchOutcome.succeeded {
+                            ShortcutTrace.log("minicpm web-search-answer succeeded chars=\(searchOutcome.answer.count)")
+                            let payload: [String: String] = [
+                                "task_id": taskID,
+                                "status": "answered",
+                                "verified": "true",
+                                "answer": searchOutcome.answer,
+                                "result": searchOutcome.answer,
+                                "message": searchOutcome.answer,
+                            ]
+                            let accepted = await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
+                            if accepted {
+                                await MainActor.run { self?.requestMade = true }
+                                await assembly.overlay.showAnswer(searchOutcome.answer, isComplete: true)
+                                return Self.miniCPMToolJSON(payload)
+                            }
+                        }
+                    }
+
+                    await MainActor.run {
+                        self?.minicpmLastActiveRequest = Redactor.redact(String(request.prefix(120)))
+                    }
                     let effectiveRequest: String
                     if let priorSteps, !priorSteps.isEmpty {
                         let doneText = priorSteps.suffix(8).joined(separator: "、")
@@ -2451,7 +2539,7 @@ final class AppComposition {
                     }
                     let transcript = MiniCPMDesktopTools.addressedTranscript(request: effectiveRequest, locale: locale)
                     let before = Set(await assembly.journal.entries().map(\.id))
-                    let answerBefore = await MainActor.run { self?.overlay.currentAnswerText }
+                    let answerSeqBefore = await MainActor.run { self?.overlay.answerDisplaySequence ?? 0 }
                     let taskSpec = TaskExecutionSpec.resolve(for: request)
                     let isContinuous = taskSpec.continuationMode == .playGameUntilEnd
                     // 统一由 TaskExecutionSpec 给出实时续跑切片预算（游戏 28s / 条件查找 30s / 常规 35s）。
@@ -2464,7 +2552,17 @@ final class AppComposition {
                     }
                     let watchdogYielded = WatchdogYieldBox()
                     let currentOverlayForGuard = await MainActor.run { self?.overlay }
-                    let turnTask = Task { await current.runTurn(transcript: transcript) }
+                    let activeSessionRef = await MainActor.run { self?.minicpmSession }
+                    let turnContext = await activeSessionRef?.activeTurnContext
+                    let activeRevisionForTurn = await taskRegistry.progress(for: taskID)?.revision ?? turnContext?.revision ?? 1
+                    let turnTask = Task {
+                        await current.runTurn(
+                            transcript: transcript,
+                            taskID: taskID,
+                            goalRevision: activeRevisionForTurn,
+                            permissions: turnContext?.permissions
+                        )
+                    }
                     let watchdog = Task {
                         try? await Task.sleep(for: .seconds(watchdogSeconds))
                         guard !Task.isCancelled else { return }
@@ -2484,8 +2582,10 @@ final class AppComposition {
                     let unverifiedReason = await current.lastTurnVerificationUnverifiedReason
                     let screenChanged = await current.lastObservedScreenChanged
                     let fileAudit = await current.lastFileTaskVerificationAudit
-                    let answerAfter = await MainActor.run { self?.overlay.currentAnswerText }
-                    let answerShown = (answerAfter != nil && !(answerAfter?.isEmpty ?? true) && answerAfter != answerBefore)
+                    let (answerAfter, answerSeqAfter) = await MainActor.run {
+                        (self?.overlay.currentAnswerText, self?.overlay.answerDisplaySequence ?? 0)
+                    }
+                    let answerShown = (answerAfter != nil && !(answerAfter?.isEmpty ?? true) && answerSeqAfter != answerSeqBefore)
                     let activeRevision = await taskRegistry.progress(for: taskID)?.revision ?? 1
                     ShortcutTrace.log(
                         "minicpm tool pre-eval task=\(taskID) rev=\(activeRevision) requires_copy=\(taskSpec.fileTaskSpec?.operation == .copy) " +
@@ -2531,6 +2631,15 @@ final class AppComposition {
                         await MainActor.run { self?.isMiniCPMPausedByTakeover = true }
                     }
                     var payload = evaluation.payload
+                    if answerShown, let answerText = answerAfter?.trimmingCharacters(in: .whitespacesAndNewlines), !answerText.isEmpty {
+                        // 把专用通道（原生系统直控回读结果 / 联网搜索直答）的准确文字原样回传给实时语音模型播报。
+                        payload["answer"] = answerText
+                        payload["result"] = answerText
+                        payload["message"] = answerText
+                        if turnOutcome == .completed, payload["status"] == "answered" {
+                            payload["status"] = "done"
+                        }
+                    }
                     if evaluation.status == "done",
                        screenChanged != false,
                        let summary = payload["result"],
@@ -2544,11 +2653,21 @@ final class AppComposition {
                         if let url = pageSnap.url { payload["page_url"] = url }
                         payload["page_excerpt"] = pageSnap.text
                     }
+                    if evaluation.status == "done",
+                       GoalCompletionVerifier.requiresExplicitFindingReport(request),
+                       !answerShown,
+                       (payload["page_excerpt"] ?? "").isEmpty {
+                        payload["verified"] = "false"
+                        payload["message"] = "Page action finished but target findings were NOT verified yet. Read the page or continue scrolling before telling the user it is complete."
+                    }
                     if evaluation.status == "in_progress" {
                         let mergedSteps = (priorSteps ?? []) + succeeded.map(\.redactedSummary)
                         await taskRegistry.markPaused(taskID: taskID, executionToken: executionToken, completedSteps: mergedSteps)
                     } else {
                         await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
+                        if evaluation.status == "done" || evaluation.status == "answered" || evaluation.status == "cancelled" {
+                            await MainActor.run { self?.minicpmLastActiveRequest = nil }
+                        }
                     }
                     return Self.miniCPMToolJSON(payload)
                 })
@@ -2619,8 +2738,12 @@ final class AppComposition {
                     ),
                     locale: locale,
                     initiallyPausedByTakeover: pausedAcrossReconnect,
+                    reconnectResumeHint: isReconnect ? minicpmPendingReconnectResumeHint : nil,
                     onLog: { ShortcutTrace.log($0) }
                 )
+                if isReconnect {
+                    minicpmPendingReconnectResumeHint = nil
+                }
                 minicpmSession = realtime
                 overlay.pointerBadge = "MiniCPM-o 5.5"
                 minicpmMonitorTask?.cancel()
@@ -2781,6 +2904,17 @@ final class AppComposition {
         minicpmConnectedAt = nil
         let attempt = minicpmReconnectAttempts + 1
         ShortcutTrace.log("minicpm disconnected reason=\(reason) attempt=\(attempt)/3")
+        // 非用户主动断线前快照最近未终结的任务，重连成功后通过系统上下文无缝提示，避免断线失忆。
+        let latestTask = await minicpmTaskRegistry.latestProgress()
+        if let activeRequest = minicpmLastActiveRequest, !activeRequest.isEmpty {
+            let steps = latestTask?.recentStepNotes.suffix(4).joined(separator: "、") ?? ""
+            minicpmPendingReconnectResumeHint = steps.isEmpty
+                ? "原请求「\(activeRequest)」尚未确认完成"
+                : "原请求「\(activeRequest)」（已完成：\(steps)）"
+        } else if let latestTask, !latestTask.isTerminal {
+            let steps = latestTask.recentStepNotes.suffix(4).joined(separator: "、")
+            minicpmPendingReconnectResumeHint = "任务 \(latestTask.taskID)（已完成：\(steps.isEmpty ? "刚启动" : steps)）"
+        }
         await stopMiniCPM(userInitiated: false)
         guard !minicpmUserStopped, minicpmReconnecting,
               await minicpmConnectionControl.shouldProceedReconnect(expectedGeneration: expectedGen) else {
@@ -2881,6 +3015,8 @@ final class AppComposition {
             minicpmReconnectTask?.cancel()
             minicpmReconnectTask = nil
             isMiniCPMPausedByTakeover = false
+            minicpmLastActiveRequest = nil
+            minicpmPendingReconnectResumeHint = nil
             _ = await minicpmConnectionControl.markUserStopped()
             await minicpmTaskRegistry.cancelAllActive()
         }

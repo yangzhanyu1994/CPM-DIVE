@@ -181,4 +181,59 @@ struct ShellTaskPipelineTests {
         let shown = await confirmOverlay.lastConfirmationSummary
         #expect(shown?.contains(tailMarker) == true)
     }
+
+    @Test func matchesDesktopExcelTrashRequestsRequiresConfirmAndFailsIfFileStaysInPlace() async throws {
+        // 1. 提到 Excel/WPS 文件名时，删除或移到回收站仍命中本地文件通道，且 `/usr/bin/trash` 强制走确认框。
+        #expect(ShellTaskPipeline.matches("把桌面上那个Excel文件移动到回收站"))
+        #expect(ShellTaskPipeline.matches("删除桌面上的Aqara智能家居配件选型表.xlsx"))
+        if case .confirm = ShellCommandPolicy.evaluate(#"/usr/bin/trash -s -v "$HOME/Desktop/Aqara.xlsx""#) {
+            // expected
+        } else {
+            Issue.record("Expected /usr/bin/trash to require confirmation")
+        }
+
+        // 2. 模拟 `mv -n ~/.Trash` 同名静默跳过返回 exit=0 但源文件仍在原位：后置核验必须拒报成功。
+        let tempFile = URL.homeDirectory
+            .appendingPathComponent("Desktop", isDirectory: true)
+            .appendingPathComponent(".cpmdive-trash-verify-\(UUID().uuidString).tmp")
+        try Data("x".utf8).write(to: tempFile)
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        struct TrashCmdGenerator: GeneratorProvider {
+            let id = ProviderID(rawValue: "test-trash-gen")
+            let kind = ProviderKind.generator
+            let displayName = "Static"
+            let capabilities: Set<Capability> = []
+            let cmd: String
+            func generate(_ request: GenerationRequest) -> AsyncThrowingStream<GenerationEvent, Error> {
+                let c = cmd
+                return AsyncThrowingStream { continuation in
+                    continuation.yield(.textDelta(#"{"summary":"移入废纸篓","command":"\#(c)"}"#))
+                    continuation.finish()
+                }
+            }
+        }
+        actor ApproveOverlay: Overlay {
+            func show(state: AgentState, detail: String?) async {}
+            func highlight(_ rect: Rect, style: HighlightStyle) async {}
+            func showPointerIntent(at point: Point) async {}
+            func requestConfirmation(_ request: ConfirmationRequest) async -> Bool { true }
+            func hide() async {}
+        }
+
+        let cmd = #"/usr/bin/trash -s -v "$HOME/Desktop/\#(tempFile.lastPathComponent)""#
+        let escapedCmd = cmd.replacingOccurrences(of: "\"", with: "\\\"")
+        let outcome = await ShellTaskPipeline.run(
+            request: "把桌面上的这个文件移到回收站",
+            generator: TrashCmdGenerator(cmd: escapedCmd),
+            overlay: ApproveOverlay(),
+            locale: "zh-CN",
+            executeCommand: { _, _ in
+                // 故意不删除文件，模拟静默跳过却返回 exit=0。
+                ShellExecutionResult(exitCode: 0, stdout: "", stderr: "", timedOut: false, cancelled: false)
+            }
+        )
+        #expect(outcome.status == .failed)
+        #expect(outcome.message.contains("仍在原位置"))
+    }
 }

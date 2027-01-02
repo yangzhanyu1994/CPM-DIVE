@@ -104,7 +104,6 @@ public struct PlannerPromptBuilder: Sendable {
         let isLaterRound = !actionHistory.isEmpty
         let complexTask = Self.isComplexMultiStepRequest(transcript.text)
         let deservesThinking = Self.deservesThinking(transcript.text)
-        let taskSpec = TaskExecutionSpec.resolve(for: transcript.text)
         // 仅在首轮简单直给且无报错/重规划备注时关闭思考以换极速；
         // 凡进入后续轮次重试、带报错修正、高风险删除/付款或复杂跨应用任务，一律开启真实思考档位。
         let notesInsteadOfThinking = canTurnThinkingOff
@@ -114,7 +113,9 @@ public struct PlannerPromptBuilder: Sendable {
             && note == nil
         let effectiveReasoningEffort: String? = configuration.reasoningEffort ?? {
             guard !notesInsteadOfThinking else { return nil }
-            return (complexTask || taskSpec.continuationMode != .standard || (isLaterRound && note != nil)) ? "medium" : "low"
+            // 真机实测表明 gemini-3.6-flash 在 low 档稳定 1.7-2.2s 返回且精度高，而 medium 动辄 7.4-8.0s 触发首字超时降级盲点；
+            // 因此默认统一采用 low 档保留思考与看图推理，避免超时熔断。
+            return "low"
         }()
         let systemInstructions = systemInstructions(notesInsteadOfThinking: notesInsteadOfThinking)
         let systemMessage = ChatMessage(role: .system, content: [.text(systemInstructions)])
@@ -230,10 +231,23 @@ public struct PlannerPromptBuilder: Sendable {
     /// 1.4 s before the first step, and most wrong plans without it were bare prose, not a wrong target.
     static func deservesThinking(_ requestText: String) -> Bool {
         let spec = TaskExecutionSpec.resolve(for: requestText)
-        if isComplexMultiStepRequest(requestText) || spec.continuationMode != .standard { return true }
+        if isComplexMultiStepRequest(requestText)
+            || isAutonomousGoalRequest(requestText)
+            || spec.continuationMode != .standard {
+            return true
+        }
         return !ConfirmationCategoryPolicy.requestedCategories(in: requestText).isDisjoint(with: [
             .sendOrPublish, .payOrBuy, .deleteRecoverably, .deletePermanently, .closeOrQuit,
         ])
+    }
+
+    /// 识别需要自主推理路径的目标型/配置型任务（如“帮我调一下深色模式”“改一下某项配置”），
+    /// 首轮保留思考档位并看图规划，避免未想清楚入口就盲点当前屏幕。
+    public static func isAutonomousGoalRequest(_ requestText: String) -> Bool {
+        guard AutonomousPlanningSettings.isEnabled() else { return false }
+        let normalized = requestText.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalized.count >= 4 else { return false }
+        return LocalContextStore.looksLikeConfigurationOrNavigationGoal(normalized)
     }
 
     /// 识别“明确要求玩游戏直到结束”的长程游戏目标（仅此类任务允许采用 Game Over 信号）；
@@ -244,7 +258,17 @@ public struct PlannerPromptBuilder: Sendable {
 
     /// 识别包含跨应用收集、整理、总结、分析或串联多阶段操作的复杂任务，自动保留规划器深度思考并启用跨屏工作记忆。
     public static func isComplexMultiStepRequest(_ requestText: String) -> Bool {
+        if TaskExecutionSpec.isDedicatedNavigationSubstep(requestText) {
+            return false
+        }
         let normalized = requestText.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalized.count >= 4 else { return false }
+        // 当新规划开关开启时，将“帮我看看…怎么配更合理 / 这钱花得值吗 / 哪家省钱 / 比较一下”等
+        // 基于数据的同义口语统一归入深度调查分支，不再因字数或表面词“看看”vs“分析一下”走入不同分支（T01）。
+        if AutonomousPlanningSettings.isEnabled(),
+           AutonomousIntentParser.requiresLiveDataInvestigation(normalized) {
+            return true
+        }
         guard normalized.count >= 10 else { return false }
         let complexKeywords = [
             "整理", "总结", "归纳", "汇总", "梳理", "清单", "产品列表", "整理好",
@@ -305,7 +329,7 @@ public struct PlannerPromptBuilder: Sendable {
     /// changes every round, so the fixed text stays the bytes the first round has just put in the cache.
     static let laterRoundLine = """
         Part of this request is already done: <history> lists its steps in order, and this screen is their result. Write one # line only, and here it says instead, in at most 14 words: "# done: …; left: …", with left being what the request still asks for, no more ("nothing" when all of it is done).
-        Then write only what is left; if nothing is, write only done. Never do a step of <history> again, nor go back to start over, except one marked (failed) or (no effect): that one is still to do. The others worked, even if this screen still looks like the one before: a page or a tab takes a moment to show. If the last of them was all that was asked, write only done; if more is left and what it opens is not here yet, write only wait 500; but a welcome, notice or question window in the way is there to be answered, not waited for. From a list of results, take the first that fits and is not an ad. Put text in with type: set-value erases what the field already holds. If this screen is still loading, write only wait 500.
+        Then write only what is left; if nothing is, write only done. Never do a step of <history> again, nor go back to start over, except one marked (failed) or (no effect): that one is still to do — and if a step had no effect or the UI differs from expected, pivot to an alternate path (search box, menu, shortcut, or target app settings) toward the user's underlying goal instead of repeating the same dead control. The others worked, even if this screen still looks like the one before: a page or a tab takes a moment to show. If the last of them was all that was asked, write only done; if more is left and what it opens is not here yet, write only wait 500; but a welcome, notice or question window in the way is there to be answered, not waited for. From a list of results, take the first that fits and is not an ad. Put text in with type: set-value erases what the field already holds. If this screen is still loading, write only wait 500.
         """
 
     /// Builds a generation request using a bounded recent history read from an `ActionJournal`.
@@ -332,7 +356,7 @@ public struct PlannerPromptBuilder: Sendable {
         guard configuration.promptTokenBudget >= Self.taskHintsMinimumPromptBudget else { return "" }
         return """
 
-        - You can do any multi-step task; safety gate checks risky steps. Write every step this screen allows, one per line; stop without done when the next needs the new screen, else end with done. Never repeat <history>. Games: 1–2 moves until Game Over. Switch apps via open "APP". Web search: open-url a search page below with TERMS; in a browser use cmd+l or click/scroll in-place (no repeat). Missing app/site: go there. Sheets: tab/return; cmd+a, cmd+1 borders. If impossible, end with cannot "REASON".\(searchPages)
+        - You can do any multi-step task. Pursue the user's underlying goal: navigate to needed apps/settings via open/search/menus and pivot if blocked. Write every step this screen allows, one per line; stop without done when the next needs the new screen, else end with done. Never repeat <history>. Games: 1–2 moves until Game Over. Web search: open-url a search page below with TERMS; in browser use cmd+l or click/scroll in-place. Sheets: tab/return; cmd+a, cmd+1 borders. If impossible, end with cannot "REASON".\(searchPages)
         """
     }
 
@@ -379,7 +403,7 @@ public struct PlannerPromptBuilder: Sendable {
         click TARGET [left|right|middle] [x2] (x2 = double click, opens a file or folder)
         move X,Y
         drag X,Y X,Y
-        scroll TARGET DX,DY
+        scroll TARGET DX,DY (DY<0 down, DY>0 up)
         type "TEXT" [TARGET]
         press [ctrl+][opt+][shift+][cmd+][fn+]KEY
         open "APP OR BUNDLE ID"
@@ -936,7 +960,11 @@ public struct PlannerPromptBuilder: Sendable {
             return "In Apple Notes, to delete a note: (1) if the note row lists actions=[\"删除\"] or [\"Delete\"], run `element-action @eN \"删除\"` (or \"Delete\") directly; (2) otherwise right-click the note row (`click @eN right`) and click \"删除\"/\"Delete\" in the popup menu. Do NOT click unrelated toolbar buttons repeatedly and do NOT press Delete while the note body text editor has focus."
         }
         if app.bundleID == "com.apple.finder" {
-            return "In Finder / Desktop, to move files to Trash (even when asked to drag them to Trash/回收站): do NOT use `drag` (drag takes X,Y only and Dock Trash is unreliable). Instead, for each target file in the SAME round, run `click @eN` followed immediately by `press cmd+delete` — or right-click (`click @eN right`) and click \"移到废纸篓\" / \"Move to Trash\". Never emit `press cmd+delete` without clicking the file first in the same turn."
+            return "In Finder / Desktop, to move files to Trash (even when asked to drag them to Trash/回收站): do NOT use `drag` (drag takes X,Y only and Dock Trash is unreliable). Instead, if the target file is not visible yet, open Desktop in Finder (`press cmd+shift+d`) first; once visible, run `click @eN` followed immediately by `press cmd+delete` — or right-click (`click @eN right`) and click \"移到废纸篓\" / \"Move to Trash\". Never emit `press cmd+delete` without clicking the file first in the same turn."
+        }
+        let mentionsDesktopOrFile = ["桌面", "文件", "文件夹", "desktop", "file", "folder"].contains(where: { lower.contains($0) })
+        if mentionsDesktopOrFile {
+            return "To delete or move Desktop/local files to Trash (回收站/废纸篓) when Finder is not in front: do NOT give up with `answer`. First run `open \"Finder\"` and `press cmd+shift+d` to show Desktop files in a Finder window, then select the file (`click @eN`) and press `cmd+delete`."
         }
         return nil
     }
