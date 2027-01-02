@@ -260,7 +260,8 @@ import CPMDiveTestSupport
             snapshot: safeSnap, canTurnThinkingOff: true
         )
         #expect(complexReq.thinking == nil)
-        #expect(complexReq.reasoningEffort == "medium")
+        // 统一采用低延迟 low 档思考，避免 gemini-3.6-flash 在 medium 档触发首字超时降级盲点。
+        #expect(complexReq.reasoningEffort == "low")
 
         let retryReq = builder.makeRequest(
             transcript: MiniCPMDesktopTools.addressedTranscript(request: "点一下按钮", locale: "zh-CN"),
