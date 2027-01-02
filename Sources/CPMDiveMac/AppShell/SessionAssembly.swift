@@ -76,6 +76,12 @@ public struct RoutingServices: Sendable {
         var engine = TurnRouterEngine(fastPath: fastPath,
             decisionProvider: decision, generator: generator, plannerPromptBuilder: prompt, planParser: parser,
             jevOnly: jevOnly)
+        // 真机调优：带图思考偶发 6-10s 首字延迟，放宽首试超时至 14s 防止误熔断降级给无视觉备用模型盲点。
+        engine.textModelWait = TextModelWaitLimits(
+            firstText: .seconds(18),
+            betweenText: .seconds(10),
+            firstTextBeforeNewTry: .seconds(14)
+        )
         // One line per text-model call: who answered, how fast, how it ended. Ids, times and tags only.
         engine.onPlannerCall = { report in ShortcutTrace.log(report.logLine, category: "router") }
         // One line per decision call: provider, model, ms, image metadata and outcome. No utterance or screen text.
@@ -503,105 +509,150 @@ public struct SessionAssembly: Sendable {
         let researchOverlay = overlay
         let researchPointerOverlay = pointerOverlay
         let slicerInput = input
-        let webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> WebNavigationOutcome) async -> DedicatedTaskResult?)?
-        let completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)?
-        if let generator = (router as? TextGeneratorProviding)?.textGenerator {
-            webResearchHandler = { @Sendable request, locale, navigate in
-                switch DedicatedTaskRouter.classify(
+        let generator = (router as? TextGeneratorProviding)?.textGenerator
+        let webResearchHandler: (@Sendable (_ request: String, _ locale: String, _ navigate: @escaping @Sendable (String) async -> WebNavigationOutcome) async -> DedicatedTaskResult?)? = { @Sendable request, locale, navigate in
+            // 1. 原生 macOS 精确系统直控（音量精确百分比/深色浅色模式/亮度/批量关应用+返回桌面）：0 模型延迟、回读真值验证。
+            if !disableDedicatedPipelines {
+                let nativeOutcome = await NativeSystemControlPipeline.run(
                     request: request,
-                    hasTextGenerator: true,
-                    disableDedicatedPipelines: disableDedicatedPipelines
-                ) {
-                case .fruitSlicer:
-                    let outcome = await FruitSlicerFastPathPipeline.run(
-                        request: request,
-                        locale: locale,
-                        input: slicerInput,
-                        onStatus: { @Sendable status in
-                            await researchOverlay.show(state: .acting, detail: status)
-                        },
-                        navigateToTargetPage: navigate
-                    )
-                    let turnOutcome: SessionTurnOutcome
-                    switch outcome.status {
-                    case .succeeded: turnOutcome = .completed
-                    case .cancelled: turnOutcome = .cancelled
-                    case .failed: turnOutcome = .failed(outcome.message)
+                    locale: locale,
+                    overlay: researchOverlay
+                )
+                if nativeOutcome.matched {
+                    if nativeOutcome.succeeded {
+                        LocalContextStore.shared.recordCompletedTurn(
+                            goal: NativeSystemControlPipeline.primaryRequestText(request),
+                            appName: nativeOutcome.targetApp,
+                            steps: nativeOutcome.steps
+                        )
+                        return DedicatedTaskResult(
+                            outcome: .completed,
+                            message: nativeOutcome.message,
+                            routeTag: "dedicated:nativeSystem"
+                        )
+                    } else {
+                        // 原生直控已尝试但回读未达标：诚实上报失败原因，严禁回退乱点再谎报已完成。
+                        return DedicatedTaskResult(
+                            outcome: .failed(nativeOutcome.message),
+                            message: nativeOutcome.message,
+                            routeTag: "dedicated:nativeSystem"
+                        )
                     }
-                    return DedicatedTaskResult(outcome: turnOutcome, message: outcome.message, routeTag: "dedicated:fruitSlicer")
-                case .webResearch:
-                    let outcome = await WebResearchToNotesPipeline.run(
-                        request: request,
-                        generator: generator,
-                        locale: locale,
-                        onStatus: { @Sendable status in
-                            await researchOverlay.show(state: .acting, detail: status)
-                        },
-                        onPointerActivity: { @Sendable point, isReading in
-                            await MainActor.run {
-                                if isReading {
-                                    researchPointerOverlay?.showReadingIntent(at: point)
-                                } else {
-                                    _ = researchPointerOverlay?.guidePointer(to: point, milliseconds: nil)
-                                }
-                            }
-                        },
-                        onTypingPoint: { point in
-                            _ = researchPointerOverlay?.showTypingIntent(at: point)
-                        },
-                        navigateToTargetPage: navigate
-                    )
-                    // 返回精确状态与文案，避免取消/未核实/失败被协调器记作 completed。
-                    let turnOutcome: SessionTurnOutcome
-                    switch outcome.status {
-                    case .succeeded: turnOutcome = .completed
-                    case .cancelled: turnOutcome = .cancelled
-                    case .unverified: turnOutcome = .unverified(outcome.message)
-                    case .failed: turnOutcome = .failed(outcome.message)
-                    }
-                    return DedicatedTaskResult(outcome: turnOutcome, message: outcome.message, routeTag: "dedicated:webResearch")
-                case .spreadsheet:
-                    let outcome = await SpreadsheetTaskPipeline.run(
-                        request: request,
-                        generator: generator,
-                        overlay: researchOverlay,
-                        locale: locale
-                    )
-                    switch outcome.status {
-                    case .unmatched, .planFailed:
-                        return nil
-                    case .succeeded:
-                        return DedicatedTaskResult(outcome: .completed, message: outcome.message, routeTag: "dedicated:spreadsheet")
-                    case .cancelled:
-                        return DedicatedTaskResult(outcome: .cancelled, message: outcome.message, routeTag: "dedicated:spreadsheet")
-                    case .failed:
-                        return DedicatedTaskResult(outcome: .failed(outcome.message), message: outcome.message, routeTag: "dedicated:spreadsheet")
-                    }
-                case .shell:
-                    let outcome = await ShellTaskPipeline.run(
-                        request: request,
-                        generator: generator,
-                        overlay: researchOverlay,
-                        locale: locale
-                    )
-                    // 仅当真正未匹配时才返回 nil 交给下一路径；其余状态均原样上报终态，严禁重跑或误标完成。
-                    switch outcome.status {
-                    case .unmatched:
-                        return nil
-                    case .succeeded:
-                        return DedicatedTaskResult(outcome: .completed, message: outcome.message, routeTag: "dedicated:shell")
-                    case .blocked:
-                        return DedicatedTaskResult(outcome: .blocked(outcome.message), message: outcome.message, routeTag: "dedicated:shell")
-                    case .cancelled:
-                        return DedicatedTaskResult(outcome: .cancelled, message: outcome.message, routeTag: "dedicated:shell")
-                    case .timedOut, .failed, .planFailed:
-                        return DedicatedTaskResult(outcome: .failed(outcome.message), message: outcome.message, routeTag: "dedicated:shell")
-                    }
-                case .desktop:
-                    return nil
                 }
             }
-            completionVerifier = { @Sendable request, history, snapshot, screenImage in
+            guard let generator else { return nil }
+            switch DedicatedTaskRouter.classify(
+                request: request,
+                hasTextGenerator: true,
+                disableDedicatedPipelines: disableDedicatedPipelines
+            ) {
+            case .fruitSlicer:
+                let outcome = await FruitSlicerFastPathPipeline.run(
+                    request: request,
+                    locale: locale,
+                    input: slicerInput,
+                    onStatus: { @Sendable status in
+                        await researchOverlay.show(state: .acting, detail: status)
+                    },
+                    navigateToTargetPage: navigate
+                )
+                let turnOutcome: SessionTurnOutcome
+                switch outcome.status {
+                case .succeeded: turnOutcome = .completed
+                case .cancelled: turnOutcome = .cancelled
+                case .failed: turnOutcome = .failed(outcome.message)
+                }
+                return DedicatedTaskResult(outcome: turnOutcome, message: outcome.message, routeTag: "dedicated:fruitSlicer")
+            case .webResearch:
+                let outcome = await WebResearchToNotesPipeline.run(
+                    request: request,
+                    generator: generator,
+                    locale: locale,
+                    onStatus: { @Sendable status in
+                        await researchOverlay.show(state: .acting, detail: status)
+                    },
+                    onPointerActivity: { @Sendable point, isReading in
+                        await MainActor.run {
+                            if isReading {
+                                researchPointerOverlay?.showReadingIntent(at: point)
+                            } else {
+                                _ = researchPointerOverlay?.guidePointer(to: point, milliseconds: nil)
+                            }
+                        }
+                    },
+                    onTypingPoint: { point in
+                        _ = researchPointerOverlay?.showTypingIntent(at: point)
+                    },
+                    navigateToTargetPage: navigate
+                )
+                // 返回精确状态与文案，避免取消/未核实/失败被协调器记作 completed。
+                let turnOutcome: SessionTurnOutcome
+                switch outcome.status {
+                case .succeeded: turnOutcome = .completed
+                case .cancelled: turnOutcome = .cancelled
+                case .unverified: turnOutcome = .unverified(outcome.message)
+                case .failed: turnOutcome = .failed(outcome.message)
+                }
+                return DedicatedTaskResult(outcome: turnOutcome, message: outcome.message, routeTag: "dedicated:webResearch")
+            case .spreadsheet:
+                let outcome = await SpreadsheetTaskPipeline.run(
+                    request: request,
+                    generator: generator,
+                    overlay: researchOverlay,
+                    locale: locale
+                )
+                switch outcome.status {
+                case .unmatched, .planFailed:
+                    return nil
+                case .succeeded:
+                    return DedicatedTaskResult(outcome: .completed, message: outcome.message, routeTag: "dedicated:spreadsheet")
+                case .cancelled:
+                    return DedicatedTaskResult(outcome: .cancelled, message: outcome.message, routeTag: "dedicated:spreadsheet")
+                case .failed:
+                    return DedicatedTaskResult(outcome: .failed(outcome.message), message: outcome.message, routeTag: "dedicated:spreadsheet")
+                }
+            case .shell:
+                let outcome = await ShellTaskPipeline.run(
+                    request: request,
+                    generator: generator,
+                    overlay: researchOverlay,
+                    locale: locale
+                )
+                // 仅当真正未匹配时才返回 nil 交给下一路径；其余状态均原样上报终态，严禁重跑或误标完成。
+                switch outcome.status {
+                case .unmatched:
+                    return nil
+                case .succeeded:
+                    return DedicatedTaskResult(outcome: .completed, message: outcome.message, routeTag: "dedicated:shell")
+                case .blocked:
+                    return DedicatedTaskResult(outcome: .blocked(outcome.message), message: outcome.message, routeTag: "dedicated:shell")
+                case .cancelled:
+                    return DedicatedTaskResult(outcome: .cancelled, message: outcome.message, routeTag: "dedicated:shell")
+                case .timedOut, .failed, .planFailed:
+                    return DedicatedTaskResult(outcome: .failed(outcome.message), message: outcome.message, routeTag: "dedicated:shell")
+                }
+            case .desktop:
+                // 2. 信息搜索求答案类任务（如“搜索面壁智能的开源模型有哪些”）：后台抓公开摘要并整理直答，不再只开百度页就停。
+                if !disableDedicatedPipelines {
+                    let searchOutcome = await WebSearchAnswerPipeline.run(
+                        request: request,
+                        generator: generator,
+                        locale: locale,
+                        overlay: researchOverlay
+                    )
+                    if searchOutcome.matched, searchOutcome.succeeded {
+                        return DedicatedTaskResult(
+                            outcome: .answered,
+                            message: searchOutcome.answer,
+                            routeTag: "dedicated:webSearchAnswer"
+                        )
+                    }
+                }
+                return nil
+            }
+        }
+        let completionVerifier: (@Sendable (_ request: String, _ history: [JournalEntry], _ snapshot: AccessibilitySnapshot?, _ screenImage: ImagePayload?) async -> CompletionVerdict)? = generator.map { generator in
+            { @Sendable request, history, snapshot, screenImage in
                 await GoalCompletionVerifier.verifyWithModel(
                     request: request,
                     history: history,
@@ -610,9 +661,6 @@ public struct SessionAssembly: Sendable {
                     generator: generator
                 )
             }
-        } else {
-            webResearchHandler = nil
-            completionVerifier = nil
         }
         return SessionCoordinator(dependencies: .init(router: router, gate: makeGate(), executor: executor,
             observer: observer, voice: voice, overlay: overlay, journal: journal, eventBus: events,
@@ -626,7 +674,8 @@ public struct SessionAssembly: Sendable {
             fileTaskVerifier: fileTaskVerifier,
             forceFinderUIRoute: forceFinderUIRoute,
             sessionClockOrigin: sessionClockOrigin,
-            runID: runID),
+            runID: runID,
+            localContext: .shared),
             configuration: .init(silentMode: silent, reopenListeningOnAsk: reopenListeningOnAsk,
                                  answerShortcut: answerShortcut,
                                  disableDedicatedPipelines: disableDedicatedPipelines),

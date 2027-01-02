@@ -407,17 +407,17 @@ public struct TaskExecutionSpec: Equatable, Hashable, Sendable {
         return nil
     }
 
-    /// 提取修改宽度/高度/尺寸/数值类请求中的目标数值（例如“将图片宽度改为 2048 像素” -> `"2048"`）。
+    /// 提取修改宽度/高度/尺寸/亮度/音量等数值类请求中的目标数值（例如“将图片宽度改为 2048 像素” -> `"2048"`，“把屏幕亮度调到 90%” -> `"90"`）。
     private static func extractExpectedNumericReadback(from text: String) -> String? {
         let lower = text.lowercased()
-        let editCues = ["改为", "改成", "修改为", "修改成", "设为", "设置成", "调整为", "调整成", "缩至", "缩放到", "set to", "change to", "resize to", "to "]
-        let attrCues = ["宽度", "高度", "尺寸", "像素", "分辨率", "字号", "大小", "比例", "width", "height", "size", "px", "pixel"]
+        let editCues = ["改为", "改成", "修改为", "修改成", "设为", "设置成", "调整为", "调整成", "调整到", "调到", "调为", "调成", "缩至", "缩放到", "set to", "change to", "resize to", "to "]
+        let attrCues = ["宽度", "高度", "尺寸", "像素", "分辨率", "字号", "大小", "比例", "亮度", "音量", "声音", "透明度", "缩放", "%", "width", "height", "size", "px", "pixel", "brightness", "volume", "opacity"]
         guard editCues.contains(where: { lower.contains($0) }),
               attrCues.contains(where: { lower.contains($0) }) else {
             return nil
         }
         let ns = text as NSString
-        guard let regex = try? NSRegularExpression(pattern: #"(?:改为|改成|修改为|修改成|设为|设置成|调整为|调整成|缩至|缩放到|to)\s*(\d+(?:\.\d+)?)"#, options: [.caseInsensitive]),
+        guard let regex = try? NSRegularExpression(pattern: #"(?:改为|改成|修改为|修改成|设为|设置成|调整为|调整成|调整到|调到|调为|调成|缩至|缩放到|to)\s*(\d+(?:\.\d+)?)"#, options: [.caseInsensitive]),
               let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
               match.numberOfRanges > 1 else {
             return nil

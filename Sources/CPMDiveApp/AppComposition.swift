@@ -2090,6 +2090,52 @@ final class AppComposition {
                         priorSteps = steps
                     }
 
+                    // 原生 macOS 精确系统直控（亮度/音量精确百分比、深色浅色模式、批量关应用+回桌面）：
+                    // 受新规划路径总开关控制；开启时优先直接执行并回读硬件真值，关闭时退回基线路径。
+                    if AutonomousPlanningSettings.isEnabled(), priorSteps == nil {
+                        let nativeOutcome = await NativeSystemControlPipeline.run(
+                            request: request,
+                            locale: locale,
+                            overlay: assembly.overlay
+                        )
+                        if nativeOutcome.matched {
+                            ShortcutTrace.log("minicpm native-system matched=true succeeded=\(nativeOutcome.succeeded) target=\(nativeOutcome.targetApp)")
+                            let payload: [String: String]
+                            if nativeOutcome.succeeded {
+                                LocalContextStore.shared.recordCompletedTurn(
+                                    goal: NativeSystemControlPipeline.primaryRequestText(request),
+                                    appName: nativeOutcome.targetApp,
+                                    steps: nativeOutcome.steps
+                                )
+                                payload = [
+                                    "task_id": taskID,
+                                    "status": "done",
+                                    "result": nativeOutcome.message,
+                                    "message": nativeOutcome.message,
+                                ]
+                            } else {
+                                payload = [
+                                    "task_id": taskID,
+                                    "status": "failed",
+                                    "message": nativeOutcome.message + " Do NOT claim it succeeded.",
+                                ]
+                            }
+                            let accepted = await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
+                            if accepted {
+                                if nativeOutcome.succeeded {
+                                    await MainActor.run { self?.requestMade = true }
+                                }
+                                await assembly.overlay.showAnswer(nativeOutcome.message, isComplete: true)
+                                return Self.miniCPMToolJSON(payload)
+                            }
+                            return Self.miniCPMToolJSON([
+                                "task_id": taskID,
+                                "status": "cancelled",
+                                "message": "Task was stopped by the user; late result discarded.",
+                            ])
+                        }
+                    }
+
                     // 切水果本地 30fps 高频视觉追踪快通道：零云端规划延迟，直接抓画布帧预测落点并极速挥刀。
                     if taskKind == .fruitSlicer {
                         let slicerTask = Task.detached(priority: .userInitiated) {
@@ -2442,6 +2488,32 @@ final class AppComposition {
                             ])
                         }
                     }
+                    // 信息搜索求答案类请求（如“搜索面壁智能的开源模型有哪些”）：受总开关控制，开启时极速抓摘要直答。
+                    if AutonomousPlanningSettings.isEnabled(), taskKind == .desktop, priorSteps == nil, let generator = researchGenerator {
+                        let searchOutcome = await WebSearchAnswerPipeline.run(
+                            request: request,
+                            generator: generator,
+                            locale: locale,
+                            overlay: assembly.overlay
+                        )
+                        if searchOutcome.matched, searchOutcome.succeeded {
+                            ShortcutTrace.log("minicpm web-search-answer succeeded chars=\(searchOutcome.answer.count)")
+                            let payload: [String: String] = [
+                                "task_id": taskID,
+                                "status": "answered",
+                                "answer": searchOutcome.answer,
+                                "result": searchOutcome.answer,
+                                "message": searchOutcome.answer,
+                            ]
+                            let accepted = await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
+                            if accepted {
+                                await MainActor.run { self?.requestMade = true }
+                                await assembly.overlay.showAnswer(searchOutcome.answer, isComplete: true)
+                                return Self.miniCPMToolJSON(payload)
+                            }
+                        }
+                    }
+
                     let effectiveRequest: String
                     if let priorSteps, !priorSteps.isEmpty {
                         let doneText = priorSteps.suffix(8).joined(separator: "、")
@@ -2451,7 +2523,7 @@ final class AppComposition {
                     }
                     let transcript = MiniCPMDesktopTools.addressedTranscript(request: effectiveRequest, locale: locale)
                     let before = Set(await assembly.journal.entries().map(\.id))
-                    let answerBefore = await MainActor.run { self?.overlay.currentAnswerText }
+                    let answerSeqBefore = await MainActor.run { self?.overlay.answerDisplaySequence ?? 0 }
                     let taskSpec = TaskExecutionSpec.resolve(for: request)
                     let isContinuous = taskSpec.continuationMode == .playGameUntilEnd
                     // 统一由 TaskExecutionSpec 给出实时续跑切片预算（游戏 28s / 条件查找 30s / 常规 35s）。
@@ -2484,8 +2556,10 @@ final class AppComposition {
                     let unverifiedReason = await current.lastTurnVerificationUnverifiedReason
                     let screenChanged = await current.lastObservedScreenChanged
                     let fileAudit = await current.lastFileTaskVerificationAudit
-                    let answerAfter = await MainActor.run { self?.overlay.currentAnswerText }
-                    let answerShown = (answerAfter != nil && !(answerAfter?.isEmpty ?? true) && answerAfter != answerBefore)
+                    let (answerAfter, answerSeqAfter) = await MainActor.run {
+                        (self?.overlay.currentAnswerText, self?.overlay.answerDisplaySequence ?? 0)
+                    }
+                    let answerShown = (answerAfter != nil && !(answerAfter?.isEmpty ?? true) && answerSeqAfter != answerSeqBefore)
                     let activeRevision = await taskRegistry.progress(for: taskID)?.revision ?? 1
                     ShortcutTrace.log(
                         "minicpm tool pre-eval task=\(taskID) rev=\(activeRevision) requires_copy=\(taskSpec.fileTaskSpec?.operation == .copy) " +
@@ -2531,6 +2605,15 @@ final class AppComposition {
                         await MainActor.run { self?.isMiniCPMPausedByTakeover = true }
                     }
                     var payload = evaluation.payload
+                    if answerShown, let answerText = answerAfter?.trimmingCharacters(in: .whitespacesAndNewlines), !answerText.isEmpty {
+                        // 把专用通道（原生系统直控回读结果 / 联网搜索直答）的准确文字原样回传给实时语音模型播报。
+                        payload["answer"] = answerText
+                        payload["result"] = answerText
+                        payload["message"] = answerText
+                        if turnOutcome == .completed, payload["status"] == "answered" {
+                            payload["status"] = "done"
+                        }
+                    }
                     if evaluation.status == "done",
                        screenChanged != false,
                        let summary = payload["result"],

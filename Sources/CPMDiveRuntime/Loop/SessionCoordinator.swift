@@ -163,6 +163,8 @@ public actor SessionCoordinator {
         public var sessionClockOrigin: ContinuousClock.Instant?
         /// R5.2：匿名运行号（用于关联所有时间线与逐次核验记录）。
         public var runID: String?
+        /// 零外部依赖的本地上下文与经验路径库（SQLite + FTS5 / 便携原子 JSON），可选注入以便测试隔离。
+        public var localContext: LocalContextStore?
 
         public init(
             router: any TurnRouter,
@@ -188,7 +190,8 @@ public actor SessionCoordinator {
             forceFinderUIRoute: Bool = false,
             fileWriteLedger: FileWriteLedger = FileWriteLedger(),
             sessionClockOrigin: ContinuousClock.Instant? = nil,
-            runID: String? = nil
+            runID: String? = nil,
+            localContext: LocalContextStore? = nil
         ) {
             self.router = router
             self.recentRequest = recentRequest
@@ -200,6 +203,7 @@ public actor SessionCoordinator {
             self.fileWriteLedger = fileWriteLedger
             self.sessionClockOrigin = sessionClockOrigin
             self.runID = runID
+            self.localContext = localContext
             self.mediaPlayback = mediaPlayback
             self.gate = gate
             self.executor = executor
@@ -2687,6 +2691,9 @@ public actor SessionCoordinator {
                     case .completed:
                         detail = "web-research-done"
                     case .answered:
+                        if !result.message.isEmpty {
+                            turnReply = .answered(result.message)
+                        }
                         detail = "answered"
                     case .stepLimitReached:
                         detail = "limit"
@@ -3113,6 +3120,15 @@ public actor SessionCoordinator {
             outcome = steps.isEmpty ? .notDone : .did(Array(steps.prefix(4)))
         }
         conversation.note(.init(said: said.text, outcome: outcome, thread: thread), at: now, begun: turnTimesForgotten)
+        if case let .did(steps) = outcome, !steps.isEmpty {
+            dependencies.localContext?.recordCompletedTurn(
+                goal: said.text,
+                appName: app?.name,
+                bundleID: app?.bundleID,
+                windowTitle: currentObservation?.snapshot.windowTitle,
+                steps: steps
+            )
+        }
         diagnose("conversation exchanges=\(conversation.exchanges(now: now).count)")
         if case let .clock(_, language)? = thread {
             // The next words may bring a place: its name has to be known before they are judged.
@@ -5153,11 +5169,19 @@ public actor SessionCoordinator {
             recordWorkingMemory(from: snapshot)
         }
         let memoryNote = workingMemoryNote()
+        let localContextNote = AutonomousPlanningSettings.isEnabled()
+            ? currentRequestText.flatMap { req in
+                dependencies.localContext?.plannerContextNote(for: req, frontApp: observation?.snapshot.app.name)
+            }
+            : nil
+        let pivotNote: String? = (replanReason != nil && iteration > 1)
+            ? "Previous path hit a change or obstacle (\(replanReason!)). Re-evaluate the live screen and pick an alternate route toward the user's underlying goal."
+            : nil
         if turnChecklist != nil {
             turnChecklist?.update(history: history, snapshot: observation?.snapshot)
         }
         let checklistNote = turnChecklist?.plannerNote()
-        context.plannerNote = [note, turnMissingItemNotice, checklistNote, memoryNote].compactMap { $0 }.joined(separator: "\n")
+        context.plannerNote = [note, turnMissingItemNotice, checklistNote, memoryNote, localContextNote, pivotNote].compactMap { $0 }.joined(separator: "\n")
         if context.plannerNote?.isEmpty == true { context.plannerNote = nil }
         if ahead == nil { turnMissingItemNotice = nil }
         return (context, screenTextInPrompt)
