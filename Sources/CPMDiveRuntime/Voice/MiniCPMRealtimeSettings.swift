@@ -216,6 +216,8 @@ public enum MiniCPMDesktopTools: Sendable {
     public static let insertTextAtCursor = "insert_text_at_cursor"
     public static let listFrontAppMenus = "list_front_app_menus"
     public static let pressFrontAppMenu = "press_front_app_menu"
+    /// 屏幕视觉指引标注工具：只绘制高亮框/红圈和指引文案，不点击不输入。
+    public static let annotateScreen = "annotate_screen"
     public static let providerID = "minicpm-o-5.5"
 
     public static var declarations: [MiniCPMToolDeclaration] {
@@ -239,6 +241,11 @@ public enum MiniCPMDesktopTools: Sendable {
                 name: pressFrontAppMenu,
                 description: "Press a safe menu bar item of the frontmost app by its title (e.g. 新建, 保存, 进入全屏). Delete/payment menus must use perform_desktop_request.",
                 parametersJSON: #"{"type":"object","properties":{"title":{"type":"string","description":"Localized menu item title."}},"required":["title"]}"#
+            ),
+            MiniCPMToolDeclaration(
+                name: annotateScreen,
+                description: "Draw non-intrusive visual highlight boxes or circles with short callout labels (e.g. 填这里, 点这里) directly over the macOS screen. For multi-step guided tutorials (e.g. teaching how to adjust display brightness), pass goal and step (1, 2, 3...) so the app automatically watches user progress and prompts you for the next step; call action=\"finish\" once all steps are done.",
+                parametersJSON: #"{"type":"object","properties":{"action":{"type":"string","enum":["show","clear","finish"],"description":"Use show to draw annotations, clear to hide them, or finish to end a multi-step walkthrough."},"goal":{"type":"string","description":"Optional overall walkthrough goal when guiding the user step by step (e.g. 调整显示器亮度)."},"step":{"type":"integer","description":"Optional 1-based step number in a multi-step walkthrough."},"items":{"type":"array","description":"1 to 5 targets to highlight on screen.","items":{"type":"object","properties":{"target":{"type":"string","description":"Exact visible button/field/area name or description to locate (e.g. 控制中心, 显示器, 储存空间)."},"label":{"type":"string","description":"Short guidance text shown on the callout tag (e.g. ① 点这里打开控制中心, 填这里)."},"style":{"type":"string","enum":["box","circle"],"description":"Use circle when asked to circle something, box for fields/sliders/areas."},"box":{"type":"array","description":"Optional fallback bounding box [x1,y1,x2,y2] in 0..1000 normalized screen coordinates when the target has no accessibility control.","items":{"type":"number"}}},"required":["target"]}}}}"#
             ),
         ]
     }
@@ -276,6 +283,62 @@ public enum MiniCPMDesktopTools: Sendable {
 
     public static func isPriorityControlOrStatusTool(_ name: String) -> Bool {
         name == controlTask || name == getTaskStatus
+    }
+
+    /// 解析 `annotate_screen` 参数，同时兼容 `items`/`annotations` 数组与单目标扁平参数风格。
+    public static func parseScreenAnnotation(from argumentsJSON: String) -> ScreenAnnotationRequest? {
+        guard let object = decodedArguments(from: argumentsJSON) else { return nil }
+        let rawAction = (object["action"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if rawAction == "finish" || rawAction == "complete" || rawAction == "done" {
+            return ScreenAnnotationRequest(action: .finish)
+        }
+        if rawAction == "clear" || rawAction == "hide" || rawAction == "dismiss" || rawAction == "remove" {
+            return ScreenAnnotationRequest(action: .clear)
+        }
+
+        let goal = (object["goal"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedGoal = (goal?.isEmpty == false) ? goal : nil
+        let step: Int? = (object["step"] as? Int)
+            ?? (object["step_number"] as? Int)
+            ?? (object["step"] as? String).flatMap(Int.init)
+
+        let rawItems: [[String: Any]]
+        if let array = (object["items"] ?? object["annotations"] ?? object["targets"]) as? [[String: Any]] {
+            rawItems = array
+        } else if object["target"] != nil || object["query"] != nil || object["box"] != nil {
+            rawItems = [object]
+        } else {
+            return nil
+        }
+
+        var parsed: [ScreenAnnotationRequest.Item] = []
+        for entry in rawItems.prefix(ScreenAnnotationLocator.maxAnnotations) {
+            let target = ((entry["target"] as? String)
+                ?? (entry["query"] as? String)
+                ?? (entry["element"] as? String)
+                ?? (entry["name"] as? String)
+                ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let label = ((entry["label"] as? String)
+                ?? (entry["text"] as? String)
+                ?? (entry["hint"] as? String)
+                ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let styleRaw = ((entry["style"] as? String) ?? (entry["shape"] as? String) ?? "").lowercased()
+            let style: ScreenAnnotationStyle = styleRaw == "circle" || styleRaw == "oval" || styleRaw == "ring"
+                ? .circle
+                : (target.contains("圈") || label.contains("圈") ? .circle : .box)
+            let box = ScreenAnnotationLocator.parseBoxArray(entry["box"] ?? entry["bbox"] ?? entry["rect"])
+            guard !target.isEmpty || box != nil else { continue }
+            parsed.append(ScreenAnnotationRequest.Item(
+                target: target.isEmpty ? label : target,
+                label: label.isEmpty ? (target.isEmpty ? "看这里" : String(target.prefix(12))) : label,
+                style: style,
+                normalizedBox: box
+            ))
+        }
+        guard !parsed.isEmpty else { return nil }
+        return ScreenAnnotationRequest(action: .show, items: parsed, goal: normalizedGoal, step: step)
     }
 
     public static func parseControlTask(from argumentsJSON: String) -> MiniCPMTaskControlRequest? {
@@ -634,6 +697,7 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
         public var insertTextAtCursor: (@Sendable (String) async -> String)?
         public var listFrontAppMenus: (@Sendable () async -> String)?
         public var pressFrontAppMenu: (@Sendable ([String]) async -> String)?
+        public var annotateScreen: (@Sendable (ScreenAnnotationRequest) async -> String)?
 
         public init(
             prepareDesktop: (@Sendable (MiniCPMPrepareDesktopRequest) async -> String)? = nil,
@@ -643,7 +707,8 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
             readPageContent: (@Sendable (String) async -> String)? = nil,
             insertTextAtCursor: (@Sendable (String) async -> String)? = nil,
             listFrontAppMenus: (@Sendable () async -> String)? = nil,
-            pressFrontAppMenu: (@Sendable ([String]) async -> String)? = nil
+            pressFrontAppMenu: (@Sendable ([String]) async -> String)? = nil,
+            annotateScreen: (@Sendable (ScreenAnnotationRequest) async -> String)? = nil
         ) {
             self.prepareDesktop = prepareDesktop
             self.getTaskStatus = getTaskStatus
@@ -653,6 +718,7 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
             self.insertTextAtCursor = insertTextAtCursor
             self.listFrontAppMenus = listFrontAppMenus
             self.pressFrontAppMenu = pressFrontAppMenu
+            self.annotateScreen = annotateScreen
         }
     }
 
@@ -784,6 +850,19 @@ public struct MiniCPMDesktopToolExecutor: MiniCPMToolExecuting {
             }
             let result = await handler(titles)
             log?("minicpm tool name=press_front_app_menu finished done=\(result.contains("\"status\":\"done\""))")
+            return result
+
+        case MiniCPMDesktopTools.annotateScreen:
+            guard let handler = atomic.annotateScreen else {
+                return #"{"status":"unavailable","message":"annotate_screen is not enabled"}"#
+            }
+            guard let request = MiniCPMDesktopTools.parseScreenAnnotation(from: call.argumentsJSON) else {
+                log?("minicpm tool name=annotate_screen invalid arguments")
+                return #"{"status":"error","message":"annotate_screen requires action=clear or at least one target item"}"#
+            }
+            log?("minicpm tool name=annotate_screen action=\(request.action.rawValue) items=\(request.items.count)")
+            let result = await handler(request)
+            log?("minicpm tool name=annotate_screen finished done=\(result.contains("\"status\":\"done\""))")
             return result
 
         default:

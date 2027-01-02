@@ -114,6 +114,7 @@ import CPMDiveTestSupport
             "read_selected_text",
             "insert_text_at_cursor",
             "press_front_app_menu",
+            "annotate_screen",
         ])
 
         #expect(MiniCPMDesktopTools.insertText(from: #"{"text":"  第一行\n第二行  "}"#) == "  第一行\n第二行  ")
