@@ -356,7 +356,7 @@ public enum GoalCompletionVerifier: Sendable {
 
         // 3. 要求写入/整理内容进备忘录/文档（排除“总结备忘录里的内容”这类只读请求），但从未发生过任何文本写入操作。
         let asksWrite = (spec.intent.isWriteIntent && spec.intent.destination == .notes)
-            || containsAny(lower, ["写进", "写到", "写入", "放到备忘录", "存入备忘录", "整理到", "总结到", "write into", "put in notes"])
+            || containsAny(lower, ["写进", "写到", "写入", "放到备忘录", "存入备忘录", "整理到", "总结到", "填进来", "填入", "填到", "整理进来", "write into", "put in notes", "fill in", "fill into"])
         if asksWrite {
             let didWrite = succeeded.contains { entry in
                 let line = entry.redactedLine ?? ""

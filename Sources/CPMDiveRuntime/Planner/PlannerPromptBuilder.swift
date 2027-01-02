@@ -400,7 +400,7 @@ public struct PlannerPromptBuilder: Sendable {
         click TARGET [left|right|middle] [x2] (x2 = double click, opens a file or folder)
         move X,Y
         drag X,Y X,Y
-        scroll TARGET DX,DY
+        scroll TARGET DX,DY (DY<0 down, DY>0 up)
         type "TEXT" [TARGET]
         press [ctrl+][opt+][shift+][cmd+][fn+]KEY
         open "APP OR BUNDLE ID"

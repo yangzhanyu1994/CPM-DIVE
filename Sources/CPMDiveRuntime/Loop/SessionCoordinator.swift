@@ -4342,6 +4342,15 @@ public actor SessionCoordinator {
                                     )
                                     shouldReplan = true
                                 }
+                            } else if step.origin != .fastPath,
+                                      case let .scroll(_, _, dy) = step.action,
+                                      !lastStepChangedScreen {
+                                diagnose("planner round=\(iteration) scroll dy=\(Int(dy)) made no change; injecting direction/fallback hint")
+                                let hint = dy > 0
+                                    ? "Last scroll used positive DY=\(Int(dy)) which scrolls UP and had no effect. Use NEGATIVE DY to scroll DOWN (e.g. scroll focused 0,-500), or press page-down / click a category link."
+                                    : "Last downward scroll had no effect (custom scroll container or page edge). Do NOT repeat the same scroll; try press page-down, click a category/tab link, or move to the next step."
+                                pendingPlannerNote = PlannerRoundPolicy.joinedNotes(pendingPlannerNote, hint)
+                                shouldReplan = true
                             }
                         case .stopTurnCleanly, .stopTurnLimitReached:
                             launchDetachedTeardownIfActive(generation: generation)
