@@ -847,4 +847,92 @@ struct GoalCompletionVerifierTests {
         let spreadsheetSpec = TaskExecutionSpec.resolve(for: "在WPS表格里填入数据并加上所有框线")
         #expect(spreadsheetSpec.budget.maxStepsPerTurn >= 28)
     }
+
+    @Test func enforcesBatchDeleteCountsFindingReportsAndVerifiedToolPayloads() {
+        // 1. 批量删除 3 个文件但只删了 2 次：绝不放行 done。
+        let deleteRequest = "把桌面上这三个Excel表拖到回收站"
+        #expect(GoalCompletionVerifier.expectedDeleteCount(from: deleteRequest) == 3)
+        let twoDeletes = [entry("click \"表1.xlsx\""), entry("press cmd+delete"), entry("click \"表2.xlsx\""), entry("press cmd+delete")]
+        let shortVerdict = GoalCompletionVerifier.verifyDeterministic(
+            request: deleteRequest,
+            checklist: nil,
+            history: twoDeletes,
+            snapshot: nil,
+            lastScreenChanged: true
+        )
+        if case let .incomplete(missing) = shortVerdict {
+            #expect(missing.contains("3"))
+            #expect(missing.contains("2"))
+        } else {
+            Issue.record("Expected incomplete verdict when only 2 of 3 deletes ran, got \(shortVerdict)")
+        }
+        let threeDeletes = twoDeletes + [entry("click \"表3.xlsx\""), entry("press cmd+delete")]
+        let okDelete = GoalCompletionVerifier.verifyDeterministic(
+            request: deleteRequest,
+            checklist: nil,
+            history: threeDeletes,
+            snapshot: nil,
+            lastScreenChanged: true
+        )
+        #expect(okDelete == .verified)
+
+        // 2. “核对/查看有哪些型号”类长任务：仅点滚 2 步且未输出 answer 汇报，不得提前打勾或放行 done。
+        let auditRequest = "点开产品中心，然后往下滑找到智能开关，查看里面都有哪些型号"
+        #expect(GoalCompletionVerifier.requiresExplicitFindingReport(auditRequest))
+        var checklist = GoalChecklist.build(for: auditRequest)
+        #expect(checklist != nil)
+        let browsed = [entry("click \"产品中心\""), entry("scroll \"产品中心\" 0,-500")]
+        checklist?.update(history: browsed, snapshot: nil, request: auditRequest, answerShown: false)
+        #expect(checklist?.remainingItems.contains(where: { $0.kind == .collectOrSearch }) == true)
+        let prematureAudit = GoalCompletionVerifier.verifyDeterministic(
+            request: auditRequest,
+            checklist: checklist,
+            history: browsed,
+            snapshot: nil,
+            lastScreenChanged: true,
+            answerShown: false
+        )
+        if case .incomplete = prematureAudit {} else {
+            Issue.record("Expected incomplete verdict before answer report, got \(prematureAudit)")
+        }
+
+        // 3. 工具回执严格区分 verified=true / false，屏幕未变或未核实时严禁标 verified=true。
+        let unconfirmed = MiniCPMToolOutcomeEvaluator.evaluate(
+            taskID: "t-unconfirmed",
+            added: [entry("scroll \"产品中心\" 0,-500")],
+            finalState: .idle,
+            turnOutcome: .completed,
+            watchdogYielded: false,
+            verificationBlockReason: nil,
+            verificationUnverifiedReason: nil,
+            screenChanged: false,
+            answerShown: false,
+            isContinuousTask: false
+        )
+        #expect(unconfirmed.payload["verified"] == "false")
+
+        let confirmed = MiniCPMToolOutcomeEvaluator.evaluate(
+            taskID: "t-confirmed",
+            added: [entry("click \"产品中心\"")],
+            finalState: .idle,
+            turnOutcome: .completed,
+            watchdogYielded: false,
+            verificationBlockReason: nil,
+            verificationUnverifiedReason: nil,
+            screenChanged: true,
+            answerShown: false,
+            isContinuousTask: false
+        )
+        #expect(confirmed.payload["verified"] == "true")
+
+        // 4. 实时会话重连提示词注入：包含未完成任务上下文与 verified=true 禁谎报红线。
+        let prompt = MiniCPMRealtimeSession.systemPrompt(
+            locale: "zh-CN",
+            mode: .omni,
+            reconnectResumeHint: "原请求「核对官网开关型号」（已完成：click 产品中心）"
+        )
+        #expect(prompt.contains("verified=true"))
+        #expect(prompt.contains("重连上下文"))
+        #expect(prompt.contains("核对官网开关型号"))
+    }
 }

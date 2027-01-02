@@ -73,6 +73,9 @@ final class AppComposition {
     private var minicpmUserStopped = false
     private var minicpmReconnectAttempts = 0
     private var minicpmConnectedAt: ContinuousClock.Instant?
+    /// 最近一条正在执行中的桌面任务摘要，用于 WebSocket 非用户主动断线重连后恢复上下文，避免重连失忆。
+    private var minicpmLastActiveRequest: String?
+    private var minicpmPendingReconnectResumeHint: String?
     /// 当前进行中的分步教学状态（用户点中标注、切换前台应用或点「下一步」时自动等待新界面渲染并推新帧续步）。
     private var activeWalkthrough: (goal: String, step: Int, lastLabel: String)?
     private var walkthroughAdvanceTask: Task<Void, Never>?
@@ -1428,6 +1431,8 @@ final class AppComposition {
             minicpmUserStopped = false
             minicpmReconnectAttempts = 0
             isMiniCPMPausedByTakeover = false
+            minicpmLastActiveRequest = nil
+            minicpmPendingReconnectResumeHint = nil
         }
         minicpmReconnectTask?.cancel()
         minicpmReconnectTask = nil
@@ -2408,15 +2413,16 @@ final class AppComposition {
                                 payload = [
                                     "task_id": taskID,
                                     "status": "done",
+                                    "verified": "true",
                                     "result": outcome.message,
                                     "file_name": outcome.fileURL?.lastPathComponent ?? "",
                                     "revision": "\(outcome.revision)",
                                     "sheet_count": "\(outcome.sheetCount)",
                                 ]
                             case .cancelled:
-                                payload = ["task_id": taskID, "status": "cancelled", "message": outcome.message]
+                                payload = ["task_id": taskID, "status": "cancelled", "verified": "false", "message": outcome.message]
                             case .failed, .planFailed, .unmatched:
-                                payload = ["task_id": taskID, "status": "failed", "message": outcome.message + " Do NOT retry automatically."]
+                                payload = ["task_id": taskID, "status": "failed", "verified": "false", "message": outcome.message + " Do NOT claim completion or retry automatically."]
                             }
                             let accepted = await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
                             if accepted {
@@ -2464,15 +2470,15 @@ final class AppComposition {
                             let payload: [String: String]
                             switch outcome.status {
                             case .succeeded:
-                                payload = ["task_id": taskID, "status": "done", "result": outcome.message]
+                                payload = ["task_id": taskID, "status": "done", "verified": "true", "result": outcome.message]
                             case .blocked:
-                                payload = ["task_id": taskID, "status": "blocked", "message": outcome.message + " Do NOT retry automatically."]
+                                payload = ["task_id": taskID, "status": "blocked", "verified": "false", "message": outcome.message + " Do NOT claim completion or retry automatically."]
                             case .cancelled:
-                                payload = ["task_id": taskID, "status": "cancelled", "message": outcome.message + " Do NOT retry automatically."]
+                                payload = ["task_id": taskID, "status": "cancelled", "verified": "false", "message": outcome.message + " Do NOT retry automatically."]
                             case .timedOut:
-                                payload = ["task_id": taskID, "status": "failed", "timed_out": "true", "message": outcome.message + " Do NOT retry automatically because partial side effects may exist."]
+                                payload = ["task_id": taskID, "status": "failed", "verified": "false", "timed_out": "true", "message": outcome.message + " Do NOT claim completion or retry automatically because partial side effects may exist."]
                             case .failed, .planFailed, .unmatched:
-                                payload = ["task_id": taskID, "status": "failed", "message": outcome.message + " Do NOT retry automatically."]
+                                payload = ["task_id": taskID, "status": "failed", "verified": "false", "message": outcome.message + " Do NOT claim completion; inform the user honestly or try desktop UI if appropriate."]
                             }
                             let accepted = await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
                             if accepted {
@@ -2501,6 +2507,7 @@ final class AppComposition {
                             let payload: [String: String] = [
                                 "task_id": taskID,
                                 "status": "answered",
+                                "verified": "true",
                                 "answer": searchOutcome.answer,
                                 "result": searchOutcome.answer,
                                 "message": searchOutcome.answer,
@@ -2514,6 +2521,9 @@ final class AppComposition {
                         }
                     }
 
+                    await MainActor.run {
+                        self?.minicpmLastActiveRequest = Redactor.redact(String(request.prefix(120)))
+                    }
                     let effectiveRequest: String
                     if let priorSteps, !priorSteps.isEmpty {
                         let doneText = priorSteps.suffix(8).joined(separator: "、")
@@ -2627,11 +2637,21 @@ final class AppComposition {
                         if let url = pageSnap.url { payload["page_url"] = url }
                         payload["page_excerpt"] = pageSnap.text
                     }
+                    if evaluation.status == "done",
+                       GoalCompletionVerifier.requiresExplicitFindingReport(request),
+                       !answerShown,
+                       (payload["page_excerpt"] ?? "").isEmpty {
+                        payload["verified"] = "false"
+                        payload["message"] = "Page action finished but target findings were NOT verified yet. Read the page or continue scrolling before telling the user it is complete."
+                    }
                     if evaluation.status == "in_progress" {
                         let mergedSteps = (priorSteps ?? []) + succeeded.map(\.redactedSummary)
                         await taskRegistry.markPaused(taskID: taskID, executionToken: executionToken, completedSteps: mergedSteps)
                     } else {
                         await taskRegistry.markTerminal(taskID: taskID, executionToken: executionToken, payload: payload)
+                        if evaluation.status == "done" || evaluation.status == "answered" || evaluation.status == "cancelled" {
+                            await MainActor.run { self?.minicpmLastActiveRequest = nil }
+                        }
                     }
                     return Self.miniCPMToolJSON(payload)
                 })
@@ -2702,8 +2722,12 @@ final class AppComposition {
                     ),
                     locale: locale,
                     initiallyPausedByTakeover: pausedAcrossReconnect,
+                    reconnectResumeHint: isReconnect ? minicpmPendingReconnectResumeHint : nil,
                     onLog: { ShortcutTrace.log($0) }
                 )
+                if isReconnect {
+                    minicpmPendingReconnectResumeHint = nil
+                }
                 minicpmSession = realtime
                 overlay.pointerBadge = "MiniCPM-o 5.5"
                 minicpmMonitorTask?.cancel()
@@ -2864,6 +2888,17 @@ final class AppComposition {
         minicpmConnectedAt = nil
         let attempt = minicpmReconnectAttempts + 1
         ShortcutTrace.log("minicpm disconnected reason=\(reason) attempt=\(attempt)/3")
+        // 非用户主动断线前快照最近未终结的任务，重连成功后通过系统上下文无缝提示，避免断线失忆。
+        let latestTask = await minicpmTaskRegistry.latestProgress()
+        if let activeRequest = minicpmLastActiveRequest, !activeRequest.isEmpty {
+            let steps = latestTask?.recentStepNotes.suffix(4).joined(separator: "、") ?? ""
+            minicpmPendingReconnectResumeHint = steps.isEmpty
+                ? "原请求「\(activeRequest)」尚未确认完成"
+                : "原请求「\(activeRequest)」（已完成：\(steps)）"
+        } else if let latestTask, !latestTask.isTerminal {
+            let steps = latestTask.recentStepNotes.suffix(4).joined(separator: "、")
+            minicpmPendingReconnectResumeHint = "任务 \(latestTask.taskID)（已完成：\(steps.isEmpty ? "刚启动" : steps)）"
+        }
         await stopMiniCPM(userInitiated: false)
         guard !minicpmUserStopped, minicpmReconnecting,
               await minicpmConnectionControl.shouldProceedReconnect(expectedGeneration: expectedGen) else {
@@ -2964,6 +2999,8 @@ final class AppComposition {
             minicpmReconnectTask?.cancel()
             minicpmReconnectTask = nil
             isMiniCPMPausedByTakeover = false
+            minicpmLastActiveRequest = nil
+            minicpmPendingReconnectResumeHint = nil
             _ = await minicpmConnectionControl.markUserStopped()
             await minicpmTaskRegistry.cancelAllActive()
         }

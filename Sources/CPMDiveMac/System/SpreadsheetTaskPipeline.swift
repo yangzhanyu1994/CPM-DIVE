@@ -96,7 +96,8 @@ public enum SpreadsheetTaskPipeline: Sendable {
             "打开gpt", "打开chatgpt", "打开 codex", "打开codex", "操作gpt", "操作chatgpt",
             "让gpt", "让chatgpt", "问gpt", "问chatgpt", "问一下gpt", "问一下chatgpt",
             "给gpt发", "给chatgpt发", "新建一个聊天", "新建聊天", "发给gpt", "发给chatgpt",
-            "open chatgpt", "ask chatgpt", "ask gpt",
+            "去官网", "打开官网", "上官网", "查官网", "去网上", "打开浏览器", "先去", "先查", "先搜",
+            "open chatgpt", "ask chatgpt", "ask gpt", "go to website", "search online",
         ]
         if prerequisiteAppActionCues.contains(where: { lower.contains($0) }) {
             return false
@@ -105,8 +106,9 @@ public enum SpreadsheetTaskPipeline: Sendable {
         // 1. 新建/制作任意电子表格。
         let tableNouns = [
             "表格", "excel", "xlsx", "电子表", "工作表", "排班表", "预算表", "统计表", "明细表",
-            "成本表", "财务表", "工资表", "计划表", "成绩表", "报价表", "日程表", "对账表", "清单表",
-            "支出表", "收入表", "销售表", "考勤表", "进度表", "登记表", "花名册", "spreadsheet", "worksheet",
+            "成本表", "财务表", "工资表", "计划表", "成绩表", "报价表", "价格表", "选型表", "对比表", "参数表",
+            "日程表", "对账表", "清单表", "支出表", "收入表", "销售表", "考勤表", "进度表", "登记表", "花名册",
+            "spreadsheet", "worksheet",
         ]
         let createVerbs = [
             "做", "建", "生成", "创建", "画", "写", "整理成", "做成", "弄个", "弄一个", "搞个", "搞一个",
@@ -192,9 +194,11 @@ public enum SpreadsheetTaskPipeline: Sendable {
 
         let active = currentSession()
         let isIncrementalEdit = shouldTreatAsIncrementalEdit(request: request, active: active)
-        let requiresSourceContext = needsForegroundSourceContext(request)
+        let requiresFactSource = !isIncrementalEdit && isExternalFactCatalogRequest(request)
+        let requiresSourceContext = needsForegroundSourceContext(request) || requiresFactSource
 
         var sourceContent: String?
+        var missingPriceInSource = false
         if requiresSourceContext {
             await overlay.show(
                 state: .thinking,
@@ -206,15 +210,27 @@ public enum SpreadsheetTaskPipeline: Sendable {
             let rawSource = await reader(request)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard rawSource.count >= 10 else {
-                let msg = zh
-                    ? "未能读取到当前窗口或 ChatGPT 返回的真实内容，请先切换到结果页面或选中要整理的文本后再试（未凭空生成表格）。"
-                    : "Could not read real content from the active window or ChatGPT. Switch to the result or select the text first."
+                let msg: String
+                if requiresFactSource {
+                    msg = zh
+                        ? "未读取到相关官网或页面中的真实产品与价格资料；为避免凭空编造价格与型号，请先打开对应页面或让我先去官网查证后再制表。"
+                        : "No real product or pricing source was found on screen; refusing to invent prices. Open the official page first."
+                } else {
+                    msg = zh
+                        ? "未能读取到当前窗口或 ChatGPT 返回的真实内容，请先切换到结果页面或选中要整理的文本后再试（未凭空生成表格）。"
+                        : "Could not read real content from the active window or ChatGPT. Switch to the result or select the text first."
+                }
                 ShortcutTrace.log("spreadsheet-pipeline source missing; refused fabricated table", level: .warning)
                 await overlay.showAnswer(msg, isComplete: true)
                 return Outcome(status: .failed, message: msg)
             }
             // 对话窗口最新结果通常位于末尾，超长时优先保留后半段最新回复内容。
-            sourceContent = rawSource.count > 10_000 ? String(rawSource.suffix(10_000)) : rawSource
+            let clippedSource = rawSource.count > 10_000 ? String(rawSource.suffix(10_000)) : rawSource
+            sourceContent = clippedSource
+            if requestMentionsPricing(request), !sourceContainsExplicitPrices(clippedSource) {
+                missingPriceInSource = true
+                ShortcutTrace.log("spreadsheet-pipeline source has no explicit prices; enforcing unverified price markers")
+            }
         }
 
         await overlay.show(
@@ -228,6 +244,7 @@ public enum SpreadsheetTaskPipeline: Sendable {
             request: request,
             existing: isIncrementalEdit ? active?.spec : nil,
             sourceContent: sourceContent,
+            missingPriceInSource: missingPriceInSource,
             generator: generator
         ), !planned.sheets.isEmpty else {
             guard await isStillAuthorized() else {
@@ -299,9 +316,11 @@ public enum SpreadsheetTaskPipeline: Sendable {
         let message: String
         if zh {
             let extra = summaryTail.isEmpty ? "" : "（\(summaryTail)）"
-            message = "\(actionWord)「\(targetURL.lastPathComponent)」\(openHint)，包含：\(sheetDesc)\(extra)。你可以继续口述调整任意单元格内容、公式或样式。"
+            let priceNote = missingPriceInSource ? " 注意：当前来源页面未标注具体售价，价格列已标为「页面未标注（待核实）」，未做估算。" : ""
+            message = "\(actionWord)「\(targetURL.lastPathComponent)」\(openHint)，包含：\(sheetDesc)\(extra)。\(priceNote)你可以继续口述调整任意单元格内容、公式或样式。"
         } else {
-            message = "Created \(targetURL.lastPathComponent) with \(planned.sheets.count) sheet(s). You can keep asking for style, formula, or data edits."
+            let priceNote = missingPriceInSource ? " Note: the source page did not list prices, so price cells were marked unverified instead of estimated." : ""
+            message = "Created \(targetURL.lastPathComponent) with \(planned.sheets.count) sheet(s).\(priceNote) You can keep asking for style, formula, or data edits."
         }
         ShortcutTrace.log("spreadsheet-pipeline ok rev=\(nextRevision) sheets=\(planned.sheets.count) opened=\(opened)")
         await overlay.showAnswer(message, isComplete: true)
@@ -325,6 +344,59 @@ public enum SpreadsheetTaskPipeline: Sendable {
             "from screen", "from page", "from chatgpt", "selected", "response", "reply", "result",
         ]
         return cues.contains(where: { lower.contains($0) })
+    }
+
+    /// 识别涉及真实外部商品/型号/报价/选型参数的制表请求：必须基于真实页面或文档核验，严禁凭训练记忆瞎编价格与型号。
+    static func isExternalFactCatalogRequest(_ request: String) -> Bool {
+        let lower = request.lowercased()
+        let templateOrUserProvidedCues = [
+            "模板", "示例", "样表", "排班", "考勤", "花名册", "值日", "日程", "课程表", "成绩表",
+            "template", "sample", "schedule", "roster",
+        ]
+        if templateOrUserProvidedCues.contains(where: { lower.contains($0) }) {
+            return false
+        }
+        // 用户自己口述带多组具体数字（如“拿铁20杯28元、美式15杯22元”）时属于自带数据，不拦。
+        let numberMatches = lower.matches(of: /\d+(?:\.\d+)?/).count
+        if numberMatches >= 3 && !lower.contains("官网") && !lower.contains("型号") && !lower.contains("竞品") {
+            return false
+        }
+        let catalogFactCues = [
+            "官网", "型号", "选型", "配件", "智能家居", "智能开关", "竞品", "报价单", "价格表", "参数对比",
+            "产品清单", "产品信息", "产品价格", "商品清单", "商品价格", "在售", "售价", "官方价",
+            "catalog", "pricing", "product list", "specs", "models",
+        ]
+        if catalogFactCues.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        let mentionsProductOrBrand = ["产品", "商品", "开关", "设备", "机型", "品牌", "aqara", "小米", "米家", "华为", "苹果"]
+            .contains { lower.contains($0) }
+        let mentionsFactAttribute = ["价格", "报价", "参数", "规格", "对比", "汇总", "整理", "清单", "选型"]
+            .contains { lower.contains($0) }
+        return mentionsProductOrBrand && mentionsFactAttribute
+    }
+
+    /// 判断制表请求是否要求包含价格/报价/金额列。
+    static func requestMentionsPricing(_ request: String) -> Bool {
+        let lower = request.lowercased()
+        let cues = ["价格", "报价", "售价", "单价", "多少钱", "预算", "选型", "配件", "price", "pricing", "cost", "quote"]
+        return cues.contains(where: { lower.contains($0) })
+    }
+
+    /// 检查来源正文是否实际包含显式标价（用于拦截“官网产品中心无价格却被模型脑补估算价”）。
+    static func sourceContainsExplicitPrices(_ source: String) -> Bool {
+        guard !source.isEmpty else { return false }
+        let patterns = [
+            #"[¥￥$€£]\s*\d+(?:,\d{3})*(?:\.\d+)?"#,
+            #"\d+(?:,\d{3})*(?:\.\d+)?\s*(?:元|块|rmb|cny|usd)"#,
+            #"(?:rmb|cny|usd|价格|售价|报价|参考价|到手价|零售价)\s*[:：]?\s*\d+(?:\.\d+)?"#,
+        ]
+        for pattern in patterns {
+            if source.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
+                return true
+            }
+        }
+        return false
     }
 
     /// 采集当前真实源文本：选区优先；提及 GPT/ChatGPT 时优先读 ChatGPT/Codex 窗口（兼容前台已切走）；否则读前台或浏览器正文。
@@ -456,6 +528,7 @@ public enum SpreadsheetTaskPipeline: Sendable {
         request: String,
         existing: SpreadsheetWorkbookSpec?,
         sourceContent: String? = nil,
+        missingPriceInSource: Bool = false,
         generator: any GeneratorProvider
     ) async throws -> SpreadsheetWorkbookSpec? {
         let system = """
@@ -503,7 +576,7 @@ public enum SpreadsheetTaskPipeline: Sendable {
         Rules:
         - Output COMPACT single-line minified JSON (no indentation/pretty-printing) so large edits never truncate.
         - Keep styleRules compact: MERGE cells into rectangular ranges (e.g. "A2:H2", "G3:H10"), MAX 10 styleRules per sheet, NEVER emit one styleRule per cell, and OMIT null/default fields.
-        - Always produce real usable data & formulas (English uppercase Excel formulas starting with "=", e.g. "=SUM(B2:B6)", "=AVERAGE(C2:C6)", "=B2*C2"). Never write pseudo-formulas.
+        - Use real Excel formulas (English uppercase starting with "=", e.g. "=SUM(B2:B6)", "=AVERAGE(C2:C6)", "=B2*C2") when numeric data exists. Never write pseudo-formulas.
         - Unless the user explicitly asks for no borders, always set "defaultGridBorder": "thin" so every cell has crisp visible grid borders in WPS/Excel; use "outerBorderStyle": "medium" for clean report framing when appropriate.
         - If row 1 is a merged title banner (e.g. merges ["A1:E1"]), put column headers on row 2 and set "headerRowIndex": 2, and style row 1 with larger bold font (14–16pt).
         - For totals/summary rows, add a styleRule with bold: true and light accent fillColor (e.g. "#F2F2F2" or "#D9E1F2").
@@ -511,7 +584,7 @@ public enum SpreadsheetTaskPipeline: Sendable {
         - Valid border styles: "none", "thin", "medium", "thick", "dashed", "dotted", "double".
         - Valid alignments: horizontalAlign ("left"|"center"|"right"), verticalAlign ("top"|"center"|"bottom").
         - When EXISTING_WORKBOOK_JSON is provided, PRESERVE all existing names, rows, formulas, and untouched sheets verbatim — apply ONLY the user's requested incremental edits cleanly.
-        - When SOURCE_CONTENT is provided, extract ONLY real facts, items, names, and numbers strictly from SOURCE_CONTENT (focusing on the latest assistant reply if it is a chat transcript). NEVER invent fictional rows or unrelated placeholder data.
+        - STRICT FACT INTEGRITY: When SOURCE_CONTENT is provided, extract ONLY real facts, product names, models, specs, and prices explicitly present in SOURCE_CONTENT (focusing on the latest assistant reply if it is a chat transcript). NEVER estimate, guess, or recall from memory any price, model, or specification not written in SOURCE_CONTENT. If a requested price or spec is missing from SOURCE_CONTENT, write "页面未标注（待核实）" in that cell and mention missing prices in "summary".
         """
 
         var promptSections: [String] = []
@@ -522,6 +595,9 @@ public enum SpreadsheetTaskPipeline: Sendable {
         }
         if let sourceContent, !sourceContent.isEmpty {
             promptSections.append("SOURCE_CONTENT:\n\(sourceContent)")
+        }
+        if missingPriceInSource {
+            promptSections.append("CRITICAL_PRICE_WARNING: SOURCE_CONTENT contains NO explicit prices. Do NOT invent or estimate any numbers for price/quote/cost columns; fill every missing price cell with \"页面未标注（待核实）\" and note this in summary.")
         }
         if promptSections.isEmpty {
             promptSections.append(request)

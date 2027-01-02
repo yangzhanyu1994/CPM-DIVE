@@ -4305,6 +4305,13 @@ public actor SessionCoordinator {
                             if currentObservation?.elementsInvalidated == true, step.origin != .fastPath {
                                 screenChangedSinceAnswer = true
                             }
+                            // 删除/移入废纸篓/关闭窗口会改变列表元素顺序与 ID 映射：立即截断本轮剩余预估动作，强制基于新画面重读再规划，避免复用旧元素 ID 盲点。
+                            if step.origin != .fastPath,
+                               Self.invalidatesBatchElementOrder(step.action, scene: turnScenes[step.id]) {
+                                diagnose("planner round=\(iteration) destructive/close step completed; replanning from fresh screen")
+                                shouldReplan = true
+                                break
+                            }
                             let stepSpec = TaskExecutionSpec.resolve(
                                 for: transcript.text,
                                 baseMaxSteps: configuration.maxStepsPerTurn,
@@ -4695,7 +4702,7 @@ public actor SessionCoordinator {
                     copy.scene = turnScenes[entry.stepID]
                     return copy
                 }
-                turnChecklist?.update(history: historySoFar, snapshot: currentObservation?.snapshot)
+                turnChecklist?.update(history: historySoFar, snapshot: currentObservation?.snapshot, request: transcript.text)
                 if let checklist = turnChecklist, !sawTerminal {
                     let zh = transcript.locale.lowercased().hasPrefix("zh")
                     await dependencies.overlay.show(state: .acting, detail: checklist.overlaySummary(chinese: zh))
@@ -4750,13 +4757,17 @@ public actor SessionCoordinator {
                 baseTurnTimeLimit: configuration.turnTimeLimit
             )
             if sawTerminal, untoldRefusal == nil, unrecoveredFailure == nil, executedSteps > 0, !inWebResearchNavigation, !isCompletionVerificationBypassedForCurrentTurn,
-               (turnChecklist != nil || PlannerPromptBuilder.isComplexMultiStepRequest(transcript.text) || verificationSpec.requiresCompletionVerification) {
+               (turnChecklist != nil
+                || PlannerPromptBuilder.isComplexMultiStepRequest(transcript.text)
+                || verificationSpec.requiresCompletionVerification
+                || GoalCompletionVerifier.expectedDeleteCount(from: transcript.text) != nil
+                || GoalCompletionVerifier.requiresExplicitFindingReport(transcript.text)) {
                 let historyNow = await currentTurnHistory().map { entry -> JournalEntry in
                     var copy = entry
                     copy.scene = turnScenes[entry.stepID]
                     return copy
                 }
-                turnChecklist?.update(history: historyNow, snapshot: currentObservation?.snapshot)
+                turnChecklist?.update(history: historyNow, snapshot: currentObservation?.snapshot, request: transcript.text)
                 await emitTiming(stage: .verificationStarted, detail: "deterministic")
                 var fileVerificationOutcome: FileTaskVerificationOutcome?
                 if let fileSpec = turnFileSpec ?? verificationSpec.fileTaskSpec {
@@ -5188,13 +5199,32 @@ public actor SessionCoordinator {
             ? "Previous path hit a change or obstacle (\(replanReason!)). Re-evaluate the live screen and pick an alternate route toward the user's underlying goal."
             : nil
         if turnChecklist != nil {
-            turnChecklist?.update(history: history, snapshot: observation?.snapshot)
+            turnChecklist?.update(history: history, snapshot: observation?.snapshot, request: currentRequestText ?? "")
         }
         let checklistNote = turnChecklist?.plannerNote()
         context.plannerNote = [note, turnMissingItemNotice, checklistNote, memoryNote, localContextNote, pivotNote].compactMap { $0 }.joined(separator: "\n")
         if context.plannerNote?.isEmpty == true { context.plannerNote = nil }
         if ahead == nil { turnMissingItemNotice = nil }
         return (context, screenTextInPrompt)
+    }
+
+    /// 判断某步操作是否会移除条目或关闭窗口从而导致同轮后续预估元素 ID 失效。
+    private static func invalidatesBatchElementOrder(_ action: Action, scene: StepScene?) -> Bool {
+        switch action {
+        case let .press(combo):
+            let key = combo.key.lowercased()
+            if combo.modifiers.contains(.command),
+               key == "delete" || key == "backspace" || key == "w" {
+                return true
+            }
+            return false
+        case .click:
+            let name = (scene?.targetName ?? "").lowercased()
+            return ["删除", "移到废纸篓", "移至废纸篓", "废纸篓", "不保存", "关闭", "delete", "trash", "don't save", "close"]
+                .contains { name.contains($0) }
+        default:
+            return false
+        }
     }
 
     /// 从非法计划行预览中仅提取安全的 ASCII 首词用于诊断（绝不记录任何中文正文、引号内容或屏幕文字）。

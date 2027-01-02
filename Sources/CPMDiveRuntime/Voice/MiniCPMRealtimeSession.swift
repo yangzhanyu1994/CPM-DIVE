@@ -271,6 +271,7 @@ public actor MiniCPMRealtimeSession {
     private var toolErrorRecords: [MiniCPMToolErrorDiagnosticRecord] = []
     private var toolCallSequence = 0
     private let toolsOverride: [MiniCPMToolDeclaration]?
+    private let reconnectResumeHint: String?
     /// 服务端在 `session.created` 返回的非敏感能力项。
     private var negotiatedCapabilities: MiniCPMSessionCapabilities?
     private var negotiatedCreatedKeys: [String] = []
@@ -307,6 +308,7 @@ public actor MiniCPMRealtimeSession {
         speechActivityThreshold: Float = 0.025,
         initiallyPausedByTakeover: Bool = false,
         toolsOverride: [MiniCPMToolDeclaration]? = nil,
+        reconnectResumeHint: String? = nil,
         clockOrigin: ContinuousClock.Instant? = nil,
         onLog: (@Sendable (String) -> Void)? = nil,
         open: (@Sendable (MiniCPMRealtimeConfiguration) throws -> any MiniCPMRealtimeSocket)? = nil
@@ -326,6 +328,7 @@ public actor MiniCPMRealtimeSession {
         self.speechActivityThreshold = speechActivityThreshold
         self.pausedByUserTakeover = initiallyPausedByTakeover
         self.toolsOverride = toolsOverride
+        self.reconnectResumeHint = reconnectResumeHint
         self.injectedClockOrigin = clockOrigin
         self.onLog = onLog
         self.open = open
@@ -351,7 +354,8 @@ public actor MiniCPMRealtimeSession {
             locale: locale,
             mode: settings.mode,
             muted: muted,
-            duplexFlags: settings.duplexFlags
+            duplexFlags: settings.duplexFlags,
+            reconnectResumeHint: reconnectResumeHint
         )
         let configuration = MiniCPMRealtimeConfiguration(
             endpoint: settings.endpoint,
@@ -2243,20 +2247,30 @@ public actor MiniCPMRealtimeSession {
         locale: String,
         mode: MiniCPMRealtimeMode,
         muted: Bool = false,
-        duplexFlags: MiniCPMDuplexFeatureFlags = .allEnabled
+        duplexFlags: MiniCPMDuplexFeatureFlags = .allEnabled,
+        reconnectResumeHint: String? = nil
     ) -> String {
         let chinese = locale.lowercased().hasPrefix("zh")
+        let resumeSuffix: String = {
+            guard let hint = reconnectResumeHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty else {
+                return ""
+            }
+            if chinese {
+                return "【重连上下文】刚刚连接瞬时中断前正在处理未完成任务：\(hint)。请勿声称该任务已完成，必要时继续推进剩余步骤或直接向用户汇报进展。"
+            }
+            return " [Reconnect context] Prior connection dropped mid-task: \(hint). Do NOT claim it finished; continue remaining steps or report current status."
+        }()
         if chinese {
             let outputStyle = muted ? "当前为纯文字静默模式，请用简洁清晰的文字直接回答。" : "你可以说话回复。"
             let perception = mode == .omni ? "你可以听、看屏幕。" : "你可以听用户的指令。"
             let earlyClause = duplexFlags.earlyPrepareEnabled
                 ? "听到可以独立成立的准备请求时，只调用一次 prepare_desktop；后面补充的条件归到原任务，用户提问时先回答；犹豫或否定语句绝不提前调用。"
                 : "提前准备已关闭，不要提前操作应用；等用户完整表达明确的操作意愿后再调用 perform_desktop_request。"
-            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)\(earlyClause)规则：(0) 当用户只想问问题、解释概念（如区别/原理），或说了“先别打开/不要操作/可能要用/还没想好”时，严禁调用任何工具（包括 read_selected_text、prepare_desktop 与 perform_desktop_request），直接口头回答或追问需求；若用户明确说“别开A，改开B”，则只执行B。(1) 明确完整的桌面任务或配置调整直接调用 perform_desktop_request：不要拆成多个零碎工具，也不要吞掉“慢慢往下滑/一直往下滚/直到我说停”这类持续滚动关键词；调节屏幕亮度、系统音量、深色/浅色模式、或关闭应用返回桌面时直接传用户需求（如“把屏幕亮度调到90%”“把声音调到50%”），不要画蛇添足在前面加“打开系统设置，进入显示器页面”；如果用户说得偏口语或依赖当前屏幕（如“帮我调一下这个配置/把这里改暗点/继续刚才那个”），在保留核心原话的同时用 context 字段补全你看到的当前应用、目标对象和期望结果，帮助后台自主规划路径。(2) 正在执行任务时用户问进度，只调用 get_task_status，绝不调用 read_selected_text 读取前台选区。(3) 要保存、提交或覆盖时，按客户端给出的权限和当前目标处理；若返回 status=blocked、needs_input 或 no_action_needed，如实转达问题或结果给用户，不强行重试；若返回 user_interrupted（已人工接管暂停），提醒用户已暂停，待用户明确说“继续”或发出新操作指令时先调用 control_task(action=\"resume\") 解锁再执行。(4) 未收到 status=done 前绝不声称完成；收到 status=done 或 already_completed 后简短汇报并停止；删除/付款由本地确认框处理。(5) 区分“暂停你自己的操作”与“暂停屏幕里应用的任务”：只有 CPM DIVE 自己正在后台操作鼠键时才用 control_task(pause/cancel)；若用户要暂停或停止 ChatGPT、Codex、网页、终端或播放器等屏幕内应用正在运行的任务（例如“暂停 GPT 任务”“停止生成”），必须调用 perform_desktop_request 去点击该应用界面中的停止/暂停按钮。(6) 屏幕标注与教学演示：A. 用户只要求“圈出来/框一下/指给我看在哪/哪里需要填内容/只指给我我自己点/清除标注”时，只调用 annotate_screen 画框并附简短文字，绝不点击不输入；严禁在目标界面还没打开时提前调 annotate_screen。B. 用户说“教我怎么…/给我演示一遍如何…/带我操作一下…”时，直接由你自己动手演示完整个流程，绝不要停下来干等用户手动去点，也严禁去盲点右上角菜单栏控制中心小图标！演示系统功能（如调亮度、看储存空间、改外观/声音）时，第一步直接调用 perform_desktop_request(\"打开系统设置，进入显示器页面\") 打开完整的系统设置页面，等页面真正打开后，再调用 annotate_screen 圈出真实可见的控件（如亮度滑块）并口头讲解怎么调，接着可用 perform_desktop_request 实际微调演示一次并总结收尾。(7) 收到 user_text_message 事件时将其视为用户打字发来的新指令直接响应。"
+            return "你是 CPM DIVE 桌面助手。\(perception)\(outputStyle)\(earlyClause)规则：(0) 当用户只想问问题、解释概念（如区别/原理），或说了“先别打开/不要操作/可能要用/还没想好”时，严禁调用任何工具（包括 read_selected_text、prepare_desktop 与 perform_desktop_request），直接口头回答或追问需求；若用户明确说“别开A，改开B”，则只执行B。(1) 明确完整的桌面任务或配置调整直接调用 perform_desktop_request：不要拆成多个零碎工具，也不要吞掉“慢慢往下滑/一直往下滚/直到我说停”这类持续滚动关键词；调节屏幕亮度、系统音量、深色/浅色模式、或关闭应用返回桌面时直接传用户需求（如“把屏幕亮度调到90%”“把声音调到50%”），不要画蛇添足在前面加“打开系统设置，进入显示器页面”；如果用户说得偏口语或依赖当前屏幕（如“帮我调一下这个配置/把这里改暗点/继续刚才那个”），在保留核心原话的同时用 context 字段补全你看到的当前应用、目标对象和期望结果，帮助后台自主规划路径。(2) 正在执行任务时用户问进度，只调用 get_task_status，绝不调用 read_selected_text 读取前台选区。(3) 要保存、提交或覆盖时，按客户端给出的权限和当前目标处理；若返回 status=blocked、needs_input 或 no_action_needed，如实转达问题或结果给用户，不强行重试；若返回 user_interrupted（已人工接管暂停），提醒用户已暂停，待用户明确说“继续”或发出新操作指令时先调用 control_task(action=\"resume\") 解锁再执行。(4) 严禁谎报已完成：只有收到 status=done 且 verified=true（或明确 answer 实测结果）才允许口头播报已完成；凡收到 verified=false、unverified、in_progress、failed、limit_reached 或 blocked，必须如实说明目前卡在哪里、哪些尚未核实，绝不凭猜测说已搞定；删除/付款由本地确认框处理。(5) 区分“暂停你自己的操作”与“暂停屏幕里应用的任务”：只有 CPM DIVE 自己正在后台操作鼠键时才用 control_task(pause/cancel)；若用户要暂停或停止 ChatGPT、Codex、网页、终端或播放器等屏幕内应用正在运行的任务（例如“暂停 GPT 任务”“停止生成”），必须调用 perform_desktop_request 去点击该应用界面中的停止/暂停按钮。(6) 屏幕标注与教学演示：A. 用户只要求“圈出来/框一下/指给我看在哪/哪里需要填内容/只指给我我自己点/清除标注”时，只调用 annotate_screen 画框并附简短文字，绝不点击不输入；严禁在目标界面还没打开时提前调 annotate_screen。B. 用户说“教我怎么…/给我演示一遍如何…/带我操作一下…”时，直接由你自己动手演示完整个流程，绝不要停下来干等用户手动去点，也严禁去盲点右上角菜单栏控制中心小图标！演示系统功能（如调亮度、看储存空间、改外观/声音）时，第一步直接调用 perform_desktop_request(\"打开系统设置，进入显示器页面\") 打开完整的系统设置页面，等页面真正打开后，再调用 annotate_screen 圈出真实可见的控件（如亮度滑块）并口头讲解怎么调，接着可用 perform_desktop_request 实际微调演示一次并总结收尾。(7) 收到 user_text_message 事件时将其视为用户打字发来的新指令直接响应。\(resumeSuffix)"
         }
         if locale.lowercased().hasPrefix("pt") {
-            return "Você é o assistente do CPM DIVE. Para tarefas complexas (pesquisar num site, organizar e escrever em Notas), abra a página com perform_desktop_request, leia o texto completo com read_selected_text(scope=\"page\"), organize bem o conteúdo, abra o app de destino e escreva tudo de uma vez com insert_text_at_cursor. Nunca diga que concluiu antes de receber status=done."
+            return "Você é o assistente do CPM DIVE. Para tarefas complexas (pesquisar num site, organizar e escrever em Notas), abra a página com perform_desktop_request, leia o texto completo com read_selected_text(scope=\"page\"), organize bem o conteúdo, abra o app de destino e escreva tudo de uma vez com insert_text_at_cursor. Nunca diga que concluiu antes de receber status=done com verified=true.\(resumeSuffix)"
         }
-        return "You are the CPM DIVE desktop assistant. For any desktop goal or configuration change (such as adjusting macOS/app settings), call perform_desktop_request with the user's underlying goal and use the optional context field to clarify what is currently on screen so the planner can reason autonomously and adapt to UI changes. For multi-step research-and-write tasks (browse a website, collect products/info, organize into Notes), follow a clear pipeline: (1) open the site via perform_desktop_request (or fetch directly via read_selected_text with an https URL), (2) call read_selected_text(scope=\"page\") to read the full page text instead of guessing small text from screenshots, (3) synthesize a thorough structured summary yourself, (4) open the target app/new note via perform_desktop_request and write the complete result at once with insert_text_at_cursor. When the user asks to circle, highlight, point out where something is, or walk through steps on screen, call annotate_screen (with short callout labels and optional 0..1000 fallback boxes) instead of clicking or typing; when you receive a user_clicked_annotation event during a walkthrough, inspect the updated screen and annotate the next step. Treat any user_text_message standalone event as a direct typed instruction from the user. Never claim success before receiving status=done."
+        return "You are the CPM DIVE desktop assistant. For any desktop goal or configuration change (such as adjusting macOS/app settings), call perform_desktop_request with the user's underlying goal and use the optional context field to clarify what is currently on screen so the planner can reason autonomously and adapt to UI changes. For multi-step research-and-write tasks (browse a website, collect products/info, organize into Notes), follow a clear pipeline: (1) open the site via perform_desktop_request (or fetch directly via read_selected_text with an https URL), (2) call read_selected_text(scope=\"page\") to read the full page text instead of guessing small text from screenshots, (3) synthesize a thorough structured summary yourself, (4) open the target app/new note via perform_desktop_request and write the complete result at once with insert_text_at_cursor. When the user asks to circle, highlight, point out where something is, or walk through steps on screen, call annotate_screen (with short callout labels and optional 0..1000 fallback boxes) instead of clicking or typing; when you receive a user_clicked_annotation event during a walkthrough, inspect the updated screen and annotate the next step. Treat any user_text_message standalone event as a direct typed instruction from the user. Never claim success unless you receive status=done with verified=true (or a concrete verified answer); for verified=false, unverified, in_progress, blocked, or failed, report honestly what remains unconfirmed.\(resumeSuffix)"
     }
 }
